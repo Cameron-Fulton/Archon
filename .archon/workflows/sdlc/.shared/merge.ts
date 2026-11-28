@@ -411,7 +411,8 @@ export function checksOf(rollup: unknown, policy?: CheckPolicy): Checks {
 /**
  * The required check names on `branch`, from classic branch protection (the branch's own
  * summary, readable with read access) and from every ruleset that applies to it. A read
- * that fails throws: an unread list is never taken as "nothing is required".
+ * that fails throws: an unread list is never taken as "nothing is required". A branch that
+ * requires no check throws too.
  */
 export function readCheckPolicy(repo: QualifiedPr['repo'], branch: string, review: ReviewCheck): CheckPolicy {
   const at = `--hostname=${repo.host}`;
@@ -432,6 +433,11 @@ export function readCheckPolicy(repo: QualifiedPr['repo'], branch: string, revie
     '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
   );
   const names = [...classic.split('\n'), ...rules.split('\n')].map(line => line.trim()).filter(line => line !== '');
+  // Counting only required checks needs some: with none, the review check alone would stand
+  // for CI, and the gate command an agent pastes could loosen the gate that far.
+  if (names.length === 0) {
+    throw new Error(`a named review check needs ${branch} to require at least one check; it requires none`);
+  }
   return { required: [...new Set(names)].sort(), review };
 }
 
