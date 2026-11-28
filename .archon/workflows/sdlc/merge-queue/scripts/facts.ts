@@ -24,12 +24,14 @@ import {
   MERGE_METHODS,
   MERGE_PICKUP,
   type MergeMethod,
+  parseReviewCheck,
   type MergeRecord,
   type MergeSettled,
   type PrFacts,
   readBase,
   readPr,
   requireMergeSource,
+  type ReviewCheck,
   UNREADABLE,
   withMerge,
 } from '../../.shared/merge.ts';
@@ -81,7 +83,8 @@ type Snapshot = { readonly ok: true; readonly facts: PrFacts } | { readonly ok: 
 
 function snapshotReader(
   maintainers: ReadonlySet<string>,
-  workOrder: boolean
+  workOrder: boolean,
+  reviewCheck: ReviewCheck | null
 ): (pr: QualifiedPr) => PrFacts {
   const snapshots = new Map<string, Snapshot>();
   return pr => {
@@ -89,7 +92,7 @@ function snapshotReader(
     let result = snapshots.get(key);
     if (result === undefined) {
       try {
-        result = { ok: true, facts: readPr(pr, maintainers, { workOrder }) };
+        result = { ok: true, facts: readPr(pr, maintainers, { workOrder, reviewCheck }) };
       } catch (error) {
         result = { ok: false, error };
       }
@@ -183,6 +186,7 @@ function emitFacts(repo: QualifiedPr['repo'], items: readonly Item[], settled: r
 
 function main(): void {
   const workOrder = isWorkOrderMode(process.env.INPUTS_WORK_ORDER_MODE);
+  const reviewCheck = parseReviewCheck(process.env.INPUTS_REVIEW_CHECK);
   const limit = positive('limit', trimmed(process.env.INPUTS_LIMIT));
   const method = parseMethod(trimmed(process.env.INPUTS_MERGE_METHOD));
   const repo = { host: trimmed(process.env.INPUTS_REPO_HOST), path: trimmed(process.env.INPUTS_REPO_PATH) };
@@ -194,7 +198,7 @@ function main(): void {
   const list = readMaintainerList(repo);
   const maintainers = list.logins;
   enrollOrNote(repo, list.ownPrs);
-  const snapshot = snapshotReader(maintainers, workOrder);
+  const snapshot = snapshotReader(maintainers, workOrder, reviewCheck);
   const pickup = recoveryPickup(snapshot);
   const items: Item[] = [];
   const settled: MergeSettled[] = [];
@@ -233,6 +237,7 @@ function main(): void {
     '--method',
     method,
     ...(workOrder ? ['--work-order-mode'] : []),
+    ...(reviewCheck === null ? [] : ['--review-check', `${reviewCheck.name}@${reviewCheck.app}`]),
   ]
     .map(quoted)
     .join(' ');

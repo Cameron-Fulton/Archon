@@ -196,11 +196,42 @@ export function withMerge(doc: WorkItem, change: MergeChange): WorkItem {
 
 // --- the facts the gate reads -----------------------------------------------------
 
-export const CHECK_STATES = ['none', 'pending', 'green', 'red'] as const;
+/**
+ * `decision`: nothing is red, but the named review check asks for a person's decision
+ * (its `action_required`, or no verdict with no required check to stand in for it). It is
+ * never the change's to repair.
+ */
+export const CHECK_STATES = ['none', 'pending', 'green', 'red', 'decision'] as const;
 export interface Checks {
   readonly state: (typeof CHECK_STATES)[number];
   readonly failing: readonly string[];
   readonly pending: readonly string[];
+  /** The named review check, when it asks for a person's decision. */
+  readonly decision: readonly string[];
+}
+
+/** The one check whose verdict is the project's review: its name and the slug of the App that posts it. */
+export interface ReviewCheck {
+  readonly name: string;
+  readonly app: string;
+}
+
+/**
+ * `<check name>@<app slug>` (`code-reviewer@searchactions-code-reviewer`), or null for an
+ * empty value: no review check is named, and the gate counts every check as before.
+ */
+export function parseReviewCheck(value: string | undefined): ReviewCheck | null {
+  const text = (value ?? '').trim();
+  if (text === '') return null;
+  const match = /^([A-Za-z0-9][A-Za-z0-9 _.-]{0,99})@([a-z0-9][a-z0-9-]{0,99})$/.exec(text);
+  if (match === null) throw new Error(`review_check "${text}" is not <check name>@<app slug>`);
+  return { name: match[1] ?? '', app: match[2] ?? '' };
+}
+
+/** What the gate counts when a review check is named: the base branch's required checks, and that check. */
+export interface CheckPolicy {
+  readonly required: readonly string[];
+  readonly review: ReviewCheck;
 }
 
 /**
@@ -293,14 +324,26 @@ export function requireMergeSource(
 
 const ROLLUP = `statusCheckRollup { contexts(first: 100) { totalCount nodes {
   __typename
-  ... on CheckRun { name status conclusion }
+  ... on CheckRun { name status conclusion databaseId checkSuite { app { slug } } }
   ... on StatusContext { context state }
 } } }`;
 
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+/** The review check's own conclusions that are no verdict: they pass only where a required check stands in. */
+const NO_VERDICT = new Set(['NEUTRAL', 'SKIPPED']);
 
-/** Every check context on one commit, as the forge reports its machine states. */
-export function checksOf(rollup: unknown): Checks {
+/**
+ * The check contexts on one commit, as the forge reports their machine states. Without a
+ * policy every context counts. With one (a named review check), only the base branch's
+ * required checks and the review check count, so a skipped, neutral or failing optional
+ * check holds nothing:
+ * - a required check that has not reported is pending, as one still running is;
+ * - the review check is its newest run from its own App: success passes; action_required
+ *   is a `decision` for a person, never red; neutral or skipped (no verdict) passes only
+ *   where at least one required check counts, and is a decision otherwise; not reported or
+ *   still running is pending; any other conclusion is red.
+ */
+export function checksOf(rollup: unknown, policy?: CheckPolicy): Checks {
   const contexts = record(record(rollup)?.contexts);
   const nodes = Array.isArray(contexts?.nodes) ? contexts.nodes : [];
   if (typeof contexts?.totalCount === 'number' && contexts.totalCount > nodes.length) {
@@ -308,20 +351,88 @@ export function checksOf(rollup: unknown): Checks {
   }
   const failing: string[] = [];
   const pending: string[] = [];
+  const decision: string[] = [];
+  const required = new Set(policy?.required ?? []);
+  const reported = new Set<string>();
+  const reviewRuns: { id: number; status: string; conclusion: string }[] = [];
   for (const node of nodes) {
     const check = record(node);
     if (check?.__typename === 'CheckRun') {
       const name = String(check.name);
+      if (policy !== undefined) {
+        const app = record(record(check.checkSuite)?.app)?.slug;
+        if (name === policy.review.name && app === policy.review.app) {
+          const id = typeof check.databaseId === 'number' ? check.databaseId : -1;
+          reviewRuns.push({ id, status: String(check.status), conclusion: String(check.conclusion) });
+          continue;
+        }
+        if (!required.has(name)) continue;
+        reported.add(name);
+      }
       if (check.status !== 'COMPLETED') pending.push(name);
       else if (!PASSED.has(String(check.conclusion))) failing.push(name);
     } else if (check?.__typename === 'StatusContext') {
       const name = String(check.context);
+      if (policy !== undefined) {
+        if (!required.has(name)) continue;
+        reported.add(name);
+      }
       if (check.state === 'PENDING' || check.state === 'EXPECTED') pending.push(name);
       else if (check.state !== 'SUCCESS') failing.push(name);
     }
   }
-  const state = failing.length > 0 ? 'red' : pending.length > 0 ? 'pending' : nodes.length === 0 ? 'none' : 'green';
-  return { state, failing, pending };
+  if (policy !== undefined) {
+    for (const name of required) if (!reported.has(name)) pending.push(name);
+    const review = policy.review.name;
+    const newest = reviewRuns.reduce<(typeof reviewRuns)[number] | undefined>(
+      (best, run) => (best === undefined || run.id > best.id ? run : best),
+      undefined
+    );
+    if (newest === undefined || newest.status !== 'COMPLETED') pending.push(review);
+    else if (newest.conclusion === 'ACTION_REQUIRED') decision.push(review);
+    else if (NO_VERDICT.has(newest.conclusion)) {
+      if (required.size === 0) decision.push(review);
+    } else if (newest.conclusion !== 'SUCCESS') failing.push(review);
+  }
+  const counted = policy !== undefined || nodes.length > 0;
+  const state =
+    failing.length > 0
+      ? 'red'
+      : decision.length > 0
+        ? 'decision'
+        : pending.length > 0
+          ? 'pending'
+          : counted
+            ? 'green'
+            : 'none';
+  return { state, failing, pending, decision };
+}
+
+/**
+ * The required check names on `branch`, from classic branch protection (the branch's own
+ * summary, readable with read access) and from every ruleset that applies to it. A read
+ * that fails throws: an unread list is never taken as "nothing is required".
+ */
+export function readCheckPolicy(repo: QualifiedPr['repo'], branch: string, review: ReviewCheck): CheckPolicy {
+  const at = `--hostname=${repo.host}`;
+  const base = `repos/${repo.path}`;
+  const encoded = encodeURIComponent(branch);
+  const classic = gh(
+    'api',
+    at,
+    `${base}/branches/${encoded}`,
+    '--jq',
+    '.protection.required_status_checks | ((.checks // [])[].context), ((.contexts // [])[])'
+  );
+  const rules = gh(
+    'api',
+    at,
+    `${base}/rules/branches/${encoded}`,
+    '--jq',
+    '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
+  );
+  const names = [...classic.split('\n'), ...rules.split('\n')].map(line => line.trim()).filter(line => line !== '');
+  return { required: [...new Set(names)].sort(), review };
 }
 
 export interface BaseFacts {
@@ -422,16 +533,25 @@ function readBehind(repo: QualifiedPr['repo'], head: string): { default_head: st
   return { default_head: oid, behind };
 }
 
-/** One snapshot of everything the gate and the sweep read about a pull request. */
+/**
+ * One snapshot of everything the gate and the sweep read about a pull request. With a
+ * `reviewCheck`, its CI is judged on the base branch's required checks and that check
+ * alone (checksOf); the forge source cannot read required checks, so it refuses one.
+ */
 export function readPr(
   pr: QualifiedPr,
   maintainers: ReadonlySet<string>,
-  options: { readonly workOrder?: boolean } = {}
+  options: { readonly workOrder?: boolean; readonly reviewCheck?: ReviewCheck | null } = {}
 ): PrFacts {
   const workOrder = options.workOrder === true;
-  return forgeSource() === 'forge'
-    ? readForgePr(pr, maintainers, workOrder)
-    : readGhPr(pr, maintainers, workOrder);
+  const review = options.reviewCheck ?? null;
+  if (forgeSource() === 'forge') {
+    if (review !== null) {
+      throw new Error(`a named review check needs the gh source: the forge source cannot read ${pr.repo.path}'s required checks`);
+    }
+    return readForgePr(pr, maintainers, workOrder);
+  }
+  return readGhPr(pr, maintainers, workOrder, review);
 }
 
 function readGhThreads(row: Record<string, unknown>, workOrder: boolean): PrFacts['threads'] {
@@ -448,7 +568,12 @@ function readGhThreads(row: Record<string, unknown>, workOrder: boolean): PrFact
   };
 }
 
-function readGhPr(pr: QualifiedPr, maintainers: ReadonlySet<string>, workOrder: boolean): PrFacts {
+function readGhPr(
+  pr: QualifiedPr,
+  maintainers: ReadonlySet<string>,
+  workOrder: boolean,
+  review: ReviewCheck | null
+): PrFacts {
   const [owner, name] = pr.repo.path.split('/');
   const repository = graphql(pr.repo.host, workOrder ? PR_QUERY_WORK_ORDER : PR_QUERY, { owner: owner ?? '', name: name ?? '', number: pr.number });
   const row = record(repository.pullRequest);
@@ -475,7 +600,10 @@ function readGhPr(pr: QualifiedPr, maintainers: ReadonlySet<string>, workOrder: 
     head_revision: row.headRefOid,
     merge_commit: typeof record(row.mergeCommit)?.oid === 'string' ? String(record(row.mergeCommit)?.oid) : null,
     mergeable: row.mergeable === 'MERGEABLE' ? 'clean' : row.mergeable === 'CONFLICTING' ? 'conflict' : 'unknown',
-    checks: checksOf(commit.statusCheckRollup),
+    checks: checksOf(
+      commit.statusCheckRollup,
+      review === null ? undefined : readCheckPolicy(pr.repo, String(row.baseRefName), review)
+    ),
     threads: readGhThreads(row, workOrder),
     verdict,
   };
@@ -497,7 +625,7 @@ function checksOfUnits(units: unknown): Checks {
     else if (unit.state !== 'green') failing.push(name);
   }
   const state = failing.length > 0 ? 'red' : pending.length > 0 ? 'pending' : units.length === 0 ? 'none' : 'green';
-  return { state, failing, pending };
+  return { state, failing, pending, decision: [] };
 }
 
 function readForgeBase(repo: QualifiedPr['repo']): BaseFacts {
@@ -613,7 +741,9 @@ export function gateRefusals(facts: PrFacts, head: string, base: { readonly head
   const { verdict } = facts;
   if (verdict.state !== 'ready') refusals.push(`its review verdict is ${verdict.state}`);
   else if (verdict.reviewed !== head) refusals.push(`its review verdict is for ${String(verdict.reviewed)}, not ${head}`);
-  if (facts.checks.state !== 'green') {
+  if (facts.checks.state === 'decision') {
+    refusals.push(`its review check asks for a person's decision (${facts.checks.decision.join(', ')})`);
+  } else if (facts.checks.state !== 'green') {
     const named = [...facts.checks.failing, ...facts.checks.pending];
     refusals.push(`CI at its head is ${facts.checks.state}${named.length === 0 ? '' : ` (${named.join(', ')})`}`);
   }

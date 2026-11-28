@@ -42,6 +42,14 @@ inputs:
       When true, the merge queue resolves no issues, skips review thread reads,
       never re-triages issues, and never writes issue bodies. Also enabled by
       ARCHON_WORK_ORDER_MODE=1.
+  review_check:
+    default: ""
+    description: >-
+      The one check whose verdict is the project's review, as
+      `<check name>@<app slug>`. Set, the gate counts the default branch's
+      required checks and that check alone, so a skipped, neutral or failing
+      optional check holds nothing, and the check's `action_required` is a
+      decision for a person, never red. Empty counts every check.
 
 returns: record
 

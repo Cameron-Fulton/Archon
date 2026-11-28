@@ -1,7 +1,7 @@
 /**
  * The merge queue's gate: the sweep agent's one way to merge.
  *
- *   gate.ts --method <squash|merge> --pr <url> --head <sha> [--merge]
+ *   gate.ts --method <squash|merge> --pr <url> --head <sha> [--merge] [--review-check <name>@<app>]
  *
  * It reads the pull request and the default branch fresh and refuses unless the trusted
  * review verdict says Ready at `head`, CI is green at `head`, the default branch's CI is
@@ -22,6 +22,7 @@ import {
   MERGE_METHODS,
   mergeAtHead,
   mergeCommitAt,
+  parseReviewCheck,
   type PrFacts,
   prFromUrl,
   readBase,
@@ -45,9 +46,10 @@ function main(): void {
   const head = flag(args, '--head');
   const merge = args.includes('--merge');
   const workOrder = isWorkOrderMode(args.includes('--work-order-mode') ? 'true' : undefined);
+  const reviewCheck = parseReviewCheck(args.includes('--review-check') ? flag(args, '--review-check') : undefined);
   const pr = prFromUrl(url);
   const maintainers = readMaintainers(pr.repo);
-  const refusals = gateRefusals(readPr(pr, maintainers, { workOrder }), head, readBase(pr.repo));
+  const refusals = gateRefusals(readPr(pr, maintainers, { workOrder, reviewCheck }), head, readBase(pr.repo));
   if (!merge || refusals.length > 0) {
     emit({ pr: url, head, refusals, merge_commit: null });
     if (merge) process.exitCode = 1;
@@ -56,7 +58,7 @@ function main(): void {
   mergeAtHead(pr, head, method);
   let after: PrFacts;
   try {
-    after = readPr(pr, maintainers, { workOrder });
+    after = readPr(pr, maintainers, { workOrder, reviewCheck });
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`merged ${url} at ${head}, so declare it merged, but the read-back failed: ${reason}`);
