@@ -4,7 +4,7 @@
 # node is ever reached). verdict, continues, review work-order-check, round,
 # and both outcome scripts run for real.
 forge: { source: forge }
-deliver__forge: { source: forge }
+deliver__forge: { source: forge, factory_ci: false }
 triage__triage:
   decision: { contract: READY, route: deliver }
   type: { value: feature, reason: "stub: pinned work order" }

@@ -33,6 +33,7 @@ nodes:
     with:
       pr: "$deliver.output.ci_pr"
       source: "$deliver.output.ci_source"
+      prepared_head: "$deliver.output.ci_head"
     output_format:
       type: object
       properties:
@@ -40,8 +41,16 @@ nodes:
         event: { type: string }
       required: [head, event]
 
-  - id: await-checks
+  # The root supervisor reads protected check names and sources before it
+  # resumes this cursor. The work-order credential only reads check evidence.
+  - id: ci-admission
     depends_on: [target]
+    wait:
+      event: "$target.output.event"
+      deadline_ms: 300000
+
+  - id: await-checks
+    depends_on: [ci-admission]
     loop_group:
       until_bash: 'test $ci-probe.output.state != pending'
       max_iterations: 13

@@ -92,6 +92,7 @@ emit({
   done: !again,
   ready: reason === 'delivered',
   reason,
+  ci_head: !prepared || prepared === 'null' ? null : text(process.env.INPUTS_CI_PREPARE_HEAD),
   ci_pr: reason === 'awaiting_ci' ? nullableJson(process.env.INPUTS_PR) : null,
   // A round whose implementer stopped opens no pull request; an earlier round's stands.
   pr_url: prUrl === 'null' ? text(process.env.INPUTS_PREVIOUS_PR_URL) : prUrl,

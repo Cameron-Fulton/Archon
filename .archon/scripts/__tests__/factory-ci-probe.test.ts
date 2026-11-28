@@ -27,6 +27,7 @@ function checks(nodes: unknown[], options: { remote?: string; commit?: string; m
 
 test('only complete checks on the exact reviewed head can be conclusive', () => {
   expect(githubCheckState(checks([]), head)).toBe('pending');
+  expect(githubCheckState(checks([{ ...pass, conclusion: 'SKIPPED' }]), head)).toBe('pending');
   expect(githubCheckState(checks([fail, pending]), head)).toBe('pending');
   expect(githubCheckState(checks([pass, fail]), head)).toBe('red');
   expect(githubCheckState(checks([pass, { __typename: 'StatusContext', state: 'SUCCESS' }]), head))

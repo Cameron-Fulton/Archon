@@ -22,6 +22,7 @@ const rounds = JSON.parse(text(process.env.INPUTS_ROUNDS)) as {
   round: number;
   done: boolean;
   ci_pr?: unknown;
+  ci_head?: string | null;
   ready: boolean;
   reason: string;
   pr_url: string;
@@ -41,8 +42,9 @@ const left = rounds.contract_left?.length
 
 emit({
   ready: rounds.ready,
+  ...(rounds.ci_head ? { ci_head: rounds.ci_head } : {}),
   ...(rounds.ci_pr ? { ci_pr: rounds.ci_pr, ci_source: text(process.env.INPUTS_SOURCE) } : {}),
-  reason: capped ? 'round_cap' : rounds.reason,
+  reason: capped && !rounds.ci_head ? 'round_cap' : rounds.reason,
   pr_url: rounds.pr_url,
   summary: `${rounds.ready ? 'Ready' : 'Not ready'}: ${rounds.summary}${capped ? ` Stopped at the ${rounds.round}-round cap.` : ''}${where}${left}${unchecked}${notes}`,
 });

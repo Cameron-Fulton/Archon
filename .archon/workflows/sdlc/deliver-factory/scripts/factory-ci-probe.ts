@@ -47,13 +47,14 @@ export function githubCheckState(data: Record<string, unknown>, head: string): S
   if (record(contexts?.pageInfo)?.hasNextPage !== false || !Array.isArray(contexts?.nodes)) {
     return 'unavailable';
   }
-  const states: State[] = contexts.nodes.map(row => githubContext(record(row)));
+  const states = contexts.nodes.map(row => githubContext(record(row)));
   if (states.includes('unavailable')) return 'unavailable';
   if (!states.length || states.includes('pending')) return 'pending';
-  return states.includes('red') ? 'red' : 'green';
+  if (states.includes('red')) return 'red';
+  return states.includes('green') ? 'green' : 'pending';
 }
 
-function githubContext(row: Record<string, unknown> | undefined): State {
+function githubContext(row: Record<string, unknown> | undefined): State | 'skipped' {
   if (row?.__typename === 'StatusContext') {
     switch (row.state) {
       case 'SUCCESS': return 'green';
@@ -69,7 +70,8 @@ function githubContext(row: Record<string, unknown> | undefined): State {
     return 'pending';
   }
   if (row.status !== 'COMPLETED') return 'unavailable';
-  if (['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(String(row.conclusion))) return 'green';
+  if (row.conclusion === 'SUCCESS') return 'green';
+  if (row.conclusion === 'NEUTRAL' || row.conclusion === 'SKIPPED') return 'skipped';
   if (['ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'STALE', 'STARTUP_FAILURE', 'TIMED_OUT'].includes(
     String(row.conclusion)
   )) return 'red';

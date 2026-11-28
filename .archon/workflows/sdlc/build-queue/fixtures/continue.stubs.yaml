@@ -25,7 +25,7 @@ route:
   attention: null
 checkout: { head: fixturehead, reviewed: null, pull_request: 1 }
 ship__forge: { source: forge }
-ship__deliver__forge: { source: forge }
+ship__deliver__forge: { source: forge, factory_ci: false }
 ship__triage__triage:
   decision: { contract: READY, route: deliver }
   type: { value: bug, reason: "stub: a finding" }

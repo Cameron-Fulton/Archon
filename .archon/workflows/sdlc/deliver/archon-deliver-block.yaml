@@ -306,8 +306,9 @@ nodes:
             type: object
             properties:
               state: { type: string, enum: [pr_caused, awaiting_ci] }
+              head: { type: string }
               summary: { type: string }
-            required: [state, summary]
+            required: [state, head, summary]
 
         # Posts and resolves settle-threads' answers, then reads what is still open,
         # after CI so threads posted during the round count.
@@ -354,6 +355,7 @@ nodes:
             ci: { from: "$ci.output.state", if_skipped: null }
             ci_prepare: { from: "$ci-prepare.output.state", if_skipped: null }
             ci_prepare_summary: { from: "$ci-prepare.output.summary", if_skipped: null }
+            ci_prepare_head: { from: "$ci-prepare.output.head", if_skipped: null }
             pr: { from: "$pr.output", if_skipped: null }
             ci_summary: { from: "$ci.output.summary", if_skipped: null }
             threads_open: { from: "$threads.output.open", if_skipped: null }
@@ -365,6 +367,7 @@ nodes:
             type: object
             properties:
               ci_pr: { type: [object, 'null'] }
+              ci_head: { type: [string, 'null'] }
               round: { type: integer }
               done: { type: boolean }
               ready: { type: boolean }
@@ -433,6 +436,7 @@ nodes:
       properties:
         ready: { type: boolean }
         ci_pr: { type: [object, 'null'] }
+        ci_head: { type: [string, 'null'] }
         ci_source: { type: string, enum: [gh, forge] }
         # The last round's reason, or `failed` (`pr_create_unresolved` after an
         # unresolved PR create) when a node failure ended the run.

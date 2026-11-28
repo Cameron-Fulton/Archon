@@ -10,7 +10,7 @@
 # resolve — a pass here is proof the report is built from the delivered value and nothing
 # the checkout happens to be sitting on.
 forge: { source: forge }
-deliver__forge: { source: forge }
+deliver__forge: { source: forge, factory_ci: false }
 triage__triage:
   decision: { contract: READY, route: deliver }
   type: { value: feature, reason: "stub: asks for new behavior" }

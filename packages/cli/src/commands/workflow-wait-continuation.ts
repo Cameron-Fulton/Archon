@@ -52,9 +52,10 @@ export function isFactorySupervisedWait(pending: PendingWaitContinuation): boole
   return (
     wait?.kind === 'quota' ||
     (wait?.kind === 'event' &&
-      wait.owner === 'loop_group' &&
-      wait.nodeId === 'await-checks' &&
-      wait.bodyWaitId === 'ci-pause' &&
+      ((wait.owner === 'node' && wait.nodeId === 'ci-admission') ||
+        (wait.owner === 'loop_group' &&
+          wait.nodeId === 'await-checks' &&
+          wait.bodyWaitId === 'ci-pause')) &&
       /^factory\.ci\.[1-9]\d{0,14}\.[0-9a-f]{40}$/.test(wait.event))
   );
 }
