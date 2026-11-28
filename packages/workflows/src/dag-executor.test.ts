@@ -3920,7 +3920,8 @@ describe('executeDagWorkflow -- node-level retry for transient errors', () => {
       // Keep the test fast without weakening the policy: the rate-limit backoff is flat
       // ~45s in production, so clamp the sleep, not the budget.
       const realSetTimeout = globalThis.setTimeout;
-      globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 1)) as typeof setTimeout;
+      globalThis.setTimeout = ((fn: () => void, delay = 0) =>
+        realSetTimeout(fn, delay >= 22_500 && delay <= 67_500 ? 1 : delay)) as typeof setTimeout;
       try {
         let callCount = 0;
         mockSendQueryDag.mockImplementation(async function* () {
@@ -3940,13 +3941,23 @@ describe('executeDagWorkflow -- node-level retry for transient errors', () => {
             conversationId: 'conv-dag-retry-ratelimit',
             cwd: testDir,
             workflow: {
-              name: 'dag-retry-ratelimit',
+              name: 'archon-review',
               nodes: [
+                { id: 'mode', kind: 'exec', runtime: 'sh', script: 'true' },
                 {
-                  id: 'my-node',
+                  id: 'scope',
                   kind: 'agent',
                   source: { kind: 'command', name: 'my-cmd' },
+                  depends_on: ['mode'],
                   retry: { max_attempts: 1, delay_ms: 1 },
+                },
+                {
+                  id: 'review-complete',
+                  kind: 'exec',
+                  runtime: 'sh',
+                  script: 'true',
+                  depends_on: ['scope'],
+                  trigger_rule: 'all_done',
                 },
               ],
             },
@@ -3957,7 +3968,13 @@ describe('executeDagWorkflow -- node-level retry for transient errors', () => {
         // max_attempts would allow 2 attempts; a rate-limited failure widens the
         // budget to RATE_LIMIT_MAX_RETRIES retries.
         expect(callCount).toBe(1 + RATE_LIMIT_MAX_RETRIES);
-        expect(mockDeps.store.failWorkflowRun as ReturnType<typeof mock>).toHaveBeenCalled();
+        const terminal = mockDeps.store.failWorkflowRun as ReturnType<typeof mock>;
+        expect(terminal).toHaveBeenCalledTimes(1);
+        const call = terminal.mock.calls[0] ?? [];
+        expect(call[3]).toBe(typed ? true : undefined);
+        expect(mockDeps.store.createWorkflowEvent).toHaveBeenCalledWith(
+          expect.objectContaining({ step_name: 'review-complete', event_type: 'node_completed' })
+        );
         const failed = (mockDeps.store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls
           .map(([event]) => event)
           .filter(event => event.event_type === 'node_failed');

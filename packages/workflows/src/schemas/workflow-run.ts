@@ -235,6 +235,7 @@ export const nodeOutputSchema = z.discriminatedUnion('state', [
     output: z.string(),
     sessionId: z.string().optional(),
     error: z.string(),
+    rateLimited: z.literal(true).optional(),
     structuredOutput: z.unknown().optional(),
     declaredFields: z.array(z.string()).optional(),
     /** Set by a producer whose failure is a deterministic diagnosis of its own output

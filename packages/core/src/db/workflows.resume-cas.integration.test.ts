@@ -104,6 +104,23 @@ describe('resumeWorkflowRun — real SQLite (CAS + orphan recovery)', () => {
     expect((await resumeWorkflowRun('failed')).status).toBe('running');
   });
 
+  test('persists a typed review limit with failure and clears it on a different failure', async () => {
+    const id = 'review-rate-limited';
+    await seed(id, 'running', "datetime('now')", { unrelated: 'keep' });
+    await failWorkflowRun(id, 'Quota exhausted', undefined, true);
+    expect(await getWorkflowRun(id)).toMatchObject({
+      status: 'failed',
+      metadata: { review_scope_rate_limited: true, unrelated: 'keep' },
+    });
+
+    await resumeWorkflowRun(id);
+    await failWorkflowRun(id, 'Unrelated failure');
+    const failed = await getWorkflowRun(id);
+    expect(failed?.status).toBe('failed');
+    expect(failed?.metadata).toMatchObject({ error: 'Unrelated failure', unrelated: 'keep' });
+    expect(failed?.metadata).not.toHaveProperty('review_scope_rate_limited');
+  });
+
   test('clears a failed run error when resuming, preserving it as an event', async () => {
     // #2329: a run that failed, resumed and completed kept rendering its old
     // error. #2348: for the motivating run the error lived ONLY in metadata —

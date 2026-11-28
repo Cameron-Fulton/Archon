@@ -300,7 +300,8 @@ export interface IWorkflowStore extends IRunTreeStore, IWorkflowRunNodeSessionSt
   failWorkflowRun(
     id: string,
     error: string,
-    scheduledResume?: ScheduledWorkflowResume
+    scheduledResume?: ScheduledWorkflowResume,
+    reviewScopeRateLimited?: true
   ): Promise<void>;
   /**
    * Pause a running run for human review, stamping the approval context. Optional
