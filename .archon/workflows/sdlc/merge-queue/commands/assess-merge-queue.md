@@ -50,6 +50,14 @@ every whole-batch eligibility condition above passes. The deterministic gate, no
 lone ready claim, decides eligibility. No code changes, branch switches, custom
 worktrees, or agent subprocesses.
 
+For a single-PR preview, report `ci_only_refusal=true` only when failed
+required checks are the sole reason the batch cannot proceed. Confirm the
+exact PR, current head, independent review, validation, method and plan
+evidence first. Keep `holds` and the plan's `reasons` empty in this one case.
+Set `ci_only_refusal=false` for pending or unreadable status, or any other
+refusal even when it would produce no hold comment. The gate records this
+classification separately from merge authorization.
+
 Return a unique subset of requested PRs in `holds`, or an empty list when no
 comment should change. Use `action=hold` only for a
 reason the PR's next commit can fix — an unmet acceptance or project runtime

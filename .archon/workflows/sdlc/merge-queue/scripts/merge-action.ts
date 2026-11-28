@@ -123,7 +123,6 @@ function gate(): void {
   const current = plan();
   const method = assessment.method;
   const reasons: string[] = [];
-  if (assessment.eligible !== true) reasons.push('the assessed batch is not eligible');
   if (!validPlan(current.value)) reasons.push('merge plan entries are missing or invalid');
   if (!isMethod(method) || current.value.method !== method) {
     reasons.push('merge method is missing, conflicting, or unsupported');
@@ -134,24 +133,38 @@ function gate(): void {
   if (assessment.plan_digest !== current.digest) {
     reasons.push('merge plan digest does not match the assessed file');
   }
+  const ciNotPassing = assessment.ci_requirement === 'required' && assessment.checks_state !== 'passing';
   if (assessment.ci_requirement === 'none') {
     if (assessment.checks_state !== 'not_applicable') {
       reasons.push('known no-required-CI must use the not_applicable checks state');
     }
-  } else if (assessment.ci_requirement === 'required') {
-    if (assessment.checks_state !== 'passing') reasons.push('required checks are not passing');
-  } else {
+  } else if (assessment.ci_requirement !== 'required') {
     reasons.push('required CI policy is unknown');
   }
   if (assessment.validation_verified !== true) reasons.push('independent validation is not verified');
   if (assessment.review_verified !== true) reasons.push('independent review is not verified');
   reasons.push(...evidenceReasons(current.value));
+  const entries = Array.isArray(current.value.pull_requests) ? current.value.pull_requests : [];
+  const entry = object(entries[0]);
+  const ciOnlyRefusal =
+    process.env.INPUTS_MODE === 'preview' &&
+    assessment.eligible === false &&
+    assessment.ci_only_refusal === true &&
+    ciNotPassing && assessment.checks_state === 'failing' &&
+    Array.isArray(assessment.holds) && assessment.holds.length === 0 &&
+    Array.isArray(current.value.reasons) && current.value.reasons.length === 0 &&
+    reasons.length === 0 && entries.length === 1
+      ? { pr_url: entry.url, head_sha: entry.head_sha }
+      : undefined;
+  if (assessment.eligible !== true) reasons.unshift('the assessed batch is not eligible');
+  if (ciNotPassing) reasons.push('required checks are not passing');
   console.log(
     JSON.stringify({
       ready: reasons.length === 0,
       summary: reasons.length > 0 ? reasons.join('; ') : String(assessment.summary ?? ''),
       method: isMethod(method) ? method : '',
       plan_digest: current.digest,
+      ...(ciOnlyRefusal ? { ci_only_refusal: ciOnlyRefusal } : {}),
     })
   );
 }
