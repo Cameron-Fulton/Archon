@@ -18,7 +18,11 @@ const plan = {
   reasons: [],
 };
 
-function readGate(assessment: Record<string, unknown> = {}, planChanges = {}, mode = 'preview') {
+function readGate(
+  assessment: Record<string, unknown> = {},
+  planChanges = {},
+  mode = 'preview'
+): Record<string, unknown> {
   const folder = mkdtempSync(join(tmpdir(), 'archon-queue-ci-refusal-'));
   try {
     const bytes = JSON.stringify({ ...plan, ...planChanges });
