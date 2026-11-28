@@ -320,10 +320,21 @@ type SdkErrorCode = SDKAssistantMessageError | 'unknown';
 export class ClaudeApiResultError extends Error {
   readonly sdkErrorCode: SdkErrorCode;
 
-  constructor(sdkErrorCode: SdkErrorCode, resultText: string) {
+  constructor(
+    sdkErrorCode: SdkErrorCode,
+    resultText: string,
+    readonly httpStatus?: number | null
+  ) {
     super(`Claude API error (${sdkErrorCode}): ${resultText}`);
     this.name = 'ClaudeApiResultError';
     this.sdkErrorCode = sdkErrorCode;
+  }
+
+  get rateLimited(): boolean {
+    return (
+      this.sdkErrorCode === 'rate_limit' ||
+      (this.sdkErrorCode === 'unknown' && this.httpStatus === 429)
+    );
   }
 }
 
@@ -1205,7 +1216,7 @@ async function* streamClaudeMessages(
           },
           'claude.result_api_error'
         );
-        throw new ClaudeApiResultError(code, text);
+        throw new ClaudeApiResultError(code, text, resultMsg.api_error_status);
       }
 
       // Fail-safe (never observed in practice): a synthetic error message

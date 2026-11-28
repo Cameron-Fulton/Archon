@@ -37,6 +37,7 @@ import type {
   OverlayChangeSummary,
 } from '@archon/providers/types';
 import { CONTAINER_ENV_DENYLIST, mergeTokenUsage } from '@archon/providers/types';
+import { ClaudeApiResultError } from '@archon/providers/claude/provider';
 import type { ContainerRunContext } from './container-context';
 import { WRITEBACK_GATE_NODE_ID } from './container-context';
 import {
@@ -2200,7 +2201,7 @@ async function executeNodeInternal(
     const usage = nodeUsageEventData();
     await logNodeError(logDir, workflowRun.id, node.id, error, usage);
 
-    deps.store
+    await deps.store
       .createWorkflowEvent({
         workflow_run_id: workflowRun.id,
         event_type: 'node_failed',
@@ -3291,7 +3292,11 @@ async function executeNodeInternal(
     } else {
       getLog().error({ err, nodeId: node.id }, 'dag_node_failed');
     }
-    return failAgentNode(failureMessage);
+    const rateLimited = !cancelled && err instanceof ClaudeApiResultError && err.rateLimited;
+    return failAgentNode(
+      failureMessage,
+      rateLimited ? { data: { failure_kind: 'rate_limited' } } : {}
+    );
   }
 }
 
