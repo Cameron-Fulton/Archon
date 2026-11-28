@@ -113,7 +113,8 @@ describe('resumeWorkflowRun — real SQLite (CAS + orphan recovery)', () => {
       metadata: { review_scope_rate_limited: true, unrelated: 'keep' },
     });
 
-    await resumeWorkflowRun(id);
+    const resumed = await resumeWorkflowRun(id);
+    expect(resumed.metadata.review_scope_rate_limited).toBeUndefined();
     await failWorkflowRun(id, 'Unrelated failure');
     const failed = await getWorkflowRun(id);
     expect(failed?.status).toBe('failed');
@@ -942,7 +943,10 @@ describe('durable wait continuation races — real SQLite', () => {
       waitingSince: '2026-08-24T11:00:00.000Z',
       message: 'Re-run the failing check, then resume.',
     };
-    await seed('attention-notification-failed', 'paused', "datetime('now')", { wait: attention });
+    await seed('attention-notification-failed', 'paused', "datetime('now')", {
+      wait: attention,
+      review_scope_rate_limited: true,
+    });
 
     await expect(
       failPausedAttentionWait(
@@ -959,6 +963,7 @@ describe('durable wait continuation races — real SQLite', () => {
       wait: attention,
       error: 'action-required notification was not delivered',
     });
+    expect(failed?.metadata).not.toHaveProperty('review_scope_rate_limited');
     expect(await countEvents('attention-notification-failed', 'workflow_failed')).toBe(1);
 
     await expect(
