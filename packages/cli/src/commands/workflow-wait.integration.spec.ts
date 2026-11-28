@@ -1117,6 +1117,41 @@ describe('a durable wait deadline is enforced by the owning process', () => {
     '  - id: wait-one\n    wait:\n      duration_ms: 1500\n' +
     '  - id: wait-two\n    depends_on: [wait-one]\n    wait:\n      duration_ms: 1500\n';
 
+  test('returns a supervised CI wait and resumes its same durable run', async () => {
+    const name = 'archon-deliver-factory';
+    const event = `factory.ci.42.${'a'.repeat(40)}`;
+    const fixture = makeFixture(
+      'archon-factory-ci-wait-',
+      {
+        [name]:
+          `name: ${name}\ndescription: Factory CI wait fixture.\nnodes:\n` +
+          "  - id: prepare\n    bash: 'echo ready'\n" +
+          '  - id: await-checks\n    depends_on: [prepare]\n    loop_group:\n' +
+          "      until_bash: 'test $ci-pause.output.status = expired'\n      max_iterations: 2\n" +
+          '      nodes:\n        - id: ci-pause\n          wait:\n' +
+          `            event: ${event}\n            deadline_ms: 7000\n` +
+          "  - id: finish\n    depends_on: [await-checks]\n    bash: 'echo done'\n",
+      },
+      { env: { ARCHON_WORK_ORDER_MODE: '1' } }
+    );
+    const started = await runCli(fixture, ['workflow', 'run', name, '--folder']);
+    if (started.exitCode !== 0) throw new Error(started.stdout + started.stderr);
+    const runId = /Run ([0-9a-f-]+) paused for its Factory supervisor/.exec(started.stdout)?.[1];
+    expect(runId).toBeDefined();
+    if (runId === undefined) return;
+    const wait = readEventWait(fixture.archonHome, runId);
+    expect(wait).toMatchObject({ event, nodeId: 'await-checks', bodyWaitId: 'ci-pause' });
+    expect(readRunStatus(fixture.archonHome, runId)).toBe('paused');
+    expect(countNodeCompletions(fixture.archonHome, runId, 'prepare')).toBe(1);
+    if (wait === undefined) return;
+    await Bun.sleep(Math.max(0, Date.parse(wait.resumeAt) - Date.now()) + 50);
+    const resumed = await runCli(fixture, ['workflow', 'resume', runId]);
+    if (resumed.exitCode !== 0) throw new Error(resumed.stdout + resumed.stderr);
+    expect(readRunStatus(fixture.archonHome, runId)).toBe('completed');
+    expect(countNodeCompletions(fixture.archonHome, runId, 'prepare')).toBe(1);
+    expect(countNodeCompletions(fixture.archonHome, runId, 'finish')).toBe(1);
+  }, 60_000);
+
   test('resumes a duration wait at its deadline and finishes the run', async () => {
     const fixture = makeFixture('archon-wait-duration-', { 'wait-duration': DURATION_WAIT });
     const { runId } = await launchDetached(fixture, 'wait-duration');

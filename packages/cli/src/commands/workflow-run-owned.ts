@@ -16,6 +16,7 @@ import {
   awaitDurableWaitDeadline,
   buildWaitResumeAttempt,
   isResumeSuperseded,
+  isFactorySupervisedWait,
 } from './workflow-wait-continuation';
 import {
   admitRunExecution,
@@ -136,6 +137,12 @@ export async function workflowRunCommand(
       throw error;
     }
     if (pending === undefined) return;
+    if (!detachedProcessOwner && isFactorySupervisedWait(pending)) {
+      // The Factory owns the next lease. Return only after the attempt has closed
+      // its live owner and the engine has recorded the exact durable wait.
+      console.log(`Run ${pending.run.id} paused for its Factory supervisor.`);
+      return;
+    }
     if ((await awaitDurableWaitDeadline(host, pending.run.id, pending.wait)) === 'stop') return;
     attempt = await buildWaitResumeAttempt(host, pending.run, pending.destination, pending.wait);
   }

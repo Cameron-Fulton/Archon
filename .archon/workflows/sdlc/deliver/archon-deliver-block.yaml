@@ -58,6 +58,10 @@ inputs:
       reads or writes the issue tracker, review threads, or loop-owned PR
       descriptions. Also enabled by ARCHON_WORK_ORDER_MODE=1.
 
+  factory_ci:
+    default: "false"
+    description: Factory work orders prepare CI here and supervise it in their entry workflow.
+
 # A composed caller reads the report: ready with the pull request's URL, or not
 # ready with the reason the rounds ended. Not ready is a valid completion, like
 # `delivered: false` in the callers. A delivery that broke still completes the
@@ -74,11 +78,13 @@ nodes:
     runtime: bun
     with:
       work_order_mode: "$INPUTS.work_order_mode"
+      factory_ci: "$INPUTS.factory_ci"
     output_format:
       type: object
       properties:
         source: { type: string, enum: [gh, forge] }
-      required: [source]
+        factory_ci: { type: boolean }
+      required: [source, factory_ci]
 
   # One round: implement → draft PR → review → (simplify → reshape → rereview) →
   # settle-threads → CI → threads. Open review findings, an unresolved review thread, or a red CI the change
@@ -276,7 +282,7 @@ nodes:
             pr: "$pr.output"
             source: "$forge.output.source"
           # `&&` short-circuits, so a skipped node's output is never read.
-          when: "$review.output.ready == true && $simplify.output.findings == false || $review.output.ready == true && $simplify.output.findings == true && $rereview.output.ready == true"
+          when: "$forge.output.factory_ci == false && $review.output.ready == true && $simplify.output.findings == false || $forge.output.factory_ci == false && $review.output.ready == true && $simplify.output.findings == true && $rereview.output.ready == true"
           output_format:
             type: object
             properties:
@@ -286,12 +292,29 @@ nodes:
               summary: { type: string, pattern: '\S' }
             required: [state, rerun, summary]
 
+        - id: ci-prepare
+          script: factory-ci-prepare
+          runtime: bun
+          depends_on: [pr, review, simplify, rereview, settle-threads]
+          trigger_rule: none_failed_min_one_success
+          when: "$forge.output.factory_ci == true && $review.output.ready == true && $simplify.output.findings == false || $forge.output.factory_ci == true && $review.output.ready == true && $simplify.output.findings == true && $rereview.output.ready == true"
+          with:
+            pr: "$pr.output"
+            source: "$forge.output.source"
+            work_order_mode: "$INPUTS.work_order_mode"
+          output_format:
+            type: object
+            properties:
+              state: { type: string, enum: [pr_caused, awaiting_ci] }
+              summary: { type: string }
+            required: [state, summary]
+
         # Posts and resolves settle-threads' answers, then reads what is still open,
         # after CI so threads posted during the round count.
         - id: threads
           script: threads
           runtime: bun
-          depends_on: [pr, review, rereview, ci, settle-threads]
+          depends_on: [pr, review, rereview, ci, ci-prepare, settle-threads]
           trigger_rule: none_failed_min_one_success
           with:
             pr: "$pr.output"
@@ -309,7 +332,7 @@ nodes:
         - id: round
           script: round
           runtime: bun
-          depends_on: [implement, pr, review, rereview, ci, threads]
+          depends_on: [implement, pr, review, rereview, ci, ci-prepare, threads]
           trigger_rule: all_done
           with:
             previous: "$LOOP_PREV.round.output.round"
@@ -329,6 +352,9 @@ nodes:
             rereview_summary: { from: "$rereview.output.findings_summary", if_skipped: null }
             rereview_contract_left: { from: "$rereview.output.contract_left", if_skipped: null }
             ci: { from: "$ci.output.state", if_skipped: null }
+            ci_prepare: { from: "$ci-prepare.output.state", if_skipped: null }
+            ci_prepare_summary: { from: "$ci-prepare.output.summary", if_skipped: null }
+            pr: { from: "$pr.output", if_skipped: null }
             ci_summary: { from: "$ci.output.summary", if_skipped: null }
             threads_open: { from: "$threads.output.open", if_skipped: null }
             threads_summary: { from: "$threads.output.summary", if_skipped: null }
@@ -338,6 +364,7 @@ nodes:
           output_format:
             type: object
             properties:
+              ci_pr: { type: [object, 'null'] }
               round: { type: integer }
               done: { type: boolean }
               ready: { type: boolean }
@@ -405,6 +432,8 @@ nodes:
       type: object
       properties:
         ready: { type: boolean }
+        ci_pr: { type: [object, 'null'] }
+        ci_source: { type: string, enum: [gh, forge] }
         # The last round's reason, or `failed` (`pr_create_unresolved` after an
         # unresolved PR create) when a node failure ended the run.
         reason: { type: string }

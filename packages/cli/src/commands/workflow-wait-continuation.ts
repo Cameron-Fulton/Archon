@@ -40,6 +40,25 @@ export interface PendingWaitContinuation {
   destination: RunDestination;
 }
 
+/** Only this foreground work-order workflow delegates its clock to the Factory. */
+export function isFactorySupervisedWait(pending: PendingWaitContinuation): boolean {
+  if (
+    process.env.ARCHON_WORK_ORDER_MODE !== '1' ||
+    pending.run.workflow_name !== 'archon-deliver-factory' ||
+    pending.wait.signaled
+  )
+    return false;
+  const wait = pendingWorkflowWaitDeadline(pending.run);
+  return (
+    wait?.kind === 'quota' ||
+    (wait?.kind === 'event' &&
+      wait.owner === 'loop_group' &&
+      wait.nodeId === 'await-checks' &&
+      wait.bodyWaitId === 'ci-pause' &&
+      /^factory\.ci\.[1-9]\d{0,14}\.[0-9a-f]{40}$/.test(wait.event))
+  );
+}
+
 /**
  * Read the wait this process owns off a run row, if any.
  *

@@ -10,7 +10,7 @@ try {
     process.env.INPUTS_WORK_ORDER_MODE
   );
   note(detail);
-  emit({ source });
+  emit({ source, factory_ci: process.env.INPUTS_FACTORY_CI === 'true' });
 } catch (error) {
   refuse(`forge-check: ${error instanceof Error ? error.message : String(error)}`);
 }

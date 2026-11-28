@@ -1,0 +1,112 @@
+name: archon-deliver-factory
+description: |
+  Supervised delivery from a pinned Factory work order. Reuses delivery review
+  and preparation, then parks the run between reads of CI for the reviewed head.
+  The Factory resumes the same run. The protected merge lane owns the pull
+  request after delivery.
+
+inputs:
+  work:
+    required: true
+    description: The pinned work order.
+  pull_request:
+    default: ""
+    description: An existing Factory pull request this delivery must continue.
+
+returns: result
+outcome_field: ready
+
+nodes:
+  - id: deliver
+    include: archon-deliver-block
+    with:
+      work: "$INPUTS.work"
+      pull_request: "$INPUTS.pull_request"
+      work_order_mode: "true"
+      factory_ci: "true"
+
+  - id: target
+    script: factory-ci-target
+    runtime: bun
+    depends_on: [deliver]
+    when: "$deliver.output.reason == 'awaiting_ci'"
+    with:
+      pr: "$deliver.output.ci_pr"
+      source: "$deliver.output.ci_source"
+    output_format:
+      type: object
+      properties:
+        head: { type: string }
+        event: { type: string }
+      required: [head, event]
+
+  - id: await-checks
+    depends_on: [target]
+    loop_group:
+      until_bash: 'test $ci-probe.output.state != pending'
+      max_iterations: 13
+      nodes:
+        - id: ci-probe
+          script: factory-ci-probe
+          runtime: bun
+          with:
+            pr: "$deliver.output.ci_pr"
+            source: "$deliver.output.ci_source"
+            head: "$target.output.head"
+          output_format:
+            type: object
+            properties:
+              state: { type: string, enum: [pending, green, red, unavailable] }
+            required: [state]
+        - id: ci-pause
+          depends_on: [ci-probe]
+          when: "$ci-probe.output.state == 'pending'"
+          wait:
+            event: "$target.output.event"
+            deadline_ms: 300000
+
+  - id: final-checks
+    script: factory-ci-probe
+    runtime: bun
+    depends_on: [await-checks]
+    with:
+      pr: "$deliver.output.ci_pr"
+      source: "$deliver.output.ci_source"
+      head: "$target.output.head"
+
+  - id: judge-red
+    command: judge-red
+    model: medium
+    context: fresh
+    mutates_checkout: false
+    depends_on: [final-checks]
+    when: "$final-checks.output.state == 'red'"
+    with:
+      pr: "$deliver.output.ci_pr"
+      source: "$deliver.output.ci_source"
+      head: "$target.output.head"
+    output_format:
+      type: object
+      properties:
+        state: { type: string, enum: [pr_caused, other] }
+        rerun: { type: string, enum: [none] }
+        summary: { type: string, pattern: '\S' }
+      required: [state, rerun, summary]
+
+  - id: result
+    script: factory-ci-result
+    runtime: bun
+    depends_on: [deliver, target, final-checks, judge-red]
+    trigger_rule: none_failed_min_one_success
+    with:
+      delivery: "$deliver.output"
+      checks: { from: "$final-checks.output.state", if_skipped: null }
+      judgment: { from: "$judge-red.output.state", if_skipped: null }
+      head: { from: "$target.output.head", if_skipped: null }
+    output_format:
+      type: object
+      properties:
+        ready: { type: boolean }
+        pr_url: { type: string }
+        head: { type: [string, 'null'] }
+      required: [ready, pr_url, head]

@@ -37,7 +37,8 @@ type Ended =
   | 'replan'
   | 'ask'
   | 'ci_pr_caused'
-  | 'ci_other';
+  | 'ci_other'
+  | 'awaiting_ci';
 
 const previous = Number.parseInt(text(process.env.INPUTS_PREVIOUS), 10);
 const round = (Number.isNaN(previous) ? 0 : previous) + 1;
@@ -48,7 +49,8 @@ const rereviewed = ['true', 'false'].includes(text(process.env.INPUTS_REREVIEW_R
 const reviewReady = text(rereviewed ? process.env.INPUTS_REREVIEW_READY : process.env.INPUTS_REVIEW_READY);
 const reviewAction = text(rereviewed ? process.env.INPUTS_REREVIEW_ACTION : process.env.INPUTS_REVIEW_ACTION);
 const reviewSummary = rereviewed ? process.env.INPUTS_REREVIEW_SUMMARY : process.env.INPUTS_REVIEW_SUMMARY;
-const ci = text(process.env.INPUTS_CI);
+const prepared = text(process.env.INPUTS_CI_PREPARE);
+const ci = prepared === 'null' || prepared === '' ? text(process.env.INPUTS_CI) : prepared;
 const prUrl = text(process.env.INPUTS_PR_URL);
 const threadsOpen = text(process.env.INPUTS_THREADS_OPEN);
 const contractLeft = nullableJson(
@@ -67,7 +69,10 @@ function decide(): { reason: Ended; again: boolean; summary: string | undefined 
     }
     return { reason: 'review_open', again: true, summary: reviewSummary };
   }
-  const ciSummary = process.env.INPUTS_CI_SUMMARY;
+  const ciSummary = prepared === 'null' || prepared === ''
+    ? process.env.INPUTS_CI_SUMMARY
+    : process.env.INPUTS_CI_PREPARE_SUMMARY;
+  if (ci === 'awaiting_ci') return { reason: 'awaiting_ci', again: false, summary: ciSummary };
   if (ci === 'pr_caused') return { reason: 'ci_pr_caused', again: true, summary: ciSummary };
   if (ci !== 'green') return { reason: 'ci_other', again: false, summary: ciSummary };
   // An open thread is unjudged work; one settle-threads could not settle needs a decision.
@@ -87,6 +92,7 @@ emit({
   done: !again,
   ready: reason === 'delivered',
   reason,
+  ci_pr: reason === 'awaiting_ci' ? nullableJson(process.env.INPUTS_PR) : null,
   // A round whose implementer stopped opens no pull request; an earlier round's stands.
   pr_url: prUrl === 'null' ? text(process.env.INPUTS_PREVIOUS_PR_URL) : prUrl,
   // The next round's review continues from the last published report, if any.
