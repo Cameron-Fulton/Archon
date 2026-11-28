@@ -1105,8 +1105,8 @@ describe('workflows database', () => {
       mockQuery.mockResolvedValue(createQueryResult([], 1));
       await failWorkflowRun('review-run', 'Quota exhausted', undefined, true);
       await failWorkflowRun('review-run', 'Unrelated failure');
-      const writes = mockQuery.mock.calls.filter(([sql]) =>
-        String(sql).includes("SET status = 'failed'")
+      const writes = (mockQuery.mock.calls as [string, unknown[]][]).filter(([sql]) =>
+        sql.includes("SET status = 'failed'")
       );
       expect(writes).toHaveLength(2);
       for (const [sql] of writes) expect(sql).toContain("- 'review_scope_rate_limited'");
