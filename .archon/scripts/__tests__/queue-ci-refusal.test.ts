@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
+import { removeTempTree } from '@archon/paths/test-utils';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -42,7 +43,7 @@ function readGate(assessment: Record<string, unknown> = {}, planChanges = {}, mo
     if (result.exitCode !== 0) throw new Error(result.stderr.toString());
     return JSON.parse(result.stdout.toString()) as Record<string, unknown>;
   } finally {
-    rmSync(folder, { recursive: true, force: true });
+    removeTempTree(folder);
   }
 }
 
