@@ -15,6 +15,7 @@ import { existsSync, unlinkSync } from 'fs';
 import { join, normalize, sep } from 'path';
 import { tmpdir } from 'os';
 import * as git from '@archon/git';
+import { ClaudeApiResultError } from '@archon/providers/claude/provider';
 import { RATE_LIMIT_MAX_RETRIES } from './executor-shared';
 
 // --- Mock logger (MUST come before imports of modules under test) ---
@@ -3913,51 +3914,79 @@ describe('executeDagWorkflow -- node-level retry for transient errors', () => {
     expect(mockDeps.store.failWorkflowRun as ReturnType<typeof mock>).toHaveBeenCalled();
   }, 5_000);
 
-  it('a rate-limited failure earns the widened rate-limit retry budget — #2706', async () => {
-    // Keep the test fast without weakening the policy: the rate-limit backoff is flat
-    // ~45s in production, so clamp the sleep, not the budget.
-    const realSetTimeout = globalThis.setTimeout;
-    globalThis.setTimeout = ((fn: () => void) => realSetTimeout(fn, 1)) as typeof setTimeout;
-    try {
-      let callCount = 0;
-      mockSendQueryDag.mockImplementation(async function* () {
-        callCount++;
-        throw new Error('429 too many requests: provider overloaded');
-      });
+  it.each([true, false])(
+    'records typed rate limits without changing retries: %s',
+    async typed => {
+      // Keep the test fast without weakening the policy: the rate-limit backoff is flat
+      // ~45s in production, so clamp the sleep, not the budget.
+      const realSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: () => void, delay = 0) =>
+        realSetTimeout(fn, delay >= 22_500 && delay <= 67_500 ? 1 : delay)) as typeof setTimeout;
+      try {
+        let callCount = 0;
+        mockSendQueryDag.mockImplementation(async function* () {
+          callCount++;
+          if (typed) throw new ClaudeApiResultError('unknown', '429 too many requests', 429);
+          throw new Error('429 too many requests: provider overloaded');
+        });
 
-      const mockDeps = createMockDeps();
-      const platform = createMockPlatform();
-      const workflowRun = makeWorkflowRun('dag-retry-ratelimit-run');
+        const mockDeps = createMockDeps();
+        const platform = createMockPlatform();
+        const workflowRun = makeWorkflowRun('dag-retry-ratelimit-run');
 
-      await executeDagWorkflow(
-        dagOptions({
-          deps: mockDeps,
-          platform,
-          conversationId: 'conv-dag-retry-ratelimit',
-          cwd: testDir,
-          workflow: {
-            name: 'dag-retry-ratelimit',
-            nodes: [
-              {
-                id: 'my-node',
-                kind: 'agent',
-                source: { kind: 'command', name: 'my-cmd' },
-                retry: { max_attempts: 1, delay_ms: 1 },
-              },
-            ],
-          },
-          workflowRun,
-        })
-      );
+        await executeDagWorkflow(
+          dagOptions({
+            deps: mockDeps,
+            platform,
+            conversationId: 'conv-dag-retry-ratelimit',
+            cwd: testDir,
+            workflow: {
+              name: 'archon-review',
+              nodes: [
+                { id: 'mode', kind: 'exec', runtime: 'sh', script: 'true' },
+                {
+                  id: 'scope',
+                  kind: 'agent',
+                  source: { kind: 'command', name: 'my-cmd' },
+                  depends_on: ['mode'],
+                  retry: { max_attempts: 1, delay_ms: 1 },
+                },
+                {
+                  id: 'review-complete',
+                  kind: 'exec',
+                  runtime: 'sh',
+                  script: 'true',
+                  depends_on: ['scope'],
+                  trigger_rule: 'all_done',
+                },
+              ],
+            },
+            workflowRun,
+          })
+        );
 
-      // max_attempts would allow 2 attempts; a rate-limited failure widens the
-      // budget to RATE_LIMIT_MAX_RETRIES retries.
-      expect(callCount).toBe(1 + RATE_LIMIT_MAX_RETRIES);
-      expect(mockDeps.store.failWorkflowRun as ReturnType<typeof mock>).toHaveBeenCalled();
-    } finally {
-      globalThis.setTimeout = realSetTimeout;
-    }
-  }, 10_000);
+        // max_attempts would allow 2 attempts; a rate-limited failure widens the
+        // budget to RATE_LIMIT_MAX_RETRIES retries.
+        expect(callCount).toBe(1 + RATE_LIMIT_MAX_RETRIES);
+        const terminal = mockDeps.store.failWorkflowRun as ReturnType<typeof mock>;
+        expect(terminal).toHaveBeenCalledTimes(1);
+        const call = terminal.mock.calls[0] ?? [];
+        expect(call[3]).toBe(typed ? true : undefined);
+        expect(mockDeps.store.createWorkflowEvent).toHaveBeenCalledWith(
+          expect.objectContaining({ step_name: 'review-complete', event_type: 'node_completed' })
+        );
+        const failed = (mockDeps.store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls
+          .map(([event]) => event)
+          .filter(event => event.event_type === 'node_failed');
+        expect(failed).toHaveLength(1 + RATE_LIMIT_MAX_RETRIES);
+        for (const event of failed)
+          expect(event.data.failure_kind).toBe(typed ? 'rate_limited' : undefined);
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+      }
+    },
+    10_000
+  );
 
   it('a rate-limited node recovers when the provider sheds load mid-budget — #2706', async () => {
     const realSetTimeout = globalThis.setTimeout;

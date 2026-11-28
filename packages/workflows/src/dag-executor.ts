@@ -37,6 +37,7 @@ import type {
   OverlayChangeSummary,
 } from '@archon/providers/types';
 import { CONTAINER_ENV_DENYLIST, mergeTokenUsage } from '@archon/providers/types';
+import { ClaudeApiResultError } from '@archon/providers/claude/provider';
 import type { ContainerRunContext } from './container-context';
 import { WRITEBACK_GATE_NODE_ID } from './container-context';
 import {
@@ -2195,7 +2196,7 @@ async function executeNodeInternal(
   // transcript, persisted event, emitter, and throttle cleanup cannot drift.
   const failAgentNode = async (
     error: string,
-    extras: { output?: string; data?: Record<string, unknown> } = {}
+    extras: { output?: string; data?: Record<string, unknown>; rateLimited?: true } = {}
   ): Promise<NodeExecutionResult> => {
     const usage = nodeUsageEventData();
     await logNodeError(logDir, workflowRun.id, node.id, error, usage);
@@ -2236,6 +2237,7 @@ async function executeNodeInternal(
       state: 'failed',
       output: extras.output ?? '',
       error,
+      ...(extras.rateLimited === true ? { rateLimited: true } : {}),
       costUsd: nodeCostUsd,
       ...(nodeTokens !== undefined ? { tokens: nodeTokens } : {}),
     };
@@ -3291,7 +3293,11 @@ async function executeNodeInternal(
     } else {
       getLog().error({ err, nodeId: node.id }, 'dag_node_failed');
     }
-    return failAgentNode(failureMessage);
+    const rateLimited = !cancelled && err instanceof ClaudeApiResultError && err.rateLimited;
+    return failAgentNode(
+      failureMessage,
+      rateLimited ? { rateLimited: true, data: { failure_kind: 'rate_limited' } } : {}
+    );
   }
 }
 
@@ -12280,6 +12286,12 @@ export async function executeDagWorkflow(
       .map(([id, o]) => `'${id}': ${o.state === 'failed' ? o.error : 'unknown'}`)
       .join('; ');
     const failMsg = `DAG workflow '${workflow.name}' completed with failures: ${failedNodes}`;
+    const scope = nodeOutputs.get('scope');
+    const reviewScopeRateLimited =
+      workflow.name === 'archon-review' &&
+      nodeCounts.failed === 1 &&
+      scope?.state === 'failed' &&
+      scope.rateLimited === true;
     // Anonymous telemetry: terminal failure (some nodes failed).
     captureWorkflowCompleted({
       outcome: 'failed',
@@ -12322,7 +12334,9 @@ export async function executeDagWorkflow(
     // unconditionally, so a rejection must not silence the log file, the live event,
     // the telemetry, or the user's notification.
     await requireTerminalStatusWrite(
-      deps.store.failWorkflowRun(workflowRun.id, failMsg, scheduledResume),
+      reviewScopeRateLimited
+        ? deps.store.failWorkflowRun(workflowRun.id, failMsg, scheduledResume, true)
+        : deps.store.failWorkflowRun(workflowRun.id, failMsg, scheduledResume),
       { workflowRunId: workflowRun.id, site: 'dag.node_failure_fail' }
     );
     // The ordinary path does NOT throw — the outer executor.ts catch would duplicate the

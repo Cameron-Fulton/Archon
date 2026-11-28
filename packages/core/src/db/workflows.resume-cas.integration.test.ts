@@ -104,6 +104,24 @@ describe('resumeWorkflowRun — real SQLite (CAS + orphan recovery)', () => {
     expect((await resumeWorkflowRun('failed')).status).toBe('running');
   });
 
+  test('persists a typed review limit with failure and clears it on a different failure', async () => {
+    const id = 'review-rate-limited';
+    await seed(id, 'running', "datetime('now')", { unrelated: 'keep' });
+    await failWorkflowRun(id, 'Quota exhausted', undefined, true);
+    expect(await getWorkflowRun(id)).toMatchObject({
+      status: 'failed',
+      metadata: { review_scope_rate_limited: true, unrelated: 'keep' },
+    });
+
+    const resumed = await resumeWorkflowRun(id);
+    expect(resumed.metadata.review_scope_rate_limited).toBeUndefined();
+    await failWorkflowRun(id, 'Unrelated failure');
+    const failed = await getWorkflowRun(id);
+    expect(failed?.status).toBe('failed');
+    expect(failed?.metadata).toMatchObject({ error: 'Unrelated failure', unrelated: 'keep' });
+    expect(failed?.metadata).not.toHaveProperty('review_scope_rate_limited');
+  });
+
   test('clears a failed run error when resuming, preserving it as an event', async () => {
     // #2329: a run that failed, resumed and completed kept rendering its old
     // error. #2348: for the motivating run the error lived ONLY in metadata —
@@ -925,7 +943,10 @@ describe('durable wait continuation races — real SQLite', () => {
       waitingSince: '2026-08-24T11:00:00.000Z',
       message: 'Re-run the failing check, then resume.',
     };
-    await seed('attention-notification-failed', 'paused', "datetime('now')", { wait: attention });
+    await seed('attention-notification-failed', 'paused', "datetime('now')", {
+      wait: attention,
+      review_scope_rate_limited: true,
+    });
 
     await expect(
       failPausedAttentionWait(
@@ -942,6 +963,7 @@ describe('durable wait continuation races — real SQLite', () => {
       wait: attention,
       error: 'action-required notification was not delivered',
     });
+    expect(failed?.metadata).not.toHaveProperty('review_scope_rate_limited');
     expect(await countEvents('attention-notification-failed', 'workflow_failed')).toBe(1);
 
     await expect(

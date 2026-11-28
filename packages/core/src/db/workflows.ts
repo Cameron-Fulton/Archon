@@ -956,6 +956,9 @@ export async function resumeWorkflowRun(
       const metadataPatch = {
         error: null,
         continuation_retry_at: null,
+        ...(normalizeMetadata(prior?.metadata).review_scope_rate_limited === true
+          ? { review_scope_rate_limited: null }
+          : {}),
         ...(scheduled !== null && triggeredAt !== null
           ? { scheduled_resume: { ...scheduled, triggeredAt } }
           : {}),
@@ -1251,29 +1254,31 @@ export async function completeWorkflowRun(
 export async function failWorkflowRun(
   id: string,
   error: string,
-  scheduledResume?: ScheduledWorkflowResume
+  scheduledResume?: ScheduledWorkflowResume,
+  reviewScopeRateLimited?: true
 ): Promise<void> {
   const dialect = getDialect();
   const parsedSchedule =
     scheduledResume === undefined
       ? undefined
       : scheduledWorkflowResumeSchema.parse(scheduledResume);
-  const metadataWithoutScheduledResume =
+  const metadataWithoutPriorDisposition =
     getDatabaseType() === 'postgresql'
-      ? "metadata - 'scheduled_resume'"
-      : "json_remove(metadata, '$.scheduled_resume')";
+      ? "metadata - 'scheduled_resume' - 'review_scope_rate_limited'"
+      : "json_remove(metadata, '$.scheduled_resume', '$.review_scope_rate_limited')";
   let result: Awaited<ReturnType<IDatabase['query']>>;
   try {
     result = await getDatabase().withTransaction(async query => {
       const update = await query(
         `UPDATE remote_agent_workflow_runs
-         SET status = 'failed', completed_at = ${dialect.now()}, metadata = ${dialect.jsonMerge(metadataWithoutScheduledResume, 2)}
+         SET status = 'failed', completed_at = ${dialect.now()}, metadata = ${dialect.jsonMerge(metadataWithoutPriorDisposition, 2)}
          WHERE id = $1 AND status IN ('running', 'pending')`,
         [
           id,
           JSON.stringify({
             error,
             ...(parsedSchedule !== undefined ? { scheduled_resume: parsedSchedule } : {}),
+            ...(reviewScopeRateLimited === true ? { review_scope_rate_limited: true } : {}),
           }),
         ]
       );
@@ -1509,15 +1514,15 @@ export async function failPausedAttentionWait(
       : "json_extract(metadata, '$.wait.iteration')";
     ownerClauses.push(`${waitField('bodyWaitId')} = $5`, `${iterationField} = $6`);
   }
-  const metadataWithoutScheduledResume = postgres
-    ? "metadata - 'scheduled_resume'"
-    : "json_remove(metadata, '$.scheduled_resume')";
+  const metadataWithoutPriorDisposition = postgres
+    ? "metadata - 'scheduled_resume' - 'review_scope_rate_limited'"
+    : "json_remove(metadata, '$.scheduled_resume', '$.review_scope_rate_limited')";
 
   try {
     return await getDatabase().withTransaction(async query => {
       const result = await query(
         `UPDATE remote_agent_workflow_runs
-         SET status = 'failed', completed_at = ${dialect.now()}, metadata = ${dialect.jsonMerge(metadataWithoutScheduledResume, 2)}
+         SET status = 'failed', completed_at = ${dialect.now()}, metadata = ${dialect.jsonMerge(metadataWithoutPriorDisposition, 2)}
          WHERE id = $1
            AND status = 'paused'
            AND ${waitField('kind')} = 'attention'

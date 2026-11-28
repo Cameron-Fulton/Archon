@@ -3048,6 +3048,16 @@ describe('API error surfaced as text (#1797)', () => {
     expect(mockQuery).toHaveBeenCalledTimes(4);
   }, 5_000);
 
+  test('a typed HTTP 429 survives an SDK error without a synthetic message', async () => {
+    mockQuery.mockImplementation(async function* () {
+      yield { ...apiErrorResult('RESOURCE_EXHAUSTED'), api_error_status: 429 };
+    });
+
+    const { error } = await collect(client.sendQuery('test', '/workspace'));
+    expect(error).toMatchObject({ sdkErrorCode: 'unknown', httpStatus: 429, rateLimited: true });
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+  });
+
   test('400 tool-use-concurrency error with a catch-all code retries like a rate limit (#1341)', async () => {
     // The SDK types this transient 400 with a catch-all code ('unknown' here;
     // 'invalid_request' classifies identically), so code-only classification
