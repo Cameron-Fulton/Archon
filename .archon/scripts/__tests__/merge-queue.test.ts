@@ -242,14 +242,44 @@ describe('the merge record and the gate', () => {
       expect(judge(POLICY, ...required, review('COMPLETED', 'SUCCESS', 2), review('COMPLETED', 'FAILURE', 3)).state).toBe('red');
     });
 
-    test('a review with no verdict passes only where a required check stands in for it', () => {
-      for (const conclusion of ['NEUTRAL', 'SKIPPED']) {
-        expect(judge(POLICY, ...required, review('COMPLETED', conclusion)).state).toBe('green');
-        expect(judge({ ...POLICY, required: [] }, review('COMPLETED', conclusion))).toMatchObject({
-          state: 'decision',
-          decision: ['code-reviewer'],
-        });
-      }
+    test('a review with no verdict passes only where another required check stands in for it', () => {
+      expect(judge(POLICY, ...required, review('COMPLETED', 'NEUTRAL')).state).toBe('green');
+      expect(judge({ ...POLICY, required: [] }, review('COMPLETED', 'NEUTRAL'))).toMatchObject({
+        state: 'decision',
+        decision: ['code-reviewer'],
+      });
+      // The review check required by the base branch is no other check standing in for it.
+      expect(judge({ ...POLICY, required: ['code-reviewer'] }, review('COMPLETED', 'NEUTRAL'))).toMatchObject({
+        state: 'decision',
+        decision: ['code-reviewer'],
+      });
+      // A skipped review check never passes, and is never the change's to repair: a person decides.
+      expect(judge(POLICY, ...required, review('COMPLETED', 'SKIPPED'))).toMatchObject({
+        state: 'decision',
+        failing: [],
+        decision: ['code-reviewer'],
+      });
+    });
+
+    test('the base branch requiring the review check is read through that check alone, never waited on twice', () => {
+      const withReview: CheckPolicy = { ...POLICY, required: [...POLICY.required, 'code-reviewer'] };
+      expect(judge(withReview, ...required, review('COMPLETED', 'SUCCESS'))).toEqual({
+        state: 'green',
+        failing: [],
+        pending: [],
+        decision: [],
+      });
+      expect(judge(withReview, ...required, review('COMPLETED', 'NEUTRAL')).state).toBe('green');
+      expect(judge(withReview, ...required, review('COMPLETED', 'FAILURE'))).toMatchObject({
+        state: 'red',
+        failing: ['code-reviewer'],
+      });
+      expect(judge(withReview, ...required)).toMatchObject({ state: 'pending', pending: ['code-reviewer'] });
+      // Another App's run of that name still never counts as the review check.
+      expect(judge(withReview, ...required, review('COMPLETED', 'SUCCESS', 1, 'someone-else'))).toMatchObject({
+        state: 'pending',
+        pending: ['code-reviewer'],
+      });
     });
 
     test('the review check is named as <check name>@<app slug>', () => {

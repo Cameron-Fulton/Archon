@@ -198,7 +198,7 @@ export function withMerge(doc: WorkItem, change: MergeChange): WorkItem {
 
 /**
  * `decision`: nothing is red, but the named review check asks for a person's decision
- * (its `action_required`, or no verdict with no required check to stand in for it). It is
+ * (its `action_required`, or no verdict with no other required check to stand in for it). It is
  * never the change's to repair.
  */
 export const CHECK_STATES = ['none', 'pending', 'green', 'red', 'decision'] as const;
@@ -329,8 +329,13 @@ const ROLLUP = `statusCheckRollup { contexts(first: 100) { totalCount nodes {
 } } }`;
 
 const PASSED = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-/** The review check's own conclusions that are no verdict: they pass only where a required check stands in. */
-const NO_VERDICT = new Set(['NEUTRAL', 'SKIPPED']);
+/**
+ * The review check's own conclusion that is no verdict: it passes only where another required
+ * check stands in. A skipped review check never passes: a person decides it, as action_required.
+ */
+const NO_VERDICT = new Set(['NEUTRAL']);
+/** The review check's conclusions that ask a person, never the change, to act. */
+const FOR_A_PERSON = new Set(['ACTION_REQUIRED', 'SKIPPED']);
 
 /**
  * The check contexts on one commit, as the forge reports their machine states. Without a
@@ -339,9 +344,13 @@ const NO_VERDICT = new Set(['NEUTRAL', 'SKIPPED']);
  * check holds nothing:
  * - a required check that has not reported is pending, as one still running is;
  * - the review check is its newest run from its own App: success passes; action_required
- *   is a `decision` for a person, never red; neutral or skipped (no verdict) passes only
- *   where at least one required check counts, and is a decision otherwise; not reported or
- *   still running is pending; any other conclusion is red.
+ *   or skipped is a `decision` for a person, never red; neutral (no verdict) passes only
+ *   where at least one required check other than the review check counts, and is a
+ *   decision otherwise; not reported or still running is pending; any other conclusion is
+ *   red.
+ * - when the base branch requires the review check itself, that requirement is the review
+ *   check's own rule above, never also a required check waited on: its runs from its App
+ *   are read only as the review check.
  */
 export function checksOf(rollup: unknown, policy?: CheckPolicy): Checks {
   const contexts = record(record(rollup)?.contexts);
@@ -353,6 +362,8 @@ export function checksOf(rollup: unknown, policy?: CheckPolicy): Checks {
   const pending: string[] = [];
   const decision: string[] = [];
   const required = new Set(policy?.required ?? []);
+  // the required checks other than the review check: they alone can stand in for its missing verdict
+  if (policy !== undefined) required.delete(policy.review.name);
   const reported = new Set<string>();
   const reviewRuns: { id: number; status: string; conclusion: string }[] = [];
   for (const node of nodes) {
@@ -389,7 +400,7 @@ export function checksOf(rollup: unknown, policy?: CheckPolicy): Checks {
       undefined
     );
     if (newest === undefined || newest.status !== 'COMPLETED') pending.push(review);
-    else if (newest.conclusion === 'ACTION_REQUIRED') decision.push(review);
+    else if (FOR_A_PERSON.has(newest.conclusion)) decision.push(review);
     else if (NO_VERDICT.has(newest.conclusion)) {
       if (required.size === 0) decision.push(review);
     } else if (newest.conclusion !== 'SUCCESS') failing.push(review);
@@ -433,10 +444,13 @@ export function readCheckPolicy(repo: QualifiedPr['repo'], branch: string, revie
     '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context'
   );
   const names = [...classic.split('\n'), ...rules.split('\n')].map(line => line.trim()).filter(line => line !== '');
-  // Counting only required checks needs some: with none, the review check alone would stand
-  // for CI, and the gate command an agent pastes could loosen the gate that far.
-  if (names.length === 0) {
-    throw new Error(`a named review check needs ${branch} to require at least one check; it requires none`);
+  // Counting only required checks needs some besides the review check: with none, the review
+  // check alone would stand for CI, and the gate command an agent pastes could loosen the gate
+  // that far.
+  if (!names.some(name => name !== review.name)) {
+    throw new Error(
+      `a named review check needs ${branch} to require at least one check besides ${review.name}; it requires none`
+    );
   }
   return { required: [...new Set(names)].sort(), review };
 }
