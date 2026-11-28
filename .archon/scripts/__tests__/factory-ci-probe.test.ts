@@ -37,3 +37,21 @@ test('only complete checks on the exact reviewed head can be conclusive', () => 
   expect(githubCheckState(checks([pass], { more: true }), head)).toBe('unavailable');
   expect(githubCheckState(checks([pass, {}]), head)).toBe('unavailable');
 });
+
+test('the independent review App does not determine supervised delivery CI', () => {
+  const review = {
+    ...pass,
+    name: 'code-reviewer',
+    checkSuite: { app: { databaseId: 5898096 } },
+  };
+  const action = { ...review, conclusion: 'ACTION_REQUIRED' };
+  const reviewing = { ...review, status: 'IN_PROGRESS', conclusion: null };
+  expect(githubCheckState(checks([pass, action]), head)).toBe('green');
+  expect(githubCheckState(checks([pass, reviewing]), head)).toBe('green');
+  expect(githubCheckState(checks([review]), head)).toBe('pending');
+  expect(githubCheckState(checks([pass, action, pending]), head)).toBe('pending');
+  expect(githubCheckState(checks([pass, action, fail]), head)).toBe('red');
+  expect(githubCheckState(checks([pass, { ...action, checkSuite: { app: { databaseId: 99 } } }]), head)).toBe('red');
+  expect(githubCheckState(checks([pass, { ...action, checkSuite: null }]), head)).toBe('red');
+  expect(githubCheckState(checks([pass, { ...action, name: 'different-check' }]), head)).toBe('red');
+});

@@ -6,6 +6,9 @@ type State = 'pending' | 'green' | 'red' | 'unavailable';
 
 type PublishedPr = ReturnType<typeof parsePrRecord>;
 
+const CODE_REVIEWER_APP_ID = 5898096;
+const CODE_REVIEWER_CHECK = 'code-reviewer';
+
 function sameReadyHead(published: PublishedPr, source: ForgeSource, head: string): boolean {
   const { pr } = viewPr(published, source);
   return pr.state === 'open' && !pr.is_draft && pr.head_revision === head &&
@@ -24,7 +27,11 @@ function githubChecks(published: PublishedPr, head: string): State {
           commits(last:1){nodes{commit{oid statusCheckRollup{
             contexts(first:100){
               pageInfo{hasNextPage}
-              nodes{__typename ... on CheckRun{status conclusion} ... on StatusContext{state}}
+              nodes{
+                __typename
+                ... on CheckRun{name status conclusion checkSuite{app{databaseId}}}
+                ... on StatusContext{state}
+              }
             }
           }}}}
         }
@@ -47,7 +54,13 @@ export function githubCheckState(data: Record<string, unknown>, head: string): S
   if (record(contexts?.pageInfo)?.hasNextPage !== false || !Array.isArray(contexts?.nodes)) {
     return 'unavailable';
   }
-  const states = contexts.nodes.map(row => githubContext(record(row)));
+  const states = contexts.nodes.map(node => record(node)).filter(row => {
+    // Factory verifies declared CI sources before and after this probe. The
+    // independent review service's verdict belongs to Factory scrutiny.
+    const app = record(record(row?.checkSuite)?.app);
+    return !(row?.__typename === 'CheckRun' && row.name === CODE_REVIEWER_CHECK &&
+      app?.databaseId === CODE_REVIEWER_APP_ID);
+  }).map(githubContext);
   if (states.includes('unavailable')) return 'unavailable';
   if (!states.length || states.includes('pending')) return 'pending';
   if (states.includes('red')) return 'red';
