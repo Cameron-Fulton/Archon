@@ -49,6 +49,7 @@ import {
   existsSync,
   fchmodSync,
   fchownSync,
+  fstatSync,
   lchownSync,
   lstatSync,
   mkdirSync,
@@ -429,7 +430,10 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
       throw new Error('running as root needs a PATH of absolute folders only');
     }
   }
-  if (asRoot) assertRootPrivate(options.setPath, 'the past-task set');
+  if (asRoot) {
+    assertRootPath(dirname(resolve(options.setPath)));
+    assertRootPrivate(options.setPath, 'the past-task set');
+  }
   const dataset = loadPastTaskSet(options.setPath, { repoRoot: options.repoRoot, worktreeRoots: [options.workDir] });
   const task: PastTask | undefined = dataset.tasks.find(entry => entry.id === options.taskId);
   if (task === undefined) throw new Error('the past-task set has no task with that id');
@@ -444,6 +448,7 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
     // The repository's later history holds the real fix and its tests: no other account may reach it.
     assertRootPath(options.repoRoot);
     assertNotReachableByOthers(options.repoRoot);
+    assertHistoryInPlace(options.repoRoot);
   }
   // A fresh folder only: never one that already holds something another user could have planted.
   mkdirSync(workDir, { mode: 0o711 });
@@ -461,11 +466,13 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
   // links; take-back goes top-down, so every entry root touches already sits in a folder root owns.
   const handOver = (): void => {
     if (owner === undefined) return;
+    endAllProcesses(owner);
     assertNoProcesses(owner.uid);
     chownTree(sandbox.dir, owner.uid, owner.gid);
   };
   const takeBack = (): void => {
     if (owner === undefined) return;
+    endAllProcesses(owner);
     assertNoProcesses(owner.uid);
     reclaimTree(sandbox.dir);
   };
@@ -488,7 +495,10 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
     const ran = await runBuilder(argv, sandbox.dir, builderEnv, options.timeoutSeconds ?? DEFAULT_SAMPLE_TIMEOUT_SECONDS);
     // What the builder left, read before root takes the tree back (take-back resets modes) and only once no
     // process of the replay account is alive, so nothing can change under the read.
-    if (owner !== undefined) assertNoProcesses(owner.uid);
+    if (owner !== undefined) {
+      endAllProcesses(owner);
+      assertNoProcesses(owner.uid);
+    }
     const afterTree = treeSnapshot(sandbox.dir);
     const afterGit = task.kind === 'must_refuse' ? gitSnapshot(sandbox.dir) : new Map<string, string>();
     takeBack();
@@ -599,6 +609,18 @@ export function assertRootPath(path: string): void {
   }
 }
 
+/** The repository's objects live in its own `.git` folder only: no linked-worktree pointer, shared folder or
+ * alternates that would keep history somewhere the checks above do not cover. */
+export function assertHistoryInPlace(repoRoot: string): void {
+  const gitDir = join(repoRoot, '.git');
+  if (!isRealDirectory(gitDir)) throw new Error('the repository must keep its history in its own .git folder');
+  for (const redirect of ['commondir', 'objects/info/alternates', 'objects/info/http-alternates']) {
+    if (existsSync(join(gitDir, redirect)) || isLink(join(gitDir, redirect))) {
+      throw new Error(`the repository keeps history elsewhere (${redirect})`);
+    }
+  }
+}
+
 /** Some folder from `path` up to `/` must deny other accounts entry (no execute bit for others). */
 export function assertNotReachableByOthers(path: string): void {
   let current = resolve(path);
@@ -655,6 +677,30 @@ export function gitSnapshot(root: string): Map<string, string> {
   } catch {
     return new Map([['.git', 'unreadable']]);
   }
+}
+
+/**
+ * End every process of the replay account at once: as that account, kill(-1) signals every process it owns but
+ * itself, in one pass the kernel makes under its task list lock, so a fork in flight is caught too. (Its return
+ * value cannot say whether any was left: it reports success whenever any other process exists.) The callers then
+ * scan /proc to confirm. A scan alone can be dodged by a process that forks and exits; this cannot. Root only.
+ */
+export function endAllProcesses(owner: { readonly uid: number; readonly gid: number }): void {
+  if (typeof process.geteuid !== 'function' || process.geteuid() !== 0) return;
+  const done = spawnSync(
+    '/usr/bin/setpriv',
+    [
+      `--reuid=${owner.uid}`,
+      `--regid=${owner.gid}`,
+      '--clear-groups',
+      '--',
+      '/bin/sh',
+      '-c',
+      'kill -9 -1 2>/dev/null; kill -9 -1 2>/dev/null; kill -9 -1 2>/dev/null; exit 0',
+    ],
+    { stdio: 'ignore', env: { PATH: '/usr/bin:/bin' }, timeout: 60_000 }
+  );
+  if (done.status !== 0) throw new Error('the replay account\'s processes could not all be ended');
 }
 
 /**
@@ -902,9 +948,16 @@ function parseOwner(raw: string | undefined): { uid: number; gid: number } | und
 
 function readNotebook(path: string | undefined): string | undefined {
   if (path === undefined) return undefined;
-  const stat = lstatSync(path);
-  if (!stat.isFile() || stat.size > MAX_NOTEBOOK_BYTES) throw new Error('--notebook must be a small regular file');
-  return readFileSync(path, 'utf8');
+  // One handle, opened without following a link and checked after opening: the file cannot be swapped between
+  // the check and the read.
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_NOTEBOOK_BYTES) throw new Error('--notebook must be a small regular file');
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function writeResult(path: string, result: SampleResult): void {
