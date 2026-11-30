@@ -513,9 +513,14 @@ export function runBuilderEntry(opts: { sandbox: string; workOrder: string; conf
   const stdout = done.stdout?.toString('utf8') ?? '';
   let verdict: Verdict | null = null;
   if (done.status === 0) {
-    const runId = runIdFrom(stdout);
+    const cli = join(engineRoot, 'packages', 'cli', 'src', 'cli.ts');
+    let runId = runIdFrom(stdout);
+    if (runId === null) {
+      // Each sample has its own empty ARCHON_HOME, so the one run listed there is this sample's.
+      const listed = spawnSync(process.execPath, [cli, 'workflow', 'runs', '--json', '--cwd', opts.sandbox], spawnOpts);
+      if (listed.status === 0) runId = onlyRunId(listed.stdout?.toString('utf8') ?? '');
+    }
     if (runId !== null) {
-      const cli = join(engineRoot, 'packages', 'cli', 'src', 'cli.ts');
       const got = spawnSync(
         process.execPath,
         [cli, 'workflow', 'get', runId, '--json', '--verbose', '--events', '--cwd', opts.sandbox],
@@ -533,6 +538,20 @@ export function runBuilderEntry(opts: { sandbox: string; workOrder: string; conf
 export function runIdFrom(stdout: string): string | null {
   const found = /logs\/([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl/.exec(stdout);
   return found === null ? null : found[1];
+}
+
+/** The id of the one run `workflow runs --json` lists, or null when it lists none or more than one. */
+export function onlyRunId(raw: string): string | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const runs = typeof data === 'object' && data !== null ? (data as Record<string, unknown>).runs : undefined;
+  if (!Array.isArray(runs) || runs.length !== 1) return null;
+  const id = (runs[0] as Record<string, unknown> | null)?.id;
+  return typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id) ? id : null;
 }
 
 /** The implement verdict from `workflow get --json --verbose --events`: the last completed implement node. */

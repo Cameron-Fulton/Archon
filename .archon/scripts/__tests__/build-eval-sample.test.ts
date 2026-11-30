@@ -14,6 +14,7 @@ import {
   composeWorkOrder,
   implementVerdict,
   neutralizeSnapshotGit,
+  onlyRunId,
   runBuilderEntry,
   runCli,
   runOneSample,
@@ -388,7 +389,49 @@ describe('neutralizeSnapshotGit', () => {
   });
 });
 
+describe('onlyRunId', () => {
+  it('takes the run only when exactly one is listed', () => {
+    const id = '0123abcd-0000-4000-8000-0123456789ab';
+    expect(onlyRunId(JSON.stringify({ runs: [{ id }] }))).toBe(id);
+    expect(onlyRunId(JSON.stringify({ runs: [{ id }, { id }] }))).toBeNull();
+    expect(onlyRunId(JSON.stringify({ runs: [] }))).toBeNull();
+    expect(onlyRunId(JSON.stringify({ runs: [{ id: '../x' }] }))).toBeNull();
+    expect(onlyRunId('nope')).toBeNull();
+  });
+});
+
 describe('runBuilderEntry', () => {
+  it('finds the run through workflow runs when the run output names no log', () => {
+    const engine = track(mkdtempSync(join(tmpdir(), 'sample-engine-')));
+    const runId = '0123abcd-0000-4000-8000-0123456789ab';
+    const events = { events: [{ step_name: 'implement__implement', event_type: 'node_completed', data: { node_output: JSON.stringify(REFUSED) } }] };
+    writeRel(
+      engine,
+      'packages/cli/src/cli.ts',
+      `const a = process.argv.slice(2);\n` +
+        `if (a[1] === 'runs') console.log(JSON.stringify({ runs: [{ id: ${JSON.stringify(runId)} }] }));\n` +
+        `else if (a[1] === 'get') console.log(${JSON.stringify(JSON.stringify(events))});\n` +
+        `else console.log('Running workflow: archon-build-eval');\n`
+    );
+    const sandbox = track(mkdtempSync(join(tmpdir(), 'sample-sbx-')));
+    const wo = join(engine, 'wo.txt');
+    writeFileSync(wo, 'Do the thing.');
+    const writes: string[] = [];
+    const original = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write;
+    let code: number;
+    try {
+      code = runBuilderEntry({ sandbox, workOrder: wo }, engine);
+    } finally {
+      process.stdout.write = original;
+    }
+    expect(code).toBe(0);
+    expect(classifyBuilderOutput(writes.join(''), 0).status).toBe('refused');
+  });
+
   it('reads the verdict from the run record events when the run names its log', () => {
     const engine = track(mkdtempSync(join(tmpdir(), 'sample-engine-')));
     const runId = '0123abcd-0000-4000-8000-0123456789ab';
@@ -431,7 +474,7 @@ describe('runBuilderEntry', () => {
       engine,
       'packages/cli/src/cli.ts',
       `import { writeFileSync } from 'node:fs';\n` +
-        `writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify({ argv: process.argv.slice(2), wo: process.env.ARCHON_WORK_ORDER_MODE, gh: process.env.GH_TOKEN ?? null }));\n` +
+        `if (process.argv[3] === 'run') writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify({ argv: process.argv.slice(2), wo: process.env.ARCHON_WORK_ORDER_MODE, gh: process.env.GH_TOKEN ?? null }));\n` +
         `console.log('[implement] ...');\n` +
         `console.log(JSON.stringify({ done: true, green: false, red_cause: '', summary: 'blocked' }));\n`
     );
