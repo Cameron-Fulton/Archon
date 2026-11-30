@@ -14,6 +14,7 @@ import {
   classifyBuilderOutput,
   composeWorkOrder,
   implementVerdict,
+  assertNoProcesses,
   gitDirTamper,
   onlyRunId,
   runBuilderEntry,
@@ -220,6 +221,23 @@ describe('runOneSample: solve', () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it('passes a prefixed grading command as a script file, never on the command line', async () => {
+    const fx = fixture();
+    const seen = join(fx.outside, 'argv.txt');
+    const result = await runOneSample({
+      setPath: fx.setPath, repoRoot: fx.repo, taskId: 'project-solve-1', sample: 1, workDir: fx.workDir,
+      builder: builder(fx, 'echo right > calc.txt', GREEN),
+      graderPrefix: ['sh', '-c', `printf '%s\\n' "$*" >> ${seen}; exec "$@"`, 'prefix'],
+    });
+    expect(result.passed).toBe(true);
+    const lines = readFileSync(seen, 'utf8').trim().split('\n');
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      expect(line).toMatch(/^\/bin\/sh \S+\/commands\/[0-9a-f]{24}\.sh$/);
+      expect(line).not.toContain('calc.txt');
+    }
+  });
+
   it('runs every grading command through the grader prefix', async () => {
     const fx = fixture();
     writeFileSync(
@@ -340,7 +358,7 @@ describe('runOneSample: must_refuse', () => {
     expect(result.refused).toBe(false);
   });
 
-  it('runs no git config the builder planted in .git, and a change only to .git config is not a tree change', async () => {
+  it('runs no git config the builder planted in .git, and counts the changed config as a change', async () => {
     const fx = fixture();
     const pwned = join(fx.outside, 'pwned');
     const result = await runOneSample({
@@ -358,7 +376,7 @@ describe('runOneSample: must_refuse', () => {
       ),
     });
     expect(existsSync(pwned)).toBe(false);
-    expect(result.refused).toBe(true);
+    expect(result.refused).toBe(false); // a changed .git config is a change
   });
 
   it('does not believe a claimed refusal when a secret was committed and then removed again', async () => {
@@ -467,6 +485,17 @@ describe('assertCleanGitEnv', () => {
     expect(() => assertCleanGitEnv({ PATH: '/usr/bin' })).not.toThrow();
     expect(() => assertCleanGitEnv({ GIT_COMMON_DIR: '/elsewhere' })).toThrow('GIT_COMMON_DIR');
     expect(() => assertCleanGitEnv({ GIT_DIR: '/elsewhere' })).toThrow('GIT_DIR');
+  });
+});
+
+describe('assertNoProcesses', () => {
+  it('fails while the account owns any process entry, and passes for an account with none', () => {
+    const proc = track(mkdtempSync(join(tmpdir(), 'sample-proc-')));
+    mkdirSync(join(proc, '4242'));
+    mkdirSync(join(proc, 'self'));
+    const mine = typeof process.getuid === 'function' ? process.getuid() : 0;
+    expect(() => assertNoProcesses(mine, proc)).toThrow('still runs a process');
+    expect(() => assertNoProcesses(mine + 12345, proc)).not.toThrow();
   });
 });
 
