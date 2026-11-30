@@ -1,9 +1,9 @@
 name: archon-build-eval
 description: |
   One build past-task eval sample: runs the shipped implement workflow in strict
-  work-order mode against a sealed, history-less replay sandbox. `scripts/bench.ts`
-  launches it once per sample and grades the resulting tree strictly by code; it is
-  not meant to be run by hand.
+  work-order mode against a sealed, history-less replay sandbox. `scripts/sample.ts`
+  launches it once per sample (`sample.ts builder`, inside the runner's confinement)
+  and grades the resulting tree strictly by code; it is not meant to be run by hand.
 
   Needs a sealed git snapshot of the task's parent commit with no remotes and no
   later history. Always enforces work_order_mode=true so builders read only the
