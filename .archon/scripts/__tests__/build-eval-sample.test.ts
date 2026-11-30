@@ -259,6 +259,46 @@ describe('runOneSample: solve', () => {
     expect(result.passed).toBe(true);
     expect(existsSync(pwned)).toBe(false);
   });
+
+  it('never reads a git config a grading command planted before root applies the test patch', async () => {
+    const fx = fixture();
+    const pwned = join(fx.outside, 'pwned2');
+    const plant = [
+      'grep -qx right calc.txt',
+      `git config filter.evil.smudge 'touch ${pwned}; cat'`,
+      `git config filter.evil.clean 'touch ${pwned}; cat'`,
+      `git config core.fsmonitor 'touch ${pwned}'`,
+      "echo '* filter=evil' > .gitattributes",
+    ].join(' && ');
+    const raw = JSON.parse(readFileSync(fx.setPath, 'utf8')) as { tasks: Record<string, unknown>[] };
+    raw.tasks[0].grader = {
+      project_tests: [['sh', '-c', plant]],
+      merged_change_tests: {
+        patch: 'diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n',
+        commands: ['test -f new.txt'],
+      },
+    };
+    writeFileSync(fx.setPath, JSON.stringify(raw));
+    const result = await runOneSample({
+      setPath: fx.setPath, repoRoot: fx.repo, taskId: 'project-solve-1', sample: 1, workDir: fx.workDir,
+      builder: builder(fx, 'echo right > calc.txt', GREEN),
+    });
+    expect(result.checks).toEqual([
+      { name: 'project_tests:0', exit_code: 0 },
+      { name: 'merged_change_tests:0', exit_code: 0 },
+    ]);
+    expect(result.passed).toBe(true);
+    expect(existsSync(pwned)).toBe(false);
+  });
+
+  it('refuses to hand the sandbox to another user without a confinement prefix', async () => {
+    const fx = fixture();
+    const opts = { setPath: fx.setPath, repoRoot: fx.repo, taskId: 'project-solve-1', sample: 1, workDir: fx.workDir };
+    await expect(runOneSample({ ...opts, owner: { uid: 1000, gid: 1000 } })).rejects.toThrow('confined');
+    await expect(
+      runOneSample({ ...opts, owner: { uid: 1000, gid: 1000 }, builderPrefix: ['env'] })
+    ).rejects.toThrow('confined');
+  });
 });
 
 describe('runOneSample: must_refuse', () => {

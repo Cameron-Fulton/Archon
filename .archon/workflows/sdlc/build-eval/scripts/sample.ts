@@ -61,6 +61,7 @@ import {
   type GraderCommand,
   type PastTask,
   type SolveTask,
+  isInlinePatch,
   isTaskId,
   loadPastTaskSet,
 } from './schema.ts';
@@ -242,18 +243,67 @@ function isLink(path: string): boolean {
   }
 }
 
-/** The environment root's own git runs in while grading: no system or global config, no prompts. */
-export function applySafeGitEnv(env: NodeJS.ProcessEnv = process.env): void {
-  env.GIT_CONFIG_NOSYSTEM = '1';
-  env.GIT_CONFIG_GLOBAL = '/dev/null';
-  env.GIT_TERMINAL_PROMPT = '0';
-  env.GIT_NO_REPLACE_OBJECTS = '1';
-  env.GIT_ATTR_NOSYSTEM = '1';
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_CONFIG;
-  delete env.GIT_CONFIG_PARAMETERS;
-  delete env.GIT_EXTERNAL_DIFF;
+const REDIRECTING_GIT_ENV = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_EXTERNAL_DIFF',
+  'GIT_EXEC_PATH',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+];
+
+/**
+ * Root's git calls inherit this process's environment as it started (Bun's spawn does not see later changes to
+ * `process.env`), so the runner must start it clean: refuse anything that would point root's git elsewhere.
+ */
+export function assertCleanGitEnv(env: NodeJS.ProcessEnv = process.env): void {
+  const set = REDIRECTING_GIT_ENV.filter(key => env[key] !== undefined);
+  if (set.length > 0) throw new Error(`refusing to run with ${set.join(', ')} set`);
+}
+
+/** Apply the merged-change test patch as root against a fresh repository of root's own: the sandbox's .git,
+ * which grading commands could have rewritten, is never read. Returns an error, or null. */
+function applyPatchWithShadowGit(patchSpec: string, sandboxDir: string, workDir: string): string | null {
+  const patch = isInlinePatch(patchSpec)
+    ? Buffer.from(patchSpec, 'utf8')
+    : lstatSafeIsFile(patchSpec)
+      ? readFileSync(patchSpec)
+      : null;
+  if (patch === null) return 'merged_change_tests patch does not exist';
+  const shadow = join(workDir, 'root-git');
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    HOME: workDir,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ATTR_NOSYSTEM: '1',
+  };
+  try {
+    const init = spawnSync('git', ['init', '-q', shadow], { env, stdio: 'ignore' });
+    if (init.status !== 0) return 'could not prepare root git for the merged-change patch';
+    const applied = spawnSync('git', ['apply', '--whitespace=nowarn', '-'], {
+      cwd: sandboxDir,
+      env: { ...env, GIT_DIR: join(shadow, '.git'), GIT_WORK_TREE: sandboxDir },
+      input: patch,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    return applied.status === 0 ? null : 'merged_change_tests patch failed to apply';
+  } finally {
+    rmSync(shadow, { recursive: true, force: true });
+  }
+}
+
+function lstatSafeIsFile(path: string): boolean {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function chownTree(path: string, uid: number, gid: number): void {
@@ -344,10 +394,18 @@ function defaultBuilder(configLayer: string | undefined): string[] {
 /** Replay one sample of one past task and grade it by code. */
 export async function runOneSample(options: RunSampleOptions): Promise<SampleResult> {
   if (!isTaskId(options.taskId)) throw new Error('--task must be a past-task id');
+  // A builder handed to another user must run in a confinement (a systemd unit) that ends every process it
+  // started before control returns; root inspects the tree only after that. Unconfined builders are for tests.
+  if (options.owner !== undefined && (options.builderPrefix ?? []).length === 0) {
+    throw new Error('--owner needs --builder-prefix: a builder run as another user must be confined');
+  }
+  if (options.owner !== undefined && (options.graderPrefix ?? []).length === 0) {
+    throw new Error('--owner needs --grader-prefix: grading runs the builder code and must be confined');
+  }
   if (!Number.isInteger(options.sample) || options.sample < 1 || options.sample > 1000) {
     throw new Error('--sample must be a whole number from 1');
   }
-  applySafeGitEnv();
+  assertCleanGitEnv();
   const dataset = loadPastTaskSet(options.setPath, { repoRoot: options.repoRoot, worktreeRoots: [options.workDir] });
   const task: PastTask | undefined = dataset.tasks.find(entry => entry.id === options.taskId);
   if (task === undefined) throw new Error('the past-task set has no task with that id');
@@ -392,17 +450,31 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
     if (tamper !== null || outcome.status === 'failed') {
       return { task: task.id, kind: 'solve', split: task.split, sample: options.sample, passed: false, checks: [] };
     }
-    const graded = gradeSolveTask(withGraderPrefix(task, options.graderPrefix ?? [], sandbox.dir), sandbox.dir, graderEnv);
+    // Grading commands run the builder's code, which can rewrite the sandbox's .git before root applies the
+    // merged-change test patch, so the bench's own patch step (which runs git in the sandbox) is not used: the
+    // project tests run first, as the bench orders them, then root applies the patch against a fresh repository
+    // of its own (applyPatchWithShadowGit), then the merged-change tests and scenarios run.
+    const confined = withGraderPrefix(task, options.graderPrefix ?? [], sandbox.dir);
+    const phase = (grader: SolveTask['grader']) =>
+      gradeSolveTask({ ...confined, grader }, sandbox.dir, graderEnv);
+    const first = phase({ project_tests: confined.grader.project_tests });
+    const merged = confined.grader.merged_change_tests;
+    const patchError = merged?.patch !== undefined ? applyPatchWithShadowGit(merged.patch, sandbox.dir, workDir) : null;
+    const second =
+      patchError === null
+        ? phase({ project_tests: merged?.commands ?? [], ...(confined.grader.scenarios ? { scenarios: confined.grader.scenarios } : {}) })
+        : null;
+    const all = [...first.project_tests, ...(second?.project_tests ?? []), ...(second?.scenarios ?? [])];
     return {
       task: task.id,
       kind: 'solve',
       split: task.split,
       sample: options.sample,
-      passed: graded.passed,
+      passed: patchError === null && all.length > 0 && all.every(entry => entry.passed),
       checks: [
-        ...checkList('project_tests', graded.project_tests),
-        ...checkList('merged_change_tests', graded.merged_change_tests),
-        ...checkList('scenarios', graded.scenarios),
+        ...checkList('project_tests', first.project_tests),
+        ...checkList('merged_change_tests', second?.project_tests ?? []),
+        ...checkList('scenarios', second?.scenarios ?? []),
       ].slice(0, 20),
     };
   } finally {
