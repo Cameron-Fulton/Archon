@@ -36,6 +36,8 @@ export interface CodeGraderSpec {
   readonly project_tests: readonly GraderCommand[];
   readonly merged_change_tests?: MergedChangeTestSpec;
   readonly scenarios?: readonly GraderCommand[];
+  /** Paths (folders or files, relative) a replay builder must not change; a sample that did fails ungraded. */
+  readonly protected_paths?: readonly string[];
 }
 
 export interface SolveTask {
@@ -309,6 +311,14 @@ function validateGrader(raw: unknown, where: string, problems: string[]): CodeGr
   const projectTests = parseCommandList(raw.project_tests, 'grader.project_tests', where, problems);
   const merged = validateMergedChangeTests(raw.merged_change_tests, where, problems);
   const scenarios = parseCommandList(raw.scenarios, 'grader.scenarios', where, problems);
+  const protectedPaths = raw.protected_paths;
+  if (
+    protectedPaths !== undefined &&
+    (!Array.isArray(protectedPaths) ||
+      !protectedPaths.every(item => typeof item === 'string' && item.trim() !== '' && !item.split('/').includes('..')))
+  ) {
+    problems.push(`${where}: grader.protected_paths must be an array of relative paths`);
+  }
   const totalCommands = projectTests.length + (merged?.commands.length ?? 0) + scenarios.length;
   if (totalCommands === 0) {
     problems.push(`${where}: grader must specify at least one code grading command`);
@@ -317,6 +327,9 @@ function validateGrader(raw: unknown, where: string, problems: string[]): CodeGr
     project_tests: projectTests,
     ...(merged !== undefined ? { merged_change_tests: merged } : {}),
     ...(scenarios.length > 0 ? { scenarios } : {}),
+    ...(Array.isArray(protectedPaths) && protectedPaths.length > 0
+      ? { protected_paths: protectedPaths.map(String) }
+      : {}),
   };
 }
 
