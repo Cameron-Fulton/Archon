@@ -424,6 +424,11 @@ export function prepareReplaySandbox(options: PrepareReplayOptions): ReplaySandb
   try {
     assertOutsideAgentTrees(sandboxDir, { repoRoot });
     extractParentArchive(repoRoot, parentCommit, sandboxDir);
+    // git never writes a .git entry into an archive; one here means the archive was not git's, and root's git
+    // below would read it.
+    if (existsSync(join(sandboxDir, '.git'))) {
+      throw new ReplaySealError(`git archive of ${parentCommit} produced a .git entry`);
+    }
     const snapshotCommit = initSnapshotGit
       ? initSingleSnapshotCommit(
           sandboxDir,
