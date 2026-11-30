@@ -29,6 +29,10 @@
  * workflow on the sandbox, from this engine's workflow source, in strict work-order mode, then
  * prints one JSON line `{"build_eval_outcome": {"done", "green", "red_cause"}}`.
  *
+ * Stores tied to the replay account's uid rather than to a path (the kernel keyring, the journal) are the
+ * confinement's to close: the factory's runner blocks every keyring call and hides /run (the journal's sockets)
+ * in both units, and gives the builder no local sockets at all. A prefix that does not must not be used.
+ *
  * Known limit: a solve task is graded by the exit codes of commands that load the builder's own code, so a
  * builder that sets out to cheat can make those processes exit 0 (an exit hook in its package, for one). The
  * harness checks above stop the cheap routes; what remains is the same limit every test-graded check of
@@ -439,7 +443,15 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
   if (task === undefined) throw new Error('the past-task set has no task with that id');
   const patchSpec = task.kind === 'solve' ? task.grader.merged_change_tests?.patch : undefined;
   if (asRoot && patchSpec !== undefined && !isInlinePatch(patchSpec)) {
+    assertRootPath(dirname(resolve(patchSpec)));
     assertRootPrivate(patchSpec, 'the merged-change test patch');
+  }
+  if (asRoot) {
+    // Root runs this checkout's code, and the builder reads it: root's alone, and never the replayed repository.
+    assertRootPath(ENGINE_ROOT);
+    if (resolve(ENGINE_ROOT) === resolve(options.repoRoot)) {
+      throw new Error('the engine checkout must not be the repository being replayed');
+    }
   }
 
   const workDir = resolve(options.workDir);
@@ -621,11 +633,13 @@ export function assertHistoryInPlace(repoRoot: string): void {
   }
 }
 
-/** Some folder from `path` up to `/` must deny other accounts entry (no execute bit for others). */
-export function assertNotReachableByOthers(path: string): void {
+/** Some folder from `path` up to `/` must be root's and deny everyone else entry (no execute bit for its group or
+ * for others), so neither the replay account nor its group can reach the repository. */
+export function assertNotReachableByOthers(path: string, owner = 0): void {
   let current = resolve(path);
   while (true) {
-    if ((lstatSync(current).mode & 0o001) === 0) return;
+    const stat = lstatSync(current);
+    if (stat.uid === owner && (stat.mode & 0o011) === 0) return;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -647,6 +661,7 @@ export function assertRootPrivate(path: string, kind: string): void {
  */
 export function treeSnapshot(root: string, skip: ReadonlySet<string> = new Set(['.git'])): Map<string, string> {
   const out = new Map<string, string>();
+  out.set('.', `dir:${(lstatSync(root).mode & 0o7777).toString(8)}`); // the folder itself, not only what is in it
   const walk = (dir: string, prefix: string): void => {
     for (const name of readdirSync(dir)) {
       const rel = prefix === '' ? name : `${prefix}/${name}`;

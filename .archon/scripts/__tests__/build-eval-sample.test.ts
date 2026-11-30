@@ -560,11 +560,14 @@ describe('assertNotReachableByOthers', () => {
     const closed = join(base, 'closed');
     mkdirSync(join(closed, 'repo'), { recursive: true });
     spawnSync('chmod', ['700', closed]);
-    expect(() => assertNotReachableByOthers(join(closed, 'repo'))).not.toThrow();
+    const me = typeof process.getuid === 'function' ? process.getuid() : 0;
+    expect(() => assertNotReachableByOthers(join(closed, 'repo'), me)).not.toThrow();
+    spawnSync('chmod', ['710', closed]);
+    expect(() => assertNotReachableByOthers(join(closed, 'repo'), me + 1)).toThrow('other accounts');
     spawnSync('chmod', ['755', closed]);
     spawnSync('chmod', ['755', base]);
     if (process.platform !== 'win32' && (spawnSync('stat', ['-c', '%a', tmpdir()]).stdout?.toString().trim() ?? '').endsWith('7')) {
-      expect(() => assertNotReachableByOthers(join(closed, 'repo'))).toThrow('other accounts');
+      expect(() => assertNotReachableByOthers(join(closed, 'repo'), me)).toThrow('other accounts');
     }
   });
 });

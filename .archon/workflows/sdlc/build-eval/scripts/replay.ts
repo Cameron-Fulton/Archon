@@ -304,6 +304,15 @@ export function snapshotSandboxFiles(rootDir: string): Map<string, string> {
   return snapshot;
 }
 
+/** lstat that never follows a link: a dangling link still counts as present. */
+function lstatSafe(path: string): ReturnType<typeof lstatSync> | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
 function createSandboxDirectory(outDir?: string): string {
   const parent = outDir === undefined ? tmpdir() : resolve(outDir);
   mkdirSync(parent, { recursive: true });
@@ -426,7 +435,7 @@ export function prepareReplaySandbox(options: PrepareReplayOptions): ReplaySandb
     extractParentArchive(repoRoot, parentCommit, sandboxDir);
     // git never writes a .git entry into an archive; one here means the archive was not git's, and root's git
     // below would read it.
-    if (existsSync(join(sandboxDir, '.git'))) {
+    if (lstatSafe(join(sandboxDir, '.git')) !== undefined) {
       throw new ReplaySealError(`git archive of ${parentCommit} produced a .git entry`);
     }
     const snapshotCommit = initSnapshotGit
