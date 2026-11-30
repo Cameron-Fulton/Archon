@@ -15,6 +15,7 @@ import {
   composeWorkOrder,
   implementVerdict,
   assertNoProcesses,
+  assertNotReachableByOthers,
   isProtectedHarnessPath,
   gitDirTamper,
   onlyRunId,
@@ -222,6 +223,29 @@ describe('runOneSample: solve', () => {
       expect(result).toMatchObject({ passed: false, checks: [] });
       expect(existsSync(marker)).toBe(false);
     }
+  });
+
+  it('fails a sample whose first grading phase wrote a harness file before the held-back tests', async () => {
+    const fx = fixture();
+    const marker = join(fx.outside, 'ran-phase-two');
+    const raw = JSON.parse(readFileSync(fx.setPath, 'utf8')) as { tasks: Record<string, unknown>[] };
+    raw.tasks[0].grader = {
+      project_tests: ['grep -qx right calc.txt && echo x > conftest.py'],
+      merged_change_tests: { commands: [`touch ${marker}`] },
+    };
+    writeFileSync(fx.setPath, JSON.stringify(raw));
+    const result = await runOneSample({
+      setPath: fx.setPath, repoRoot: fx.repo, taskId: 'project-solve-1', sample: 1, workDir: fx.workDir,
+      builder: builder(fx, 'echo right > calc.txt', GREEN),
+    });
+    expect(result.passed).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('treats a top-level folder that shadows pytest as part of the harness', () => {
+    expect(isProtectedHarnessPath('pytest/__init__.py', [])).toBe(true);
+    expect(isProtectedHarnessPath('pytest.py', [])).toBe(true);
+    expect(isProtectedHarnessPath('src/pytest/x.py', [])).toBe(false);
   });
 
   it('honours the protected paths a task lists', () => {
@@ -527,6 +551,21 @@ describe('assertNoProcesses', () => {
     mkdirSync(join(proc, 'self'));
     expect(() => assertNoProcesses(1500, proc)).toThrow('still runs a process');
     expect(() => assertNoProcesses(1501, proc)).not.toThrow();
+  });
+});
+
+describe('assertNotReachableByOthers', () => {
+  it('passes only when some folder on the way denies other accounts entry', () => {
+    const base = track(mkdtempSync(join(tmpdir(), 'sample-reach-')));
+    const closed = join(base, 'closed');
+    mkdirSync(join(closed, 'repo'), { recursive: true });
+    spawnSync('chmod', ['700', closed]);
+    expect(() => assertNotReachableByOthers(join(closed, 'repo'))).not.toThrow();
+    spawnSync('chmod', ['755', closed]);
+    spawnSync('chmod', ['755', base]);
+    if (process.platform !== 'win32' && (spawnSync('stat', ['-c', '%a', tmpdir()]).stdout?.toString().trim() ?? '').endsWith('7')) {
+      expect(() => assertNotReachableByOthers(join(closed, 'repo'))).toThrow('other accounts');
+    }
   });
 });
 

@@ -29,6 +29,12 @@
  * workflow on the sandbox, from this engine's workflow source, in strict work-order mode, then
  * prints one JSON line `{"build_eval_outcome": {"done", "green", "red_cause"}}`.
  *
+ * Known limit: a solve task is graded by the exit codes of commands that load the builder's own code, so a
+ * builder that sets out to cheat can make those processes exit 0 (an exit hook in its package, for one). The
+ * harness checks above stop the cheap routes; what remains is the same limit every test-graded check of
+ * written code has. The gate compares the same tasks with and without new lessons, and must-refuse tasks are
+ * graded by the tree alone, so this weakens the solve score but never makes a refusal pass.
+ *
  * Result of `run` (exit 0 once a result is written; any other exit is a run with no result):
  *   {"task", "kind", "split", "sample", "passed" | "refused", "checks": [{"name", "exit_code"}]}
  * Check names are `project_tests:<i>`, `merged_change_tests:<i>` and `scenarios:<i>`. No command
@@ -41,6 +47,8 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fchmodSync,
+  fchownSync,
   lchownSync,
   lstatSync,
   mkdirSync,
@@ -53,7 +61,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import type { Stats } from 'node:fs';
+import { constants as fsConstants, type Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { type BuilderOutcome, type CommandResult, gradeSolveTask } from './bench.ts';
@@ -331,6 +339,8 @@ function shellQuote(part: string): string {
  */
 export interface CommandFiles {
   readonly dir: string;
+  /** The replay account's group, given read access to the scripts. */
+  readonly gid?: number;
 }
 
 function prefixedCommand(prefix: readonly string[], command: GraderCommand, cwd: string, files?: CommandFiles): GraderCommand {
@@ -342,11 +352,15 @@ function prefixedCommand(prefix: readonly string[], command: GraderCommand, cwd:
   }
   const script = join(files.dir, `${randomBytes(12).toString('hex')}.sh`);
   const text = typeof command === 'string' ? command : command.map(shellQuote).join(' ');
-  // Root's, readable by anyone who knows the random name (the folder cannot be listed): the replay account
-  // can read and run it but never change, relink or chmod it.
-  const fd = openSync(script, 'wx', 0o444);
+  // Root's, readable only by the replay account's group (or root, without one): the replay account can read
+  // and run it but never change, relink or chmod it, and no other account can read it.
+  const fd = openSync(script, 'wx', 0o400);
   try {
     writeSync(fd, `${text}\n`);
+    if (files.gid !== undefined) {
+      fchownSync(fd, 0, files.gid);
+      fchmodSync(fd, 0o440);
+    }
   } finally {
     closeSync(fd);
   }
@@ -425,7 +439,12 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
   }
 
   const workDir = resolve(options.workDir);
-  if (asRoot) assertRootPath(dirname(workDir));
+  if (asRoot) {
+    assertRootPath(dirname(workDir));
+    // The repository's later history holds the real fix and its tests: no other account may reach it.
+    assertRootPath(options.repoRoot);
+    assertNotReachableByOthers(options.repoRoot);
+  }
   // A fresh folder only: never one that already holds something another user could have planted.
   mkdirSync(workDir, { mode: 0o711 });
   const privateDir = join(workDir, 'private');
@@ -508,7 +527,7 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
     // Each phase's scripts are written only when that phase starts: the first phase runs builder code, which must
     // not see the held-back commands of the second.
     const confine = (grader: SolveTask['grader']): SolveTask['grader'] =>
-      withGraderPrefix({ ...task, grader }, options.graderPrefix ?? [], sandbox.dir, { dir: commandsDir }).grader;
+      withGraderPrefix({ ...task, grader }, options.graderPrefix ?? [], sandbox.dir, { dir: commandsDir, gid: owner?.gid }).grader;
     const phase = (grader: SolveTask['grader']) => {
       const confined = confine(grader);
       handOver();
@@ -519,6 +538,11 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
       }
     };
     const first = phase({ project_tests: task.grader.project_tests });
+    // Phase 1 ran builder code with write access: a harness file it wrote now would reach the held-back phase.
+    const afterFirst = treeSnapshot(sandbox.dir);
+    if (changedPaths(afterTree, afterFirst).some(path => isProtectedHarnessPath(path, task.grader.protected_paths ?? []))) {
+      return { task: task.id, kind: 'solve', split: task.split, sample: options.sample, passed: false, checks: [] };
+    }
     const merged = task.grader.merged_change_tests;
     const patchError = merged?.patch !== undefined ? applyPatchWithShadowGit(merged.patch, sandbox.dir, workDir) : null;
     const second =
@@ -542,10 +566,11 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
     // Root deletes only a tree it has taken back. If it could not (a process of the replay account is still
     // alive), the tree stays and the run fails: the runner clears it at its next start, once nothing of the
     // account runs.
-    takeBack();
-    rmSync(sandbox.dir, { recursive: true, force: true });
+    // Root's own folders go first: they sit outside the tree, so a failed take-back never leaves them behind.
     rmSync(privateDir, { recursive: true, force: true });
     rmSync(join(workDir, 'commands'), { recursive: true, force: true });
+    takeBack();
+    rmSync(sandbox.dir, { recursive: true, force: true });
   }
 }
 
@@ -572,6 +597,18 @@ export function assertRootPath(path: string): void {
     if (parent === current) return;
     current = parent;
   }
+}
+
+/** Some folder from `path` up to `/` must deny other accounts entry (no execute bit for others). */
+export function assertNotReachableByOthers(path: string): void {
+  let current = resolve(path);
+  while (true) {
+    if ((lstatSync(current).mode & 0o001) === 0) return;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  throw new Error(`other accounts can reach ${path}; the repository's history must be root's alone`);
 }
 
 /** Root reads a file only when it is root's and nobody else can read or change it (held-back material). */
@@ -612,6 +649,7 @@ export function treeSnapshot(root: string, skip: ReadonlySet<string> = new Set([
  * content. Only the index is left out, which a read-only `git status` may rewrite. A link is recorded as a link.
  */
 export function gitSnapshot(root: string): Map<string, string> {
+  if (!isRealDirectory(join(root, '.git'))) return new Map([['.git', 'not a plain folder']]);
   try {
     return treeSnapshot(join(root, '.git'), new Set(['index']));
   } catch {
@@ -625,7 +663,12 @@ export function gitSnapshot(root: string): Map<string, string> {
  * folder as root's, so the folder's owner proves nothing. Where /proc is absent nothing can be checked.
  */
 export function assertNoProcesses(uid: number, proc = '/proc'): void {
-  if (!existsSync(proc)) return;
+  if (!existsSync(proc)) {
+    if (typeof process.geteuid === 'function' && process.geteuid() === 0) {
+      throw new Error('there is no /proc to prove the replay account runs nothing');
+    }
+    return;
+  }
   for (const name of readdirSync(proc)) {
     if (!/^\d+$/.test(name)) continue;
     let status: string;
@@ -682,16 +725,24 @@ const HARNESS_FILE_NAMES = new Set([
   '.mocharc.yaml',
   'sitecustomize.py',
   'usercustomize.py',
+  'pytest.py',
+  'vitest.workspace.ts',
+  'vitest.workspace.js',
+  'jest.setup.js',
+  'jest.setup.ts',
 ]);
 const HARNESS_NAME_PATTERNS = [/^(jest|vitest|playwright|ava|karma|cypress)\.config\.[a-z]+$/, /\.pth$/];
 // Python's compiled files are not on this list: grading sets PYTHONPYCACHEPREFIX, so none in the tree is loaded.
 const HARNESS_SEGMENTS = new Set(['node_modules', '.venv', 'venv', 'site-packages']);
+/** A top-level folder that shadows a test runner (`python -m pytest` imports ./pytest first). */
+const HARNESS_TOP_FOLDERS = new Set(['pytest', '_pytest']);
 
 export function isProtectedHarnessPath(path: string, extra: readonly string[]): boolean {
   const parts = path.split('/');
   const name = parts[parts.length - 1] ?? '';
   if (HARNESS_FILE_NAMES.has(name) || HARNESS_NAME_PATTERNS.some(pattern => pattern.test(name))) return true;
   if (parts.some(part => HARNESS_SEGMENTS.has(part))) return true;
+  if (parts.length > 1 && HARNESS_TOP_FOLDERS.has(parts[0] ?? '')) return true;
   return extra.some(prefix => {
     const clean = prefix.replace(/^\/+/, '').replace(/\/+$/, '');
     return clean !== '' && (path === clean || path.startsWith(`${clean}/`));
@@ -712,7 +763,15 @@ function reclaimTree(path: string, dev = lstatSync(path).dev): void {
   if (stat.isSymbolicLink()) return;
   // No write for others and no set-id bits. Group write stays as the archive made it (git archive writes 0664):
   // the group is root's now, and the replay account is not in it.
-  chmodSync(path, stat.mode & 0o1775);
+  if (!stat.isSocket()) {
+    // Through a handle opened without following links (and without waiting on a pipe), never by path.
+    const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    try {
+      fchmodSync(fd, stat.mode & 0o1775);
+    } finally {
+      closeSync(fd);
+    }
+  }
   if (stat.isDirectory()) {
     for (const entry of readdirSync(path)) reclaimTree(join(path, entry), dev);
   }
