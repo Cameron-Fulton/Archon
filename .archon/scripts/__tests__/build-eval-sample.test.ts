@@ -14,6 +14,7 @@ import {
   classifyBuilderOutput,
   composeWorkOrder,
   implementVerdict,
+  assertEngineApart,
   assertNoProcesses,
   assertNotReachableByOthers,
   isProtectedHarnessPath,
@@ -569,6 +570,19 @@ describe('assertNotReachableByOthers', () => {
     if (process.platform !== 'win32' && (spawnSync('stat', ['-c', '%a', tmpdir()]).stdout?.toString().trim() ?? '').endsWith('7')) {
       expect(() => assertNotReachableByOthers(join(closed, 'repo'), me)).toThrow('other accounts');
     }
+  });
+});
+
+describe('assertEngineApart', () => {
+  it('refuses an engine checkout that is, holds or shares the replayed history', () => {
+    const fx = fixture();
+    const parent = fx.parent;
+    expect(() => assertEngineApart(fx.repo, fx.repo, parent)).toThrow('apart');
+    const engine = track(mkdtempSync(join(tmpdir(), 'sample-engine-apart-')));
+    expect(() => assertEngineApart(engine, fx.repo, parent)).not.toThrow();
+    git(engine, 'init', '-q');
+    git(engine, 'fetch', '-q', fx.repo, 'main');
+    expect(() => assertEngineApart(engine, fx.repo, parent)).toThrow('replayed history');
   });
 });
 

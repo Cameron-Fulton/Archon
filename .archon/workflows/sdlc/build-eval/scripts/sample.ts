@@ -61,6 +61,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   unlinkSync,
   writeFileSync,
@@ -449,9 +450,7 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
   if (asRoot) {
     // Root runs this checkout's code, and the builder reads it: root's alone, and never the replayed repository.
     assertRootPath(ENGINE_ROOT);
-    if (resolve(ENGINE_ROOT) === resolve(options.repoRoot)) {
-      throw new Error('the engine checkout must not be the repository being replayed');
-    }
+    assertEngineApart(ENGINE_ROOT, options.repoRoot, task.parent_commit);
   }
 
   const workDir = resolve(options.workDir);
@@ -630,6 +629,35 @@ export function assertHistoryInPlace(repoRoot: string): void {
     if (existsSync(join(gitDir, redirect)) || isLink(join(gitDir, redirect))) {
       throw new Error(`the repository keeps history elsewhere (${redirect})`);
     }
+  }
+}
+
+/**
+ * The engine checkout the builder can read must hold none of the replayed history: not the same folder, neither
+ * inside the other, and (when it is a git checkout) no object of the replayed commit. Root's git runs there only
+ * after the checkout was shown to be root's alone.
+ */
+export function assertEngineApart(engineRoot: string, repoRoot: string, parentCommit: string): void {
+  const engine = realpathSync(engineRoot);
+  const repo = realpathSync(repoRoot);
+  const inside = (a: string, b: string): boolean => a === b || a.startsWith(`${b}/`);
+  if (inside(engine, repo) || inside(repo, engine)) {
+    throw new Error('the engine checkout and the replayed repository must be apart');
+  }
+  if (lstatSafeIsDir(join(engine, '.git')) || existsSync(join(engine, '.git'))) {
+    const found = spawnSync('git', ['-C', engine, 'cat-file', '-e', `${parentCommit}^{commit}`], {
+      stdio: 'ignore',
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    });
+    if (found.status === 0) throw new Error('the engine checkout holds the replayed history');
+  }
+}
+
+function lstatSafeIsDir(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
   }
 }
 
