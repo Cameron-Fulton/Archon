@@ -490,12 +490,14 @@ describe('assertCleanGitEnv', () => {
 
 describe('assertNoProcesses', () => {
   it('fails while the account owns any process entry, and passes for an account with none', () => {
+    // The uid comes from each process's status file, never from who owns its /proc folder.
     const proc = track(mkdtempSync(join(tmpdir(), 'sample-proc-')));
     mkdirSync(join(proc, '4242'));
+    writeFileSync(join(proc, '4242', 'status'), 'Name:\tx\nUid:\t0\t1500\t0\t0\n');
+    mkdirSync(join(proc, '4243'));
     mkdirSync(join(proc, 'self'));
-    const mine = typeof process.getuid === 'function' ? process.getuid() : 0;
-    expect(() => assertNoProcesses(mine, proc)).toThrow('still runs a process');
-    expect(() => assertNoProcesses(mine + 12345, proc)).not.toThrow();
+    expect(() => assertNoProcesses(1500, proc)).toThrow('still runs a process');
+    expect(() => assertNoProcesses(1501, proc)).not.toThrow();
   });
 });
 

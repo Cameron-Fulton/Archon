@@ -527,11 +527,10 @@ export async function runOneSample(options: RunSampleOptions): Promise<SampleRes
       ].slice(0, 20),
     };
   } finally {
-    try {
-      takeBack();
-    } catch {
-      // the tree is removed below whatever happened
-    }
+    // Root deletes only a tree it has taken back. If it could not (a process of the replay account is still
+    // alive), the tree stays and the run fails: the runner clears it at its next start, once nothing of the
+    // account runs.
+    takeBack();
     rmSync(sandbox.dir, { recursive: true, force: true });
     rmSync(privateDir, { recursive: true, force: true });
     rmSync(join(workDir, 'commands'), { recursive: true, force: true });
@@ -592,17 +591,25 @@ export function gitSnapshot(root: string): Map<string, string> {
   }
 }
 
-/** Fail unless the account runs no process at all (Linux /proc). Where /proc is absent nothing can be checked. */
+/**
+ * Fail unless the account runs no process at all (Linux /proc). Each process's real, effective, saved and
+ * filesystem user ids are read from its `status` file: a process that made itself non-dumpable shows its /proc
+ * folder as root's, so the folder's owner proves nothing. Where /proc is absent nothing can be checked.
+ */
 export function assertNoProcesses(uid: number, proc = '/proc'): void {
   if (!existsSync(proc)) return;
   for (const name of readdirSync(proc)) {
     if (!/^\d+$/.test(name)) continue;
+    let status: string;
     try {
-      if (lstatSync(join(proc, name)).uid === uid) {
-        throw new Error('the replay account still runs a process; root will not touch the replay tree');
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message.startsWith('the replay account')) throw error;
+      status = readFileSync(join(proc, name, 'status'), 'utf8');
+    } catch {
+      continue; // the process ended while being read
+    }
+    const line = /^Uid:\s+(.*)$/m.exec(status);
+    const ids = line === null ? [] : line[1].trim().split(/\s+/).map(Number);
+    if (ids.includes(uid)) {
+      throw new Error('the replay account still runs a process; root will not touch the replay tree');
     }
   }
 }
