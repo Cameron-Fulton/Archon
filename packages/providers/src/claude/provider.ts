@@ -355,7 +355,9 @@ export function collectStderr(
     const lines = pending.split('\n');
     pending = lines.pop() ?? '';
     if (pending.length > STDERR_LINE_MAX) {
-      const cut = pending.length - carry;
+      // every whole credential is gone before the cut; only a start of one can sit in the carry
+      pending = redactCredentialValues(pending, secrets);
+      const cut = Math.max(0, pending.length - carry);
       lines.push(pending.slice(0, cut));
       pending = pending.slice(cut);
     }

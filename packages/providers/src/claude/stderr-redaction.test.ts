@@ -25,6 +25,18 @@ describe('Claude stderr redaction', () => {
     expect(all).toContain('[REDACTED]');
   });
 
+  test('a whole credential ending exactly at an over-long chunk is never cut in two', () => {
+    const lines: string[] = [];
+    const onStderr = collectStderr(lines, [SECRET]);
+    onStderr(`${'y'.repeat(64 * 1024)}${SECRET}`);
+    onStderr(' end\n');
+    const all = lines.join('');
+    for (const part of [SECRET.slice(0, 1), SECRET.slice(1)]) {
+      expect(all.includes(`y${part}`) || all.includes(SECRET.slice(1))).toBe(false);
+    }
+    expect(all).toContain('[REDACTED]');
+  });
+
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
     const lines: string[] = [];
     const onStderr = collectStderr(lines, [SECRET]);
