@@ -14,6 +14,8 @@ const TRANSPORT_OVERRIDES = [
   'NODE_OPTIONS',
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
+  'NODE_USE_ENV_PROXY',
+  'BUN_OPTIONS',
 ];
 
 type FactoryBinding =
@@ -116,7 +118,7 @@ function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
       key === 'ARCHON_CLAUDE_ACCOUNTS' ||
       key.startsWith('ARCHON_CLAUDE_ACCOUNT_') ||
       (lower.endsWith('_proxy') && lower !== 'no_proxy') ||
-      TRANSPORT_OVERRIDES.includes(key)
+      TRANSPORT_OVERRIDES.includes(key.toUpperCase())
     ) {
       delete env[key];
     }

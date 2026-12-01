@@ -184,6 +184,9 @@ test('the Factory grant binds Claude preflight and execution to one subscription
         https_proxy: 'http://proxy.invalid',
         NODE_EXTRA_CA_CERTS: '/tmp/ca.pem',
         NODE_TLS_REJECT_UNAUTHORIZED: '0',
+        node_extra_ca_certs: '/tmp/ca.pem',
+        BUN_OPTIONS: '--preload /tmp/x.js',
+        NODE_USE_ENV_PROXY: '1',
         NO_PROXY: 'localhost',
       },
     });
@@ -193,6 +196,9 @@ test('the Factory grant binds Claude preflight and execution to one subscription
       'https_proxy',
       'NODE_EXTRA_CA_CERTS',
       'NODE_TLS_REJECT_UNAUTHORIZED',
+      'node_extra_ca_certs',
+      'BUN_OPTIONS',
+      'NODE_USE_ENV_PROXY',
     ]) {
       expect(granted[key]).toBeUndefined();
     }
