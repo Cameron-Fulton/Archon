@@ -191,6 +191,10 @@ test('the Factory grant binds Claude preflight and execution to one subscription
         ANTHROPIC_UNIX_SOCKET: '/tmp/socket',
         ANTHROPIC_LOG: 'debug',
         DEBUG: '*',
+        BUN_INSPECT: '127.0.0.1:9229',
+        LD_PRELOAD: '/tmp/x.so',
+        DYLD_INSERT_LIBRARIES: '/tmp/x.dylib',
+        NODE_ENV: 'production',
         ANTHROPIC_MODEL: 'fixture-model',
         ANTHROPIC_DEFAULT_HAIKU_MODEL: 'fixture-small-model',
         NO_PROXY: 'localhost',
@@ -201,9 +205,13 @@ test('the Factory grant binds Claude preflight and execution to one subscription
       'ANTHROPIC_UNIX_SOCKET',
       'ANTHROPIC_LOG',
       'DEBUG',
+      'BUN_INSPECT',
+      'LD_PRELOAD',
+      'DYLD_INSERT_LIBRARIES',
     ]) {
       expect(granted[key]).toBeUndefined();
     }
+    expect(granted.NODE_ENV).toBe('production');
     expect(granted.ANTHROPIC_MODEL).toBe('fixture-model');
     expect(granted.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('fixture-small-model');
     expect(granted.CLAUDE_CODE_OAUTH_TOKEN === 'fixture-granted-token').toBe(true);

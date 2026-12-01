@@ -324,29 +324,81 @@ function buildBaseClaudeOptions(
     // async hooks, which Archon does not register today.
     includeHookEvents: true,
     hooks: buildToolCaptureHooks(toolResultQueue),
-    stderr: (data: string): void => {
-      const output = redactCredentialValues(data.trim(), stderrSecrets);
-      if (!output) return;
-      stderrLines.push(output);
-
-      const isError =
-        output.toLowerCase().includes('error') ||
-        output.toLowerCase().includes('fatal') ||
-        output.toLowerCase().includes('failed') ||
-        output.toLowerCase().includes('exception') ||
-        output.includes('at ') ||
-        output.includes('Error:');
-
-      const isInfoMessage =
-        output.includes('Spawning Claude Code') ||
-        output.includes('--output-format') ||
-        output.includes('--permission-mode');
-
-      if (isError && !isInfoMessage) {
-        getLog().error({ stderr: output }, 'subprocess_error');
-      }
-    },
+    stderr: collectStderr(stderrLines, stderrSecrets),
   };
+}
+
+/** Lines longer than this are taken as complete, so a stream with no newline cannot grow without end. */
+const STDERR_LINE_MAX = 64 * 1024;
+
+/**
+ * The SDK's stderr callback. Chunks are not lines: a credential can arrive split across two of
+ * them, and redacting each chunk alone would keep both halves. So text is gathered into whole
+ * lines and each line is redacted whole. The unfinished last line is kept, redacted, as the last
+ * entry of `stderrLines` (so failure evidence includes it) and replaced when more of it arrives;
+ * only finished lines are logged.
+ */
+export function collectStderr(
+  stderrLines: string[],
+  secrets: readonly string[]
+): (data: string) => void {
+  let pending = '';
+  let pendingShown = false;
+  return (data: string): void => {
+    if (pendingShown) {
+      stderrLines.pop();
+      pendingShown = false;
+    }
+    pending += data;
+    const lines = pending.split('\n');
+    pending = lines.pop() ?? '';
+    if (pending.length > STDERR_LINE_MAX) {
+      lines.push(pending);
+      pending = '';
+    }
+    for (const line of lines) {
+      reportStderrLine(stderrLines, redactCredentialValues(line.trim(), secrets));
+    }
+    const tail = maskSecretStart(redactCredentialValues(pending.trim(), secrets), secrets);
+    if (tail) {
+      stderrLines.push(tail);
+      pendingShown = true;
+    }
+  };
+}
+
+/** An unfinished line can end in the first part of a credential still on its way: that part is masked too. */
+function maskSecretStart(text: string, secrets: readonly string[]): string {
+  for (const secret of secrets) {
+    for (let length = Math.min(secret.length - 1, text.length); length >= 4; length--) {
+      if (text.endsWith(secret.slice(0, length))) {
+        return `${text.slice(0, text.length - length)}[REDACTED]`;
+      }
+    }
+  }
+  return text;
+}
+
+function reportStderrLine(stderrLines: string[], output: string): void {
+  if (!output) return;
+  stderrLines.push(output);
+
+  const isError =
+    output.toLowerCase().includes('error') ||
+    output.toLowerCase().includes('fatal') ||
+    output.toLowerCase().includes('failed') ||
+    output.toLowerCase().includes('exception') ||
+    output.includes('at ') ||
+    output.includes('Error:');
+
+  const isInfoMessage =
+    output.includes('Spawning Claude Code') ||
+    output.includes('--output-format') ||
+    output.includes('--permission-mode');
+
+  if (isError && !isInfoMessage) {
+    getLog().error({ stderr: output }, 'subprocess_error');
+  }
 }
 
 // ─── Tool Capture Hooks ──────────────────────────────────────────────────

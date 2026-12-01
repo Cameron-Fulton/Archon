@@ -113,6 +113,9 @@
       "src/native-credential-check.test.ts"
     ],
     [
+      "src/claude/stderr-redaction.test.ts"
+    ],
+    [
       "src/claude/config.test.ts"
     ],
     [

@@ -116,8 +116,10 @@ function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | und
 const KEPT_ANTHROPIC = /^ANTHROPIC_(MODEL|SMALL_FAST_MODEL|DEFAULT_[A-Z0-9_]+_MODEL)$/;
 // Runtime switches that print requests (and so their Authorization header) or change how the
 // runtime loads code or connects.
-const RUNTIME_PREFIXES = ['BUN_CONFIG_', 'BUN_DEBUG', 'NODE_DEBUG'];
+// The Claude CLI needs none of the Bun or Node runtime switches, and none of the dynamic loader's.
+const RUNTIME_PREFIXES = ['BUN_', 'NODE_', 'LD_', 'DYLD_'];
 const RUNTIME_KEYS = ['DEBUG', 'CLAUDE_DEBUG', 'CLAUDE_CODE_DEBUG_LOGS_DIR'];
+const KEPT_RUNTIME = ['NODE_ENV'];
 
 /** A work-order call keeps no other stored login, no proxy or certificate override, no other
  * Anthropic endpoint, socket or log switch, and no runtime switch that prints its requests. */
@@ -131,7 +133,8 @@ function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
       (lower.endsWith('_proxy') && lower !== 'no_proxy') ||
       TRANSPORT_OVERRIDES.includes(upper) ||
       (upper.startsWith('ANTHROPIC_') && !KEPT_ANTHROPIC.test(upper)) ||
-      RUNTIME_PREFIXES.some(prefix => upper.startsWith(prefix)) ||
+      (RUNTIME_PREFIXES.some(prefix => upper.startsWith(prefix)) &&
+        !KEPT_RUNTIME.includes(upper)) ||
       RUNTIME_KEYS.includes(upper)
     ) {
       delete env[key];
