@@ -11,9 +11,8 @@
  * - Credentials reach the subprocess via process.env (already cleaned by
  *   stripCwdEnv) PLUS any per-request `requestOptions.env` (per-user delivered
  *   keys/subscriptions), merged LAST so it wins. `buildProviderSubprocessEnv` does NOT
- *   filter tokens — the Claude wrapper logs which posture process.env shows (explicit
- *   token present vs not); the historical env-token allowlist was removed in
- *   #1067, so the log can read "global" while a per-request token authenticates.
+ *   filter tokens. Explicit per-request credentials and Factory work-order grants
+ *   own the Claude subprocess credential.
  * - CLAUDE_USE_GLOBAL_AUTH is an Archon-only boot sentinel (set for solo
  *   installs with no creds — see server/src/boot/claude-auth-posture.ts). The
  *   Claude CLI itself ignores it; it neither gates nor filters env here.
@@ -28,7 +27,6 @@
  *   the SDK switched to native binaries in the 0.2.x series. See
  *   `shouldPassNoEnvFile` for the implications on the `--no-env-file` flag.
  */
-import { buildProviderSubprocessEnv } from '@archon/provider-contract';
 import type { CredentialStatus, ProviderDiagnostics } from '@archon/provider-contract';
 import {
   query,
@@ -49,6 +47,7 @@ import { parseClaudeConfig, resolveSettingSources } from './config';
 import { CLAUDE_CAPABILITIES } from './capabilities';
 import { buildContainerSpawn } from './container-spawn';
 import { checkClaudeNativeAuth } from './native-auth';
+import { buildClaudeSubprocessEnv, managedClaudeSettings } from './credential-env';
 import { resolveClaudeBinaryPath, resolveClaudeBinaryWithSource } from './binary-resolver';
 import { ClassifiedProviderError } from '../shared/failure';
 import { buildArchonMcpServer, ARCHON_TOOL_SERVER } from './native-tools';
@@ -72,58 +71,23 @@ function getLog(): ReturnType<typeof createLogger> {
   return cachedLog;
 }
 
-function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
-  return ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'].find(
-    key => options?.userCredentialEnvKeys?.includes(key) && options.env?.[key]
-  );
-}
-
 export function buildRequestSubprocessEnv(
   requestOptions: SendQueryOptions | undefined
 ): NodeJS.ProcessEnv {
+  const env = buildClaudeSubprocessEnv(requestOptions);
   if (requestOptions?.execContext?.kind !== 'container') {
     const authMode =
-      process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.CLAUDE_API_KEY ? 'explicit' : 'global';
+      managedClaudeSettings(env) ||
+      process.env.CLAUDE_CODE_OAUTH_TOKEN ||
+      process.env.CLAUDE_API_KEY
+        ? 'explicit'
+        : 'global';
     getLog().info(
       { authMode },
       authMode === 'global' ? 'using_global_auth' : 'using_explicit_tokens'
     );
   }
-  const env = buildProviderSubprocessEnv(requestOptions);
-  const delivered = deliveredClaudeCredential(requestOptions);
-  if (delivered) {
-    for (const key of [
-      'ANTHROPIC_API_KEY',
-      'CLAUDE_API_KEY',
-      'CLAUDE_CODE_OAUTH_TOKEN',
-      'ANTHROPIC_AUTH_TOKEN',
-      'ANTHROPIC_CUSTOM_HEADERS',
-      'CLAUDE_CODE_API_KEY_HELPER_FD',
-      'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-    ])
-      delete env[key];
-    env[delivered === 'CLAUDE_API_KEY' ? 'ANTHROPIC_API_KEY' : delivered] =
-      requestOptions?.env?.[delivered];
-    for (const key of [
-      'CLAUDE_CODE_USE_BEDROCK',
-      'CLAUDE_CODE_USE_VERTEX',
-      'CLAUDE_CODE_USE_FOUNDRY',
-      'CLAUDE_CODE_USE_MANTLE',
-      'CLAUDE_CODE_USE_ANTHROPIC_AWS',
-      'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
-    ]) {
-      env[key] = '0';
-    }
-    // Native settings env otherwise overwrites the delivered identity.
-    env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1';
-  } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env.CLAUDE_CODE_OAUTH_TOKEN) {
-    env.ANTHROPIC_API_KEY = env.CLAUDE_API_KEY;
-    getLog().debug('claude.api_key_mirrored');
-  }
-  // Without this, Claude Code reports some refusals to start (an invalid proxy URL, for
-  // one) only on stderr and exits 1, which reads as a crashed process and is retried.
-  // With it, every refusal with a known cause also ends in an error result carrying
-  // `startup_failure_reason`, which classifyClaudeErrorResult turns into a failure class.
+  // Ask Claude Code to report recognized startup refusals as structured results.
   env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = '1';
   return env;
 }
@@ -506,10 +470,11 @@ async function* buildQueryOptions(
     }
   }
 
-  if (deliveredClaudeCredential(requestOptions)) {
+  const managedSettings = managedClaudeSettings(env);
+  if (managedSettings) {
     options.settings = {
       ...(typeof options.settings === 'object' ? options.settings : {}),
-      apiKeyHelper: '',
+      ...managedSettings,
     };
   }
   options.systemPrompt = withPerRequestSystemPrompt(options.systemPrompt);

@@ -47,6 +47,15 @@ inputs:
       When true, delivery runs strictly from the pinned work order and never
       reads or writes the issue tracker, review threads, or loop-owned PR
       descriptions. Also enabled by ARCHON_WORK_ORDER_MODE=1.
+  review_check:
+    default: ""
+    description: >-
+      The one check whose verdict is the project's review, as
+      `<check name>@<app slug>` (`code-reviewer@searchactions-code-reviewer`).
+      Set, CI is judged on the base branch's required checks and that check
+      alone: a skipped, neutral or failing optional check holds nothing, and
+      the check's `action_required` stops for a person, never a correction
+      round. Empty judges the required checks alone.
 
 returns: result
 outcome_field: ready
@@ -73,6 +82,7 @@ nodes:
             part: "$INPUTS.part"
             errors: "$INPUTS.errors"
             work_order_mode: "$INPUTS.work_order_mode"
+            review_check: "$INPUTS.review_check"
             work: |-
               $INPUTS.work
               $LOOP_PREV.attend__settle.output.brief

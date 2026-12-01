@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { trackTempRoots } from './temp-roots';
 import { type BuildRecord, buildWaits } from '../../workflows/sdlc/.shared/build';
 import {
+  type CheckPolicy,
   checksOf,
   gateRefusals,
   type MergeAttention,
@@ -13,6 +14,7 @@ import {
   type MergeSettled,
   mergeWaits,
   type PrFacts,
+  parseReviewCheck,
   prFromUrl,
   MERGE_QUEUE_FORGE_OPERATIONS,
   UNREADABLE,
@@ -99,12 +101,12 @@ const FACTS: PrFacts = {
   head_revision: HEAD,
   merge_commit: null,
   mergeable: 'clean',
-  checks: { state: 'green', failing: [], pending: [] },
+  checks: { state: 'green', failing: [], pending: [], decision: [] },
   threads: { unresolved: 0, urls: [] },
   verdict: { state: 'ready', reviewed: HEAD, url: `${PR_URL}#issuecomment-1`, contract: 'complete' },
 };
 
-const BASE = { head: OLD, checks: { state: 'green', failing: [], pending: [] } } as const;
+const BASE = { head: OLD, checks: { state: 'green', failing: [], pending: [], decision: [] } } as const;
 
 describe('the merge record and the gate', () => {
   test('an item waits once the build queue finished it, until the merge queue settles it', () => {
@@ -127,10 +129,14 @@ describe('the merge record and the gate', () => {
     expect(refused({ verdict: { ...FACTS.verdict, reviewed: OLD } })).toEqual([`its review verdict is for ${OLD}, not ${HEAD}`]);
     expect(refused({ verdict: { ...FACTS.verdict, state: 'unstamped' } })).toEqual(['its review verdict is unstamped']);
     expect(refused({ verdict: { state: 'not_ready', reviewed: HEAD, url: null, contract: null } })).toEqual(['its review verdict is not_ready']);
-    expect(refused({ checks: { state: 'pending', failing: [], pending: ['test (ubuntu)'] } })).toEqual([
+    expect(refused({ checks: { state: 'pending', failing: [], pending: ['test (ubuntu)'], decision: [] } })).toEqual([
       'CI at its head is pending (test (ubuntu))',
     ]);
-    expect(refused({ checks: { state: 'red', failing: ['lint'], pending: [] } })).toEqual(['CI at its head is red (lint)']);
+    expect(refused({ checks: { state: 'red', failing: ['lint'], pending: [], decision: [] } })).toEqual(['CI at its head is red (lint)']);
+    // The named review check asking for a person's decision is never read as red CI.
+    expect(refused({ checks: { state: 'decision', failing: [], pending: [], decision: ['code-reviewer'] } })).toEqual([
+      "its review check asks for a person's decision (code-reviewer)",
+    ]);
     // Whether an open thread holds the merge is the sweep's judgment, not the gate's.
     expect(refused({ threads: { unresolved: 2, urls: [] } })).toEqual([]);
     expect(refused({}, OLD)).toEqual([`its head is ${HEAD}, not ${OLD}`, `its review verdict is for ${HEAD}, not ${OLD}`]);
@@ -157,6 +163,136 @@ describe('the merge record and the gate', () => {
     expect(() => checksOf({ contexts: { totalCount: 101, nodes: [run('COMPLETED', 'SUCCESS')] } })).toThrow(
       'the commit has 101 checks; the gate reads at most 100'
     );
+  });
+
+  describe('with a named review check, CI is the required checks and that check alone', () => {
+    const POLICY: CheckPolicy = {
+      required: ['python-tests', 'dashboard'],
+      review: { name: 'code-reviewer', app: 'searchactions-code-reviewer' },
+    };
+    const rollup = (...nodes: unknown[]) => ({ contexts: { totalCount: nodes.length, nodes } });
+    const check = (name: string, status: string, conclusion: string | null = null, app = 'github-actions', id = 1) => ({
+      __typename: 'CheckRun',
+      name,
+      status,
+      conclusion,
+      databaseId: id,
+      checkSuite: { app: { slug: app } },
+    });
+    const review = (status: string, conclusion: string | null = null, id = 1, app = 'searchactions-code-reviewer') =>
+      check('code-reviewer', status, conclusion, app, id);
+    const required = [check('python-tests', 'COMPLETED', 'SUCCESS'), check('dashboard', 'COMPLETED', 'SUCCESS')];
+    const judge = (policy: CheckPolicy, ...nodes: unknown[]) => checksOf(rollup(...nodes), policy);
+
+    test('a skipped, neutral, failing or running optional check holds nothing', () => {
+      const optional = [
+        check('CodeRabbit', 'COMPLETED', 'SKIPPED', 'coderabbitai'),
+        check('CodeRabbit', 'COMPLETED', 'NEUTRAL', 'coderabbitai'),
+        check('harness-tests', 'COMPLETED', 'FAILURE'),
+        check('TruffleHog secret scan', 'IN_PROGRESS'),
+        { __typename: 'StatusContext', context: 'deploy/preview', state: 'FAILURE' },
+      ];
+      expect(judge(POLICY, ...required, ...optional, review('COMPLETED', 'SUCCESS'))).toEqual({
+        state: 'green',
+        failing: [],
+        pending: [],
+        decision: [],
+      });
+      // Without a named check every one of them counts, as before.
+      expect(checksOf(rollup(...required, ...optional, review('COMPLETED', 'SUCCESS'))).state).toBe('red');
+    });
+
+    test('a required check that failed is red, and one still running or not reported is pending', () => {
+      expect(judge(POLICY, check('python-tests', 'COMPLETED', 'FAILURE'), required[1], review('COMPLETED', 'SUCCESS'))).toMatchObject({
+        state: 'red',
+        failing: ['python-tests'],
+      });
+      expect(judge(POLICY, check('python-tests', 'IN_PROGRESS'), required[1], review('COMPLETED', 'SUCCESS'))).toMatchObject({
+        state: 'pending',
+        pending: ['python-tests'],
+      });
+      expect(judge(POLICY, required[1], review('COMPLETED', 'SUCCESS'))).toMatchObject({ state: 'pending', pending: ['python-tests'] });
+    });
+
+    test("the review check's action_required is a decision for a person, never red", () => {
+      expect(judge(POLICY, ...required, review('COMPLETED', 'ACTION_REQUIRED'))).toEqual({
+        state: 'decision',
+        failing: [],
+        pending: [],
+        decision: ['code-reviewer'],
+      });
+      // A red required check still comes first: the change has CI to fix.
+      expect(
+        judge(POLICY, check('python-tests', 'COMPLETED', 'FAILURE'), required[1], review('COMPLETED', 'ACTION_REQUIRED')).state
+      ).toBe('red');
+    });
+
+    test("the review check's block is red, and its running or missing verdict is pending", () => {
+      expect(judge(POLICY, ...required, review('COMPLETED', 'FAILURE'))).toMatchObject({ state: 'red', failing: ['code-reviewer'] });
+      expect(judge(POLICY, ...required, review('COMPLETED', 'CANCELLED'))).toMatchObject({ state: 'red', failing: ['code-reviewer'] });
+      expect(judge(POLICY, ...required, review('IN_PROGRESS'))).toMatchObject({ state: 'pending', pending: ['code-reviewer'] });
+      expect(judge(POLICY, ...required)).toMatchObject({ state: 'pending', pending: ['code-reviewer'] });
+      // Another App's run of the same name is not the review.
+      expect(judge(POLICY, ...required, review('COMPLETED', 'SUCCESS', 1, 'someone-else'))).toMatchObject({
+        state: 'pending',
+        pending: ['code-reviewer'],
+      });
+      // Its newest run is its verdict.
+      expect(judge(POLICY, ...required, review('COMPLETED', 'FAILURE', 1), review('COMPLETED', 'SUCCESS', 2)).state).toBe('green');
+      expect(judge(POLICY, ...required, review('COMPLETED', 'SUCCESS', 2), review('COMPLETED', 'FAILURE', 3)).state).toBe('red');
+    });
+
+    test('a review with no verdict passes only where another required check stands in for it', () => {
+      expect(judge(POLICY, ...required, review('COMPLETED', 'NEUTRAL')).state).toBe('green');
+      expect(judge({ ...POLICY, required: [] }, review('COMPLETED', 'NEUTRAL'))).toMatchObject({
+        state: 'decision',
+        decision: ['code-reviewer'],
+      });
+      // The review check required by the base branch is no other check standing in for it.
+      expect(judge({ ...POLICY, required: ['code-reviewer'] }, review('COMPLETED', 'NEUTRAL'))).toMatchObject({
+        state: 'decision',
+        decision: ['code-reviewer'],
+      });
+      // A skipped review check never passes, and is never the change's to repair: a person decides.
+      expect(judge(POLICY, ...required, review('COMPLETED', 'SKIPPED'))).toMatchObject({
+        state: 'decision',
+        failing: [],
+        decision: ['code-reviewer'],
+      });
+    });
+
+    test('the base branch requiring the review check is read through that check alone, never waited on twice', () => {
+      const withReview: CheckPolicy = { ...POLICY, required: [...POLICY.required, 'code-reviewer'] };
+      expect(judge(withReview, ...required, review('COMPLETED', 'SUCCESS'))).toEqual({
+        state: 'green',
+        failing: [],
+        pending: [],
+        decision: [],
+      });
+      expect(judge(withReview, ...required, review('COMPLETED', 'NEUTRAL')).state).toBe('green');
+      expect(judge(withReview, ...required, review('COMPLETED', 'FAILURE'))).toMatchObject({
+        state: 'red',
+        failing: ['code-reviewer'],
+      });
+      expect(judge(withReview, ...required)).toMatchObject({ state: 'pending', pending: ['code-reviewer'] });
+      // Another App's run of that name still never counts as the review check.
+      expect(judge(withReview, ...required, review('COMPLETED', 'SUCCESS', 1, 'someone-else'))).toMatchObject({
+        state: 'pending',
+        pending: ['code-reviewer'],
+      });
+    });
+
+    test('the review check is named as <check name>@<app slug>', () => {
+      expect(parseReviewCheck('code-reviewer@searchactions-code-reviewer')).toEqual({
+        name: 'code-reviewer',
+        app: 'searchactions-code-reviewer',
+      });
+      expect(parseReviewCheck('')).toBeNull();
+      expect(parseReviewCheck(undefined)).toBeNull();
+      for (const bad of ['code-reviewer', '@app', 'code-reviewer@', 'code-reviewer@App Slug', 'a@b; rm -rf x']) {
+        expect(() => parseReviewCheck(bad)).toThrow('is not <check name>@<app slug>');
+      }
+    });
   });
 
   test('a review comment carries the reviewed commit, the verdict and the contract coverage in stamped lines; an older one has none', () => {
@@ -454,8 +590,8 @@ function decision(overrides: Record<string, unknown>): Record<string, unknown> {
   return { number: 42, action: 'merged', class: 'clear', head: HEAD, reran: false, reason: 'a small fix', brief: '', attention: null, ...overrides };
 }
 
-const FACTS_BASE_GREEN = { branch: 'dev', head: OLD, checks: { state: 'green', failing: [], pending: [] } };
-const FACTS_BASE_RED = { branch: 'dev', head: OLD, checks: { state: 'red', failing: ['test'], pending: [] } };
+const FACTS_BASE_GREEN = { branch: 'dev', head: OLD, checks: { state: 'green', failing: [], pending: [], decision: [] } };
+const FACTS_BASE_RED = { branch: 'dev', head: OLD, checks: { state: 'red', failing: ['test'], pending: [], decision: [] } };
 
 function recordFacts(output: Record<string, unknown>): Record<string, string> {
   return {
