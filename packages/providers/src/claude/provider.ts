@@ -344,6 +344,8 @@ export function collectStderr(
 ): (data: string) => void {
   let pending = '';
   let pendingShown = false;
+  // A forced cut keeps this much of the line back, so no credential straddles the cut.
+  const carry = Math.max(0, ...secrets.map(secret => secret.length - 1));
   return (data: string): void => {
     if (pendingShown) {
       stderrLines.pop();
@@ -353,8 +355,9 @@ export function collectStderr(
     const lines = pending.split('\n');
     pending = lines.pop() ?? '';
     if (pending.length > STDERR_LINE_MAX) {
-      lines.push(pending);
-      pending = '';
+      const cut = pending.length - carry;
+      lines.push(pending.slice(0, cut));
+      pending = pending.slice(cut);
     }
     for (const line of lines) {
       reportStderrLine(stderrLines, redactCredentialValues(line.trim(), secrets));

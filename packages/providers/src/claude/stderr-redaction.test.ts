@@ -13,6 +13,18 @@ describe('Claude stderr redaction', () => {
     expect(lines).toEqual(['Authorization: Bearer [REDACTED]', 'next line']);
   });
 
+  test('a credential straddling a forced cut of an over-long line is still redacted whole', () => {
+    const lines: string[] = [];
+    const onStderr = collectStderr(lines, [SECRET]);
+    const filler = 'x'.repeat(64 * 1024 - 10);
+    onStderr(`${filler}${SECRET.slice(0, 15)}`);
+    onStderr(`${SECRET.slice(15)}\n`);
+    const all = lines.join('');
+    expect(all).not.toContain(SECRET.slice(0, 15));
+    expect(all).not.toContain(SECRET.slice(15));
+    expect(all).toContain('[REDACTED]');
+  });
+
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
     const lines: string[] = [];
     const onStderr = collectStderr(lines, [SECRET]);
