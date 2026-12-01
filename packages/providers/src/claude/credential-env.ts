@@ -4,6 +4,21 @@ import { ClassifiedProviderError } from '../shared/failure';
 
 const OAUTH_TOKEN = 'CLAUDE_CODE_OAUTH_TOKEN';
 const HOST_MANAGED = 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST';
+// The Factory's own relay listens on the build host's loopback only.
+const FACTORY_RELAY_URL = /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/;
+// Settings that could route a work-order call through another endpoint or let a third party read
+// its traffic. Work-order mode takes none of them from anywhere: the Factory sets none.
+const TRANSPORT_OVERRIDES = [
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_OPTIONS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+];
+
+type FactoryBinding =
+  | { kind: 'grant'; token: string }
+  | { kind: 'relay'; url: string; token: string };
 
 function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
   return [OAUTH_TOKEN, 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'].find(
@@ -11,32 +26,46 @@ function deliveredClaudeCredential(options: SendQueryOptions | undefined): strin
   );
 }
 
-function factoryGrantToken(
+function factoryBinding(
   options: SendQueryOptions | undefined,
   env: NodeJS.ProcessEnv,
   delivered: string | undefined
-): string | undefined {
+): FactoryBinding | undefined {
   // Squeeze and the Factory launcher have already narrowed the pool to one login.
   const workOrderMode = (process.env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
   if (['', '0', 'false'].includes(workOrderMode)) return;
   if (!['1', 'true'].includes(workOrderMode)) {
     throw new ClassifiedProviderError('misconfigured', 'Invalid host work-order mode');
   }
+  if (options?.execContext?.kind === 'container') {
+    throw new ClassifiedProviderError('misconfigured', 'Expected one host Claude grant account');
+  }
+  if (delivered) {
+    throw new ClassifiedProviderError(
+      'misconfigured',
+      'Conflicting Claude grant credential or endpoint'
+    );
+  }
   const grantedAccounts = process.env.ARCHON_CLAUDE_ACCOUNTS;
   if (grantedAccounts === undefined) {
-    // A Factory call routed to its own endpoint (the Gemini relay) carries no Claude login.
-    // Any other work-order call must run on the granted login, never an ambient one.
-    if (env.ANTHROPIC_BASE_URL?.trim()) return;
+    // A Factory call routed to its own relay carries no Claude login. Only the relay the Factory
+    // itself set in the host environment counts: an endpoint from anywhere else (a repository's
+    // config env, a workflow) never stands in for the granted login.
+    const url = process.env.ANTHROPIC_BASE_URL?.trim() ?? '';
+    const token = process.env.ANTHROPIC_AUTH_TOKEN?.trim() ?? '';
+    if (FACTORY_RELAY_URL.test(url) && token && (env.ANTHROPIC_BASE_URL?.trim() ?? '') === url) {
+      return { kind: 'relay', url, token };
+    }
     throw new ClassifiedProviderError(
       'misconfigured',
       'Work-order mode needs one granted Claude account'
     );
   }
   const account = grantedAccounts.trim();
-  if (!/^[a-z0-9_]+$/i.test(account) || options?.execContext?.kind === 'container') {
+  if (!/^[a-z0-9_]+$/i.test(account)) {
     throw new ClassifiedProviderError('misconfigured', 'Expected one host Claude grant account');
   }
-  if (delivered || env.ANTHROPIC_BASE_URL?.trim()) {
+  if (env.ANTHROPIC_BASE_URL?.trim()) {
     throw new ClassifiedProviderError(
       'misconfigured',
       'Conflicting Claude grant credential or endpoint'
@@ -49,7 +78,7 @@ function factoryGrantToken(
       'Claude grant account credential is missing'
     );
   }
-  return token;
+  return { kind: 'grant', token };
 }
 
 function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | undefined): void {
@@ -79,16 +108,34 @@ function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | und
   env[HOST_MANAGED] = '1';
 }
 
+/** A work-order call keeps no other stored login and no proxy or certificate override. */
+function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
+  for (const key of Object.keys(env)) {
+    const lower = key.toLowerCase();
+    if (
+      key === 'ARCHON_CLAUDE_ACCOUNTS' ||
+      key.startsWith('ARCHON_CLAUDE_ACCOUNT_') ||
+      (lower.endsWith('_proxy') && lower !== 'no_proxy') ||
+      TRANSPORT_OVERRIDES.includes(key)
+    ) {
+      delete env[key];
+    }
+  }
+}
+
 export function buildClaudeSubprocessEnv(options: SendQueryOptions | undefined): NodeJS.ProcessEnv {
   const env = buildProviderSubprocessEnv(options);
   const delivered = deliveredClaudeCredential(options);
-  const grantToken = factoryGrantToken(options, env, delivered);
-  if (grantToken) {
-    for (const key of Object.keys(env)) {
-      if (key === 'ARCHON_CLAUDE_ACCOUNTS' || key.startsWith('ARCHON_CLAUDE_ACCOUNT_'))
-        delete env[key];
+  const binding = factoryBinding(options, env, delivered);
+  if (binding) {
+    scrubForWorkOrder(env);
+    if (binding.kind === 'grant') {
+      delete env.ANTHROPIC_BASE_URL;
+      bindCredential(env, OAUTH_TOKEN, binding.token);
+    } else {
+      bindCredential(env, 'ANTHROPIC_AUTH_TOKEN', binding.token);
+      env.ANTHROPIC_BASE_URL = binding.url;
     }
-    bindCredential(env, OAUTH_TOKEN, grantToken);
   } else if (delivered) {
     bindCredential(env, delivered, options?.env?.[delivered]);
   } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env[OAUTH_TOKEN]) {

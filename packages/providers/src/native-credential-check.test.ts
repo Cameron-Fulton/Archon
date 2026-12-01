@@ -78,6 +78,7 @@ test('the Factory grant binds Claude preflight and execution to one subscription
     ARCHON_CLAUDE_ACCOUNT_GRANTED_TOKEN: 'fixture-granted-token',
     ARCHON_CLAUDE_ACCOUNT_OTHER_TOKEN: 'fixture-other-token',
     ANTHROPIC_BASE_URL: '',
+    ANTHROPIC_AUTH_TOKEN: '',
   };
   const previous = Object.entries(overrides).map(([key]) => [key, process.env[key]] as const);
   Object.assign(process.env, overrides);
@@ -144,10 +145,58 @@ test('the Factory grant binds Claude preflight and execution to one subscription
     expect(() => buildRequestSubprocessEnv(credentialRequest)).toThrow(
       'Work-order mode needs one granted Claude account'
     );
-    // a call routed to the Factory's own endpoint (the Gemini relay) carries no Claude login
-    expect(() =>
-      buildRequestSubprocessEnv({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:41234' } })
-    ).not.toThrow();
+    // an endpoint that did not come from the Factory's host environment never stands in for the
+    // granted login, not even a loopback one a repository's config could name
+    for (const url of ['http://127.0.0.1:41234', 'https://example.invalid']) {
+      expect(() => buildRequestSubprocessEnv({ env: { ANTHROPIC_BASE_URL: url } })).toThrow(
+        'Work-order mode needs one granted Claude account'
+      );
+    }
+    // the Factory's own relay, set in the host environment, carries no Claude login: the call
+    // gets the relay token alone, no other login, no cloud provider and no proxy
+    process.env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:41234';
+    process.env.ANTHROPIC_AUTH_TOKEN = 'fixture-relay-token';
+    const relayed = buildRequestSubprocessEnv({
+      env: {
+        CLAUDE_CODE_OAUTH_TOKEN: 'fixture-ungranted-token',
+        HTTPS_PROXY: 'http://proxy.invalid',
+      },
+    });
+    expect(relayed.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:41234');
+    expect(relayed.ANTHROPIC_AUTH_TOKEN === 'fixture-relay-token').toBe(true);
+    expect(relayed.CLAUDE_CODE_OAUTH_TOKEN === undefined).toBe(true);
+    expect(relayed.HTTPS_PROXY).toBeUndefined();
+    expect(relayed.CLAUDE_CODE_USE_BEDROCK).toBe('0');
+    expect(Object.keys(relayed).some(key => key.startsWith('ARCHON_CLAUDE_ACCOUNT'))).toBe(false);
+    // a request that moves the endpoint away from the Factory's relay is refused
+    for (const url of ['https://example.invalid', 'http://127.0.0.1:1']) {
+      expect(() => buildRequestSubprocessEnv({ env: { ANTHROPIC_BASE_URL: url } })).toThrow(
+        'Work-order mode needs one granted Claude account'
+      );
+    }
+    process.env.ANTHROPIC_BASE_URL = '';
+    delete process.env.ANTHROPIC_AUTH_TOKEN;
+    // the granted login is never sent through a proxy or a replaced certificate store
+    process.env.ARCHON_CLAUDE_ACCOUNTS = 'granted';
+    const granted = buildRequestSubprocessEnv({
+      env: {
+        HTTPS_PROXY: 'http://proxy.invalid',
+        https_proxy: 'http://proxy.invalid',
+        NODE_EXTRA_CA_CERTS: '/tmp/ca.pem',
+        NODE_TLS_REJECT_UNAUTHORIZED: '0',
+        NO_PROXY: 'localhost',
+      },
+    });
+    expect(granted.CLAUDE_CODE_OAUTH_TOKEN === 'fixture-granted-token').toBe(true);
+    for (const key of [
+      'HTTPS_PROXY',
+      'https_proxy',
+      'NODE_EXTRA_CA_CERTS',
+      'NODE_TLS_REJECT_UNAUTHORIZED',
+    ]) {
+      expect(granted[key]).toBeUndefined();
+    }
+    expect(granted.NO_PROXY).toBe('localhost');
     process.env.ARCHON_WORK_ORDER_MODE = 'false';
     expect(buildRequestSubprocessEnv(credentialRequest).CLAUDE_CODE_OAUTH_TOKEN).toBe(
       'fixture-ungranted-token'
