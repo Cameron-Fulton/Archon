@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { collectStderr, redactThrownError } from './provider';
+import { collectStderr, redactChunk, redactThrownError } from './provider';
+import type { MessageChunk } from '../types';
 
 const SECRET = 'fixture-granted-token-0123456789';
 
@@ -48,6 +49,20 @@ describe('Claude stderr redaction', () => {
     expect(error.stack ?? '').not.toContain(SECRET);
     // a short value under a secret-sounding name is not masked
     expect(error.message).toContain('code 1');
+  });
+
+  test("a command's printed output that carries the login is redacted before Archon keeps it", () => {
+    const chunk = {
+      type: 'tool_call_update',
+      toolCallId: 'tool-1',
+      status: 'completed',
+      output: `CLAUDE_CODE_OAUTH_TOKEN=${SECRET}`,
+      nested: { lines: [`token ${SECRET}`, 'clean'] },
+    } as unknown as MessageChunk;
+    const redacted = JSON.stringify(redactChunk(chunk, [SECRET]));
+    expect(redacted).not.toContain(SECRET);
+    expect(redacted).toContain('clean');
+    expect(redactChunk(chunk, [])).toBe(chunk);
   });
 
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {

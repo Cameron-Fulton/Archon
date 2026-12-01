@@ -211,7 +211,8 @@ test('the Factory grant binds Claude preflight and execution to one subscription
       },
     });
     expect(granted.CLAUDE_CODE_SUBAGENT_MODEL).toBe('fixture-subagent-model');
-    expect(granted.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1');
+    // never set: it would take an unattended agent's tool permissions away
+    expect(granted.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBeUndefined();
     for (const key of [
       'CLAUDE_CODE_API_BASE_URL',
       'CLAUDE_CODE_PROXY_URL',

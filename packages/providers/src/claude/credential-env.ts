@@ -164,8 +164,9 @@ export function buildClaudeSubprocessEnv(options: SendQueryOptions | undefined):
       bindCredential(env, 'ANTHROPIC_AUTH_TOKEN', binding.token);
       env.ANTHROPIC_BASE_URL = binding.url;
     }
-    // The agent's own commands (its Bash tool, hooks) never see the bound login.
-    env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    // CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is deliberately not set: it resets the run's permission
+    // mode, so an unattended agent could run no command and edit no file (4fb0d80a0). What the
+    // agent's commands print is redacted against the bound login instead (provider.ts).
   } else if (delivered) {
     bindCredential(env, delivered, options?.env?.[delivered]);
   } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env[OAUTH_TOKEN]) {

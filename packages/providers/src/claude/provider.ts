@@ -374,6 +374,22 @@ export function collectStderr(
   };
 }
 
+/** A copy of `value` with every credential value removed from every string in it. */
+function redactDeep(value: unknown, secrets: readonly string[], depth = 0): unknown {
+  if (typeof value === 'string') return redactCredentialValues(value, secrets);
+  if (depth > 12 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(item => redactDeep(item, secrets, depth + 1));
+  if (Object.getPrototypeOf(value) !== Object.prototype) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, redactDeep(item, secrets, depth + 1)])
+  );
+}
+
+/** `chunk` with every credential value removed from its text; unchanged when there is none. */
+export function redactChunk(chunk: MessageChunk, secrets: readonly string[]): MessageChunk {
+  return secrets.length === 0 ? chunk : (redactDeep(chunk, secrets) as MessageChunk);
+}
+
 /** `error`'s message and stack with every credential value removed, in place, so its class stays. */
 export function redactThrownError(error: unknown, secrets: readonly string[]): void {
   if (!(error instanceof Error)) return;
@@ -760,7 +776,7 @@ export class ClaudeProvider implements IAgentProvider {
           toolResultQueue,
         }
       );
-      callEnvSecrets = collectCredentialValues(env);
+      callEnvSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
 
       const input = createQueryInput(prompt, resumeSessionId, controller.signal);
       closeInput = input.close;
@@ -812,7 +828,10 @@ export class ClaudeProvider implements IAgentProvider {
         });
         if (chunk.type === 'result') resultReported = true;
         else if (chunk.type === 'subtask') trackSubtask(openSubtaskIds, chunk);
-        yield chunk;
+        // What the agent and its commands print (tool output, text, results) can carry the bound
+        // login, which an agent's command can read from its parent's environment: every chunk is
+        // redacted against the call's credential values before Archon stores or shows it.
+        yield redactChunk(chunk, callEnvSecrets);
       }
     } catch (error) {
       // The SDK appends its own copy of the CLI's last stderr to the errors it raises; that copy
