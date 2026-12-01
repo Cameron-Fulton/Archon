@@ -93,6 +93,21 @@ describe('Claude stderr redaction', () => {
     expect(redacted).toContain('https://example.invalid/pr/12');
   });
 
+  test('a login nested deeper than the walk is still redacted, never passed through', () => {
+    const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
+    let nested: Record<string, unknown> = { leaf: `token ${login}` };
+    for (let level = 0; level < 20; level++) nested = { next: nested };
+    const chunk = { type: 'result', structuredOutput: nested } as unknown as MessageChunk;
+    expect(JSON.stringify(redactChunk(chunk, [login], [login]))).not.toContain(login);
+  });
+
+  test('a cut piece of the login in a thrown error is masked too', () => {
+    const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
+    const error = new Error(`exited: ...${login.slice(20)}`);
+    redactThrownError(error, [login], [login]);
+    expect(error.message).not.toContain(login.slice(20));
+  });
+
   test('every Claude login or key has its pieces masked, in any mode; an address never does', () => {
     const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
     const key = 'sk-ant-api03-fixture-paid-key-0123456789abcdef';

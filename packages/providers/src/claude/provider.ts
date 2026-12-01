@@ -386,7 +386,15 @@ function redactDeep(
     const whole = redactCredentialValues(value, secrets);
     return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
   }
-  if (depth > 12 || value === null || typeof value !== 'object') return value;
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 12) {
+    // Deeper data is redacted as its serialized text, never passed through unredacted.
+    try {
+      return JSON.parse(redactDeep(JSON.stringify(value), secrets, fragments) as string) as unknown;
+    } catch {
+      return '[REDACTED: unreadable nested value]';
+    }
+  }
   if (Array.isArray(value)) {
     return value.map(item => redactDeep(item, secrets, fragments, depth + 1));
   }
@@ -452,14 +460,22 @@ export function redactChunk(
 }
 
 /** `error`'s message and stack with every credential value removed, in place, so its class stays. */
-export function redactThrownError(error: unknown, secrets: readonly string[]): void {
+export function redactThrownError(
+  error: unknown,
+  secrets: readonly string[],
+  fragments: readonly string[] = []
+): void {
   if (!(error instanceof Error)) return;
   const values = [...new Set(secrets)]
     .filter(value => value.length >= 8)
     .sort((a, b) => b.length - a.length);
+  const clean = (text: string): string => {
+    const whole = redactCredentialValues(text, values);
+    return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
+  };
   try {
-    error.message = redactCredentialValues(error.message, values);
-    if (typeof error.stack === 'string') error.stack = redactCredentialValues(error.stack, values);
+    error.message = clean(error.message);
+    if (typeof error.stack === 'string') error.stack = clean(error.stack);
   } catch {
     // a frozen error keeps its text; nothing here may replace the original failure
   }
@@ -899,7 +915,11 @@ export class ClaudeProvider implements IAgentProvider {
     } catch (error) {
       // The SDK appends its own copy of the CLI's last stderr to the errors it raises; that copy
       // is redacted here, before the error is logged or becomes failure evidence.
-      redactThrownError(error, [...callEnvSecrets, ...collectCredentialValues(process.env)]);
+      redactThrownError(
+        error,
+        [...callEnvSecrets, ...collectCredentialValues(process.env)],
+        callLoginValues
+      );
       yield* thrownErrorChunks(error, {
         callerAborted: requestOptions?.abortSignal?.aborted === true,
         controller,
