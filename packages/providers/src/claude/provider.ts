@@ -376,7 +376,9 @@ export function collectStderr(
 
 /** A copy of `value` with every credential value removed from every string in it. */
 function redactDeep(value: unknown, secrets: readonly string[], depth = 0): unknown {
-  if (typeof value === 'string') return redactCredentialValues(value, secrets);
+  if (typeof value === 'string') {
+    return maskCredentialFragments(redactCredentialValues(value, secrets), secrets);
+  }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(item => redactDeep(item, secrets, depth + 1));
   if (Object.getPrototypeOf(value) !== Object.prototype) return value;
@@ -385,7 +387,28 @@ function redactDeep(value: unknown, secrets: readonly string[], depth = 0): unkn
   );
 }
 
-/** `chunk` with every credential value removed from its text; unchanged when there is none. */
+/** Shorter pieces than this of a credential are not masked: they could match ordinary text. */
+const FRAGMENT_MIN = 8;
+
+/**
+ * `text` with any start or end piece of a credential masked. Tool output is shortened before
+ * it reaches here, and a cut can leave the first part of a credential at the end of what is
+ * kept and its last part at the start of what follows; neither matches the whole value.
+ */
+function maskCredentialFragments(text: string, secrets: readonly string[]): string {
+  let result = text;
+  for (const secret of secrets) {
+    for (let length = secret.length - 1; length >= FRAGMENT_MIN; length--) {
+      result = result
+        .replaceAll(secret.slice(0, length), '[REDACTED]')
+        .replaceAll(secret.slice(secret.length - length), '[REDACTED]');
+    }
+  }
+  return result;
+}
+
+/** `chunk` with every credential value, and every cut piece of one, removed from its text;
+ * unchanged when there is none. */
 export function redactChunk(chunk: MessageChunk, secrets: readonly string[]): MessageChunk {
   return secrets.length === 0 ? chunk : (redactDeep(chunk, secrets) as MessageChunk);
 }

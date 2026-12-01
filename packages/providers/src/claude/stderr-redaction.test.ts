@@ -65,6 +65,20 @@ describe('Claude stderr redaction', () => {
     expect(redactChunk(chunk, [])).toBe(chunk);
   });
 
+  test('a credential cut in two by shortened tool output is masked in both pieces', () => {
+    const chunk = {
+      type: 'tool_call_update',
+      toolCallId: 'tool-2',
+      status: 'completed',
+      output: `head ${SECRET.slice(0, 20)}\n…[truncated]…\n${SECRET.slice(12)} tail`,
+    } as unknown as MessageChunk;
+    const redacted = JSON.stringify(redactChunk(chunk, [SECRET]));
+    expect(redacted).not.toContain(SECRET.slice(0, 20));
+    expect(redacted).not.toContain(SECRET.slice(12));
+    expect(redacted).toContain('head');
+    expect(redacted).toContain('tail');
+  });
+
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
     const lines: string[] = [];
     const onStderr = collectStderr(lines, [SECRET]);
