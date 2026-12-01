@@ -374,21 +374,48 @@ export function collectStderr(
   };
 }
 
-/** A copy of `value` with every credential value removed from every string in it. */
-function redactDeep(value: unknown, secrets: readonly string[], depth = 0): unknown {
+/** A copy of `value` with every credential value, and every cut piece of a `fragments` value,
+ * removed from every string in it. */
+function redactDeep(
+  value: unknown,
+  secrets: readonly string[],
+  fragments: readonly string[],
+  depth = 0
+): unknown {
   if (typeof value === 'string') {
-    return maskCredentialFragments(redactCredentialValues(value, secrets), secrets);
+    const whole = redactCredentialValues(value, secrets);
+    return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
   }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(item => redactDeep(item, secrets, depth + 1));
+  if (Array.isArray(value)) {
+    return value.map(item => redactDeep(item, secrets, fragments, depth + 1));
+  }
   if (Object.getPrototypeOf(value) !== Object.prototype) return value;
   return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, redactDeep(item, secrets, depth + 1)])
+    Object.entries(value).map(([key, item]) => [
+      key,
+      redactDeep(item, secrets, fragments, depth + 1),
+    ])
   );
 }
 
 /** Shorter pieces than this of a credential are not masked: they could match ordinary text. */
-const FRAGMENT_MIN = 8;
+const FRAGMENT_MIN = 16;
+/** Only a login at least this long is masked piece by piece: a short value is no login. */
+const FRAGMENT_SECRET_MIN = 32;
+
+/**
+ * The bound login of a work-order call, the only value whose cut pieces are masked. Every other
+ * credential value is still removed whole; masking pieces of an arbitrary value (a database URL,
+ * a URL-valued key) would blank ordinary text such as "postgres" or "https://".
+ */
+export function workOrderLoginValues(env: NodeJS.ProcessEnv): string[] {
+  const mode = (process.env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
+  if (!['1', 'true'].includes(mode)) return [];
+  return [env.CLAUDE_CODE_OAUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN].filter(
+    (value): value is string => typeof value === 'string' && value.length >= FRAGMENT_SECRET_MIN
+  );
+}
 
 /**
  * `text` with any start or end piece of a credential masked. Tool output is shortened before
@@ -407,10 +434,16 @@ function maskCredentialFragments(text: string, secrets: readonly string[]): stri
   return result;
 }
 
-/** `chunk` with every credential value, and every cut piece of one, removed from its text;
- * unchanged when there is none. */
-export function redactChunk(chunk: MessageChunk, secrets: readonly string[]): MessageChunk {
-  return secrets.length === 0 ? chunk : (redactDeep(chunk, secrets) as MessageChunk);
+/** `chunk` with every credential value, and every cut piece of a `fragments` value, removed from
+ * its text; unchanged when there is none. */
+export function redactChunk(
+  chunk: MessageChunk,
+  secrets: readonly string[],
+  fragments: readonly string[] = []
+): MessageChunk {
+  return secrets.length === 0 && fragments.length === 0
+    ? chunk
+    : (redactDeep(chunk, secrets, fragments) as MessageChunk);
 }
 
 /** `error`'s message and stack with every credential value removed, in place, so its class stays. */
@@ -783,6 +816,7 @@ export class ClaudeProvider implements IAgentProvider {
     let preparedQuery: ReturnType<typeof query> | undefined;
     const openSubtaskIds = new Set<string>();
     let callEnvSecrets: string[] = [];
+    let callLoginValues: string[] = [];
 
     try {
       if (requestOptions?.abortSignal?.aborted) {
@@ -800,6 +834,7 @@ export class ClaudeProvider implements IAgentProvider {
         }
       );
       callEnvSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
+      callLoginValues = workOrderLoginValues(env);
 
       const input = createQueryInput(prompt, resumeSessionId, controller.signal);
       closeInput = input.close;
@@ -854,7 +889,7 @@ export class ClaudeProvider implements IAgentProvider {
         // What the agent and its commands print (tool output, text, results) can carry the bound
         // login, which an agent's command can read from its parent's environment: every chunk is
         // redacted against the call's credential values before Archon stores or shows it.
-        yield redactChunk(chunk, callEnvSecrets);
+        yield redactChunk(chunk, callEnvSecrets, callLoginValues);
       }
     } catch (error) {
       // The SDK appends its own copy of the CLI's last stderr to the errors it raises; that copy

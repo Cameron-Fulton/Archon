@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { collectStderr, redactChunk, redactThrownError } from './provider';
+import { collectStderr, redactChunk, redactThrownError, workOrderLoginValues } from './provider';
 import type { MessageChunk } from '../types';
 
 const SECRET = 'fixture-granted-token-0123456789';
@@ -65,18 +65,48 @@ describe('Claude stderr redaction', () => {
     expect(redactChunk(chunk, [])).toBe(chunk);
   });
 
-  test('a credential cut in two by shortened tool output is masked in both pieces', () => {
+  test('the work-order login cut in two by shortened tool output is masked in both pieces', () => {
+    const LOGIN = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
     const chunk = {
       type: 'tool_call_update',
       toolCallId: 'tool-2',
       status: 'completed',
-      output: `head ${SECRET.slice(0, 20)}\n…[truncated]…\n${SECRET.slice(12)} tail`,
+      output: `head ${LOGIN.slice(0, 30)}\n…[truncated]…\n${LOGIN.slice(18)} tail`,
     } as unknown as MessageChunk;
-    const redacted = JSON.stringify(redactChunk(chunk, [SECRET]));
-    expect(redacted).not.toContain(SECRET.slice(0, 20));
-    expect(redacted).not.toContain(SECRET.slice(12));
+    const redacted = JSON.stringify(redactChunk(chunk, [LOGIN], [LOGIN]));
+    expect(redacted).not.toContain(LOGIN.slice(0, 30));
+    expect(redacted).not.toContain(LOGIN.slice(18));
     expect(redacted).toContain('head');
     expect(redacted).toContain('tail');
+  });
+
+  test('other credential values are removed whole only, so ordinary text survives', () => {
+    const databaseUrl = 'postgres://user:pw@db.internal:5432/app';
+    const chunk = {
+      type: 'result',
+      output: 'connected to postgres at https://example.invalid/pr/12',
+    } as unknown as MessageChunk;
+    const redacted = JSON.stringify(
+      redactChunk(chunk, [databaseUrl, 'https://example.invalid/key'])
+    );
+    expect(redacted).toContain('postgres');
+    expect(redacted).toContain('https://example.invalid/pr/12');
+  });
+
+  test('only a work-order call has a login whose pieces are masked', () => {
+    const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
+    const previous = process.env.ARCHON_WORK_ORDER_MODE;
+    try {
+      process.env.ARCHON_WORK_ORDER_MODE = '1';
+      expect(
+        workOrderLoginValues({ CLAUDE_CODE_OAUTH_TOKEN: login, ANTHROPIC_AUTH_TOKEN: 'short' })
+      ).toEqual([login]);
+      process.env.ARCHON_WORK_ORDER_MODE = '0';
+      expect(workOrderLoginValues({ CLAUDE_CODE_OAUTH_TOKEN: login })).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.ARCHON_WORK_ORDER_MODE;
+      else process.env.ARCHON_WORK_ORDER_MODE = previous;
+    }
   });
 
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
