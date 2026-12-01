@@ -400,20 +400,25 @@ function redactDeep(
 }
 
 /** Shorter pieces than this of a credential are not masked: they could match ordinary text. */
-const FRAGMENT_MIN = 16;
-/** Only a login at least this long is masked piece by piece: a short value is no login. */
-const FRAGMENT_SECRET_MIN = 32;
+const FRAGMENT_MIN = 12;
+/** Claude's own credentials: random keys and tokens, never addresses or words. */
+const CLAUDE_CREDENTIAL_KEYS = [
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_API_KEY',
+];
 
 /**
- * The bound login of a work-order call, the only value whose cut pieces are masked. Every other
- * credential value is still removed whole; masking pieces of an arbitrary value (a database URL,
- * a URL-valued key) would blank ordinary text such as "postgres" or "https://".
+ * The call's Claude credentials, the only values whose cut pieces are masked, in every mode. Every
+ * other credential value is still removed whole; masking pieces of an arbitrary value (a database
+ * URL, a URL-valued key) would blank ordinary text such as "postgres" or "https://". A value with
+ * an address in it is no Claude key and is left to whole-value redaction.
  */
-export function workOrderLoginValues(env: NodeJS.ProcessEnv): string[] {
-  const mode = (process.env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (!['1', 'true'].includes(mode)) return [];
-  return [env.CLAUDE_CODE_OAUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN].filter(
-    (value): value is string => typeof value === 'string' && value.length >= FRAGMENT_SECRET_MIN
+export function claudeLoginValues(env: NodeJS.ProcessEnv): string[] {
+  return CLAUDE_CREDENTIAL_KEYS.map(key => env[key]).filter(
+    (value): value is string =>
+      typeof value === 'string' && value.length > FRAGMENT_MIN && !value.includes('://')
   );
 }
 
@@ -834,7 +839,7 @@ export class ClaudeProvider implements IAgentProvider {
         }
       );
       callEnvSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
-      callLoginValues = workOrderLoginValues(env);
+      callLoginValues = claudeLoginValues(env);
 
       const input = createQueryInput(prompt, resumeSessionId, controller.signal);
       closeInput = input.close;

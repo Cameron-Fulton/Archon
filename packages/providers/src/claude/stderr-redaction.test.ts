@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { collectStderr, redactChunk, redactThrownError, workOrderLoginValues } from './provider';
+import { claudeLoginValues, collectStderr, redactChunk, redactThrownError } from './provider';
 import type { MessageChunk } from '../types';
 
 const SECRET = 'fixture-granted-token-0123456789';
@@ -93,20 +93,18 @@ describe('Claude stderr redaction', () => {
     expect(redacted).toContain('https://example.invalid/pr/12');
   });
 
-  test('only a work-order call has a login whose pieces are masked', () => {
+  test('every Claude login or key has its pieces masked, in any mode; an address never does', () => {
     const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
-    const previous = process.env.ARCHON_WORK_ORDER_MODE;
-    try {
-      process.env.ARCHON_WORK_ORDER_MODE = '1';
-      expect(
-        workOrderLoginValues({ CLAUDE_CODE_OAUTH_TOKEN: login, ANTHROPIC_AUTH_TOKEN: 'short' })
-      ).toEqual([login]);
-      process.env.ARCHON_WORK_ORDER_MODE = '0';
-      expect(workOrderLoginValues({ CLAUDE_CODE_OAUTH_TOKEN: login })).toEqual([]);
-    } finally {
-      if (previous === undefined) delete process.env.ARCHON_WORK_ORDER_MODE;
-      else process.env.ARCHON_WORK_ORDER_MODE = previous;
-    }
+    const key = 'sk-ant-api03-fixture-paid-key-0123456789abcdef';
+    expect(
+      claudeLoginValues({
+        CLAUDE_CODE_OAUTH_TOKEN: login,
+        ANTHROPIC_API_KEY: key,
+        ANTHROPIC_AUTH_TOKEN: 'short',
+        CLAUDE_API_KEY: 'https://example.invalid/not-a-key',
+        DATABASE_URL: 'postgres://user:pw@db.internal:5432/app',
+      })
+    ).toEqual([login, key]);
   });
 
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
