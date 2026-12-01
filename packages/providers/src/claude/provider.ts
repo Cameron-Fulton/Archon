@@ -265,7 +265,9 @@ function buildBaseClaudeOptions(
   // The CLI's stderr can carry the credential it was given (a verbose fetch log prints its
   // Authorization header), so every line is redacted before it is kept, logged or becomes
   // failure evidence.
-  const stderrSecrets = collectCredentialValues(env);
+  // A short value such as "1" under a secret-sounding name is no credential; masking it would only
+  // blank every "1" in the output.
+  const stderrSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
 
   // The SDK resolves a native host binary before calling the spawn hook unless
   // an executable path is supplied. This placeholder is never executed: the
@@ -370,6 +372,20 @@ export function collectStderr(
       pendingShown = true;
     }
   };
+}
+
+/** `error`'s message and stack with every credential value removed, in place, so its class stays. */
+export function redactThrownError(error: unknown, secrets: readonly string[]): void {
+  if (!(error instanceof Error)) return;
+  const values = [...new Set(secrets)]
+    .filter(value => value.length >= 8)
+    .sort((a, b) => b.length - a.length);
+  try {
+    error.message = redactCredentialValues(error.message, values);
+    if (typeof error.stack === 'string') error.stack = redactCredentialValues(error.stack, values);
+  } catch {
+    // a frozen error keeps its text; nothing here may replace the original failure
+  }
 }
 
 /** An unfinished line can end in the first part of a credential still on its way: that part is masked too. */
@@ -727,6 +743,7 @@ export class ClaudeProvider implements IAgentProvider {
     let closeInput: (() => void) | undefined;
     let preparedQuery: ReturnType<typeof query> | undefined;
     const openSubtaskIds = new Set<string>();
+    let callEnvSecrets: string[] = [];
 
     try {
       if (requestOptions?.abortSignal?.aborted) {
@@ -743,6 +760,7 @@ export class ClaudeProvider implements IAgentProvider {
           toolResultQueue,
         }
       );
+      callEnvSecrets = collectCredentialValues(env);
 
       const input = createQueryInput(prompt, resumeSessionId, controller.signal);
       closeInput = input.close;
@@ -797,6 +815,9 @@ export class ClaudeProvider implements IAgentProvider {
         yield chunk;
       }
     } catch (error) {
+      // The SDK appends its own copy of the CLI's last stderr to the errors it raises; that copy
+      // is redacted here, before the error is logged or becomes failure evidence.
+      redactThrownError(error, [...callEnvSecrets, ...collectCredentialValues(process.env)]);
       yield* thrownErrorChunks(error, {
         callerAborted: requestOptions?.abortSignal?.aborted === true,
         controller,

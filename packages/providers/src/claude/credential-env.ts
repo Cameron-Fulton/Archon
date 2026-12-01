@@ -118,11 +118,17 @@ const KEPT_ANTHROPIC = /^ANTHROPIC_(MODEL|SMALL_FAST_MODEL|DEFAULT_[A-Z0-9_]+_MO
 // runtime loads code or connects.
 // The Claude CLI needs none of the Bun or Node runtime switches, and none of the dynamic loader's.
 const RUNTIME_PREFIXES = ['BUN_', 'NODE_', 'LD_', 'DYLD_'];
-const RUNTIME_KEYS = ['DEBUG', 'CLAUDE_DEBUG', 'CLAUDE_CODE_DEBUG_LOGS_DIR'];
+const RUNTIME_KEYS = ['DEBUG', 'CLAUDE_DEBUG', 'SSLKEYLOGFILE'];
 const KEPT_RUNTIME = ['NODE_ENV'];
+// Debug, telemetry and exporter switches: they print requests or send prompts and replies out.
+const OBSERVABILITY_PREFIXES = ['DEBUG_', 'OTEL_'];
+// The only CLAUDE_CODE_* settings a work-order call takes from its environment: the ones the
+// Factory sets. Every other one (a proxy, an OAuth or API address, a session log, telemetry,
+// debug) is dropped, including ones nobody has listed yet. The provider binds its own after this.
+const KEPT_CLAUDE_CODE = ['CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'];
 
 /** A work-order call keeps no other stored login, no proxy or certificate override, no other
- * Anthropic endpoint, socket or log switch, and no runtime switch that prints its requests. */
+ * endpoint, socket or log switch, no telemetry, and no runtime switch that prints its requests. */
 function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
   for (const key of Object.keys(env)) {
     const lower = key.toLowerCase();
@@ -131,10 +137,13 @@ function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
       key === 'ARCHON_CLAUDE_ACCOUNTS' ||
       key.startsWith('ARCHON_CLAUDE_ACCOUNT_') ||
       (lower.endsWith('_proxy') && lower !== 'no_proxy') ||
+      upper.endsWith('_BASE_URL') ||
       TRANSPORT_OVERRIDES.includes(upper) ||
       (upper.startsWith('ANTHROPIC_') && !KEPT_ANTHROPIC.test(upper)) ||
+      (upper.startsWith('CLAUDE_CODE_') && !KEPT_CLAUDE_CODE.includes(upper)) ||
       (RUNTIME_PREFIXES.some(prefix => upper.startsWith(prefix)) &&
         !KEPT_RUNTIME.includes(upper)) ||
+      OBSERVABILITY_PREFIXES.some(prefix => upper.startsWith(prefix)) ||
       RUNTIME_KEYS.includes(upper)
     ) {
       delete env[key];
@@ -155,6 +164,8 @@ export function buildClaudeSubprocessEnv(options: SendQueryOptions | undefined):
       bindCredential(env, 'ANTHROPIC_AUTH_TOKEN', binding.token);
       env.ANTHROPIC_BASE_URL = binding.url;
     }
+    // The agent's own commands (its Bash tool, hooks) never see the bound login.
+    env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
   } else if (delivered) {
     bindCredential(env, delivered, options?.env?.[delivered]);
   } else if (env.CLAUDE_API_KEY && !env.ANTHROPIC_API_KEY && !env[OAUTH_TOKEN]) {

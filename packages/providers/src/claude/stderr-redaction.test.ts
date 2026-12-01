@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { collectStderr } from './provider';
+import { collectStderr, redactThrownError } from './provider';
 
 const SECRET = 'fixture-granted-token-0123456789';
 
@@ -35,6 +35,19 @@ describe('Claude stderr redaction', () => {
       expect(all.includes(`y${part}`) || all.includes(SECRET.slice(1))).toBe(false);
     }
     expect(all).toContain('[REDACTED]');
+  });
+
+  test("the SDK's own copy of stderr inside a thrown error is redacted, and the error keeps its class", () => {
+    class ExitError extends Error {}
+    const error = new ExitError(
+      `Claude Code process exited with code 1\nAuthorization: Bearer ${SECRET}`
+    );
+    redactThrownError(error, [SECRET, '1']);
+    expect(error).toBeInstanceOf(ExitError);
+    expect(error.message).not.toContain(SECRET);
+    expect(error.stack ?? '').not.toContain(SECRET);
+    // a short value under a secret-sounding name is not masked
+    expect(error.message).toContain('code 1');
   });
 
   test('an unfinished last line is kept, redacted, and replaced as it grows', () => {
