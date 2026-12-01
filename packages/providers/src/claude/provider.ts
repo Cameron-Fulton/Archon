@@ -54,6 +54,10 @@ import { buildArchonMcpServer, ARCHON_TOOL_SERVER } from './native-tools';
 import { readSessionSpendBaseline } from './session-spend-reader';
 import { markStaleResume } from './stale-resume';
 import { createLogger } from '@archon/paths';
+import {
+  collectCredentialValues,
+  redactCredentialValues,
+} from '@archon/paths/credential-redaction';
 import { withResumedOutcome, resumedOutcome } from '../shared/resumed';
 import { closeOpenToolCalls } from '../shared/tool-calls';
 import { diagnoseBinary } from '../shared/binary-diagnostics';
@@ -258,6 +262,10 @@ function buildBaseClaudeOptions(
 ): Options {
   const isJsExecutable = shouldPassNoEnvFile(cliPath);
   getLog().debug({ cliPath: cliPath ?? null, isJsExecutable }, 'claude.subprocess_env_file_flag');
+  // The CLI's stderr can carry the credential it was given (a verbose fetch log prints its
+  // Authorization header), so every line is redacted before it is kept, logged or becomes
+  // failure evidence.
+  const stderrSecrets = collectCredentialValues(env);
 
   // The SDK resolves a native host binary before calling the spawn hook unless
   // an executable path is supplied. This placeholder is never executed: the
@@ -317,7 +325,7 @@ function buildBaseClaudeOptions(
     includeHookEvents: true,
     hooks: buildToolCaptureHooks(toolResultQueue),
     stderr: (data: string): void => {
-      const output = data.trim();
+      const output = redactCredentialValues(data.trim(), stderrSecrets);
       if (!output) return;
       stderrLines.push(output);
 

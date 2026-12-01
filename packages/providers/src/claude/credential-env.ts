@@ -110,15 +110,29 @@ function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | und
   env[HOST_MANAGED] = '1';
 }
 
-/** A work-order call keeps no other stored login and no proxy or certificate override. */
+// The only ANTHROPIC_* settings a work-order call keeps: the models the Factory names. The
+// endpoint and token it binds itself afterwards. Anything else (a socket, a log level, headers)
+// could reroute the call or print its credential.
+const KEPT_ANTHROPIC = /^ANTHROPIC_(MODEL|SMALL_FAST_MODEL|DEFAULT_[A-Z0-9_]+_MODEL)$/;
+// Runtime switches that print requests (and so their Authorization header) or change how the
+// runtime loads code or connects.
+const RUNTIME_PREFIXES = ['BUN_CONFIG_', 'BUN_DEBUG', 'NODE_DEBUG'];
+const RUNTIME_KEYS = ['DEBUG', 'CLAUDE_DEBUG', 'CLAUDE_CODE_DEBUG_LOGS_DIR'];
+
+/** A work-order call keeps no other stored login, no proxy or certificate override, no other
+ * Anthropic endpoint, socket or log switch, and no runtime switch that prints its requests. */
 function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
   for (const key of Object.keys(env)) {
     const lower = key.toLowerCase();
+    const upper = key.toUpperCase();
     if (
       key === 'ARCHON_CLAUDE_ACCOUNTS' ||
       key.startsWith('ARCHON_CLAUDE_ACCOUNT_') ||
       (lower.endsWith('_proxy') && lower !== 'no_proxy') ||
-      TRANSPORT_OVERRIDES.includes(key.toUpperCase())
+      TRANSPORT_OVERRIDES.includes(upper) ||
+      (upper.startsWith('ANTHROPIC_') && !KEPT_ANTHROPIC.test(upper)) ||
+      RUNTIME_PREFIXES.some(prefix => upper.startsWith(prefix)) ||
+      RUNTIME_KEYS.includes(upper)
     ) {
       delete env[key];
     }

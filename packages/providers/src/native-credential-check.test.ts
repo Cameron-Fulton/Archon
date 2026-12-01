@@ -187,9 +187,25 @@ test('the Factory grant binds Claude preflight and execution to one subscription
         node_extra_ca_certs: '/tmp/ca.pem',
         BUN_OPTIONS: '--preload /tmp/x.js',
         NODE_USE_ENV_PROXY: '1',
+        BUN_CONFIG_VERBOSE_FETCH: 'curl',
+        ANTHROPIC_UNIX_SOCKET: '/tmp/socket',
+        ANTHROPIC_LOG: 'debug',
+        DEBUG: '*',
+        ANTHROPIC_MODEL: 'fixture-model',
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'fixture-small-model',
         NO_PROXY: 'localhost',
       },
     });
+    for (const key of [
+      'BUN_CONFIG_VERBOSE_FETCH',
+      'ANTHROPIC_UNIX_SOCKET',
+      'ANTHROPIC_LOG',
+      'DEBUG',
+    ]) {
+      expect(granted[key]).toBeUndefined();
+    }
+    expect(granted.ANTHROPIC_MODEL).toBe('fixture-model');
+    expect(granted.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe('fixture-small-model');
     expect(granted.CLAUDE_CODE_OAUTH_TOKEN === 'fixture-granted-token').toBe(true);
     for (const key of [
       'HTTPS_PROXY',
