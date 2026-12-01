@@ -139,6 +139,15 @@ test('the Factory grant binds Claude preflight and execution to one subscription
     expect(() => buildRequestSubprocessEnv(credentialRequest)).toThrow(
       'Claude grant account credential is missing'
     );
+    // no granted account: an ambient or delivered login is refused, never used
+    delete process.env.ARCHON_CLAUDE_ACCOUNTS;
+    expect(() => buildRequestSubprocessEnv(credentialRequest)).toThrow(
+      'Work-order mode needs one granted Claude account'
+    );
+    // a call routed to the Factory's own endpoint (the Gemini relay) carries no Claude login
+    expect(() =>
+      buildRequestSubprocessEnv({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:41234' } })
+    ).not.toThrow();
     process.env.ARCHON_WORK_ORDER_MODE = 'false';
     expect(buildRequestSubprocessEnv(credentialRequest).CLAUDE_CODE_OAUTH_TOKEN).toBe(
       'fixture-ungranted-token'

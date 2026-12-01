@@ -23,7 +23,15 @@ function factoryGrantToken(
     throw new ClassifiedProviderError('misconfigured', 'Invalid host work-order mode');
   }
   const grantedAccounts = process.env.ARCHON_CLAUDE_ACCOUNTS;
-  if (grantedAccounts === undefined) return;
+  if (grantedAccounts === undefined) {
+    // A Factory call routed to its own endpoint (the Gemini relay) carries no Claude login.
+    // Any other work-order call must run on the granted login, never an ambient one.
+    if (env.ANTHROPIC_BASE_URL?.trim()) return;
+    throw new ClassifiedProviderError(
+      'misconfigured',
+      'Work-order mode needs one granted Claude account'
+    );
+  }
   const account = grantedAccounts.trim();
   if (!/^[a-z0-9_]+$/i.test(account) || options?.execContext?.kind === 'container') {
     throw new ClassifiedProviderError('misconfigured', 'Expected one host Claude grant account');
