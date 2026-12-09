@@ -8,7 +8,7 @@
 6. Do not create files or folders outside the defined structure.
 7. **Git safety:** NEVER push to upstream (coleam00/Archon). Only push to SearchActions/ or Cameron-Fulton/ forks. Run `git remote -v` before every push.
 8. **Test isolation:** Never run bare `bun test` from repo root — always use `bun run test` to avoid mock.module() pollution across packages.
-9. **Our SDLC pack is ours, not upstream's.** `.archon/workflows/sdlc/`, `.archon/scripts/__tests__/` and `.archon/sdlc/eval/` hold the SDLC workflows the SearchActions factory runs (decision D-0126). Upstream deprecated its pack (#6792) and its guide says teams that keep it own a project copy at that same path. An upstream merge never changes them: after `git merge upstream/dev`, run `bun run scripts/our-sdlc-pack.ts restore <our pre-merge commit>` first, then resolve the rest in favor of upstream. `scripts/our-sdlc-pack.test.ts` fails if a workflow the factory starts goes missing or is shadowed.
+9. **Our SDLC pack is ours, not upstream's.** `.archon/workflows/sdlc/`, `.archon/scripts/__tests__/`, `.archon/sdlc/eval/` and `scripts/sdlc-*.test.ts` hold the SDLC workflows the SearchActions factory runs (decision D-0126). Upstream deprecated its pack (#6792) and its guide says teams that keep it own a project copy at that same path. An upstream merge never changes them: after `git merge upstream/dev`, run `bun run scripts/our-sdlc-pack.ts restore <our pre-merge commit>` first, then resolve the rest in favor of upstream. `scripts/our-sdlc-pack.test.ts` fails if a workflow the factory starts goes missing or is shadowed.
 
 ---
 

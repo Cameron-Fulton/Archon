@@ -31,7 +31,20 @@ export const OWNED_PATHS = [
   '.archon/scripts/__tests__',
   // The review bench's work orders and patches, read by archon-review-eval.
   '.archon/sdlc/eval',
+  // Root tests of the pack's own modules and bundle.
+  'scripts/sdlc-bundle-conformance.test.ts',
+  'scripts/sdlc-forge-conformance.test.ts',
+  'scripts/sdlc-forge-delivery.test.ts',
+  'scripts/sdlc-output-conformance.test.ts',
+  'scripts/sdlc-policy.test.ts',
+  'scripts/sdlc-report.test.ts',
 ] as const;
+
+/**
+ * Upstream files that must not exist beside our pack: upstream's settings for its own pack,
+ * which name settings our pack does not declare, so every run of ours would be refused.
+ */
+export const ABSENT_PATHS = ['.archon/packs/sdlc.yaml'] as const;
 
 /** Every workflow the pack held when it became ours (fork dev 951706697). None may go missing. */
 export const REQUIRED_WORKFLOWS = [
@@ -121,6 +134,9 @@ export function checkPack(root: string): string[] {
   for (const path of [...OWNED_PATHS, ...REQUIRED_FILES]) {
     if (!existsSync(join(root, path))) problems.push(`${path} is missing`);
   }
+  for (const path of ABSENT_PATHS) {
+    if (existsSync(join(root, path))) problems.push(`${path} is upstream's and must not exist`);
+  }
   return problems;
 }
 
@@ -149,6 +165,12 @@ export function restoreOwnedPaths(root: string, ref: string): string[] {
     if (kept.size > 0) {
       git(['checkout', ref, '--', path], root);
       changed.push(`restored ${path} (${kept.size} files)`);
+    }
+  }
+  for (const path of ABSENT_PATHS) {
+    if (lines(git(['ls-files', '--', path], root)).length > 0) {
+      git(['rm', '-q', '-f', '--', path], root);
+      changed.push(`removed ${path}`);
     }
   }
   return changed;
