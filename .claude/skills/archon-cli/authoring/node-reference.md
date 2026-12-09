@@ -15,8 +15,7 @@ inputs:                      # declared signature; callers pass via --input name
   work:
     default: ""
     description: Optional work override; prompts read $ARGUMENTS explicitly for fallback
-returns: implement           # which node's output is the workflow's terminal output
-outcome_field: green         # persist one authored boolean beside run status (e.g. green/ready/rooted)
+returns: { node: implement, outcome: green }  # result node; `outcome` names a required boolean or string enum
 worktree:
   enabled: true              # pin worktree isolation. Bounds git files ONLY —
                              # not ~/.archon, env vars, database, or sessions
@@ -70,6 +69,12 @@ Session context is explicit when it matters:
 - `context: fresh` always starts clean. Use it for independent verification.
 - `context: shared` explicitly inherits the ambient session in a sequential
   layer. It is invalid where parallel structure makes that ancestry ambiguous.
+- `context: same` continues the session the node itself last had: its previous
+  round in a `loop_group`, else the newest one it left on the run's item in an earlier
+  run (forked), else fresh. One node can build in round one and fix in round two, and a
+  stage run again on the item picks up where it left off. Parallel layers and
+  `fresh_context` do not reset it. A session from another provider or model is not
+  continued, and the run says so. Not combinable with `persist_session`.
 - `context: { resume: plan }` forks the named completed upstream node's session.
   Use it when one exact ancestry matters; the provider must support session forks.
   Inside a `loop_group` body the source can be an enclosing node, whose session the
@@ -109,6 +114,40 @@ only; anything with branching is a script node.
 
 Prefer named script files over inline bodies. Python (`runtime: uv`) preferred,
 TypeScript (`runtime: bun`) fine. `deps:` adds uv dependencies.
+
+A Bun script imports Archon's own functions from the `archon:script` module, which
+Archon provides to every Bun `script:` node; `forge(op, request)` there calls a forge
+operation, typed per operation. `archon script types --out <file>` writes the module's
+TypeScript declaration for an editor or `tsc`, and `--check` exits 1 when that file is
+missing or stale.
+
+A script that works a shared state document claims it first. In a run,
+`archon state claim` reads `[{name, ifRevision}, ...]` on stdin and takes the lease of
+the first document still at that revision and not leased by a live run; it exits 2
+when none is. `archon state put`, `patch` and `delete` accept `--held`, which refuses
+the write unless the run holds the live lease.
+
+A workflow that another run should start, such as a follow-up round, gets a binding
+file with no `schedule`. Nothing starts it on a clock; a node, a script or an operator
+starts it with `archon trigger fire --config <file>`, through the same admission,
+capacity and overlap rules as a scheduled start.
+
+A node that did something worth knowing says so with a notice:
+`archon workflow notice "Merged pull request 7" --label kind=merged` from a `bash:` or
+`script:` node, or `notice(text, labels)` from `archon:script`. It never pauses the run
+and cannot be answered; a reader of `archon workflow attention --watch --notices` sees
+it, and `--notices --since 24h` lists it afterwards. Emit one when something real
+happened, not on a pass that found nothing. One line of at most 300 characters, at most
+50 per run; an emit past a bound exits 1.
+
+Notices exist so whoever watches can answer three questions with one command each:
+
+- What merged today, or what did the factory do since 08:00?
+  `archon workflow attention --notices --since 2026-11-11T08:00:00Z --all`, or
+  `--since 8h` for the last eight hours (add `--label kind=merged`).
+- What is building right now? `archon workflow status --all`: each live run shows the
+  latest notice it emitted, so a run should say what it is about when it starts the work.
+- What is waiting for me? `archon workflow attention --all`.
 
 ### Result contracts — the producer owns the schema
 
@@ -240,13 +279,13 @@ current run at load time.
 
 ```yaml
 - id: review-child
-  workflow: archon-review
+  workflow: my-review
   with:
     scope: "$INPUTS.branch"
   isolation: worktree
 
 - id: review-inline
-  include: archon-review
+  include: my-review
   with:
     scope: "$INPUTS.branch"
 ```
@@ -275,7 +314,7 @@ static block should run inside the parent run:
   bash: printf '["packages/cli","packages/workflows"]'
 
 - id: review-each
-  include: archon-review
+  include: my-review
   depends_on: [list-scopes]
   fan_out:
     items: "$list-scopes.output"
@@ -343,6 +382,11 @@ an answer and never cancels the run; branch on `$ask.output.decision` with `when
   command: implement
 ```
 
+On a `select` wait, `other: true` adds one option with the reserved id `other` after
+the declared ones, for "none of these; here is what to do instead". An answer that
+chooses it must carry text, and the next node reads `{ decision: "other", text }` with
+no `value`.
+
 Pause only for an interactive session or a super load-bearing action. The run pauses
 in the attention queue until answered, however it was started. To ask after each pass
 of a repeated body, end a `loop_group` body in the wait (it must be the body's sole
@@ -361,10 +405,14 @@ concurrently.
 - `$nodeId.output` — whole text of an upstream node; unknown/skipped producer → `''`
 - `$nodeId.output.field` — strict JSON access: missing key **fails the consumer**
   (never silent-empty); declared-optional field resolves to `''`
-- `with:` bindings (#2637) — prompt/command files read bound values as
+- `with:` bindings — prompt/command files read bound values as
   `$INPUTS.<name>`; bash/script processes receive `INPUTS_<UPPER_SNAKE>` env vars.
   `{from, if_skipped}` discriminates skipped producers from ran ones; a failed
-  producer fails the binding
+  producer fails the binding. On a script node, `{outputs: <output_type>}` binds the
+  JSON array of every output of that type the run recorded (`{node, loop, at, value}`,
+  oldest first), across loop iterations and includes; every producer must be upstream,
+  the type must be declared by some node, and an unreadable record fails the node unless
+  the binding adds `if_unreadable: <value>`
 - `$INPUTS.<name>` — declared workflow inputs, also delivered as
   `INPUTS_<UPPER_SNAKE>` to bash/script
 - `$ARTIFACTS_DIR` — pre-created directory for reports/evidence humans read.
@@ -425,7 +473,7 @@ implement:
   done: true
   green: true
   summary: "stub summary"
-exec-code: false             # true executes bash/script nodes for real (requires a git checkout)
+exec-code: false             # true executes unstubbed bodies and loop probes (requires a git checkout)
 ```
 
 Run them:
@@ -439,6 +487,22 @@ A reachable attention wait pauses the simulation unless the fixture stubs it; th
 stands in for the answer and must match the form's output, e.g.
 `review: { decision: approve, text: "" }`. Deprecated `approval:` gates auto-approve.
 
+For a multi-round route, put sequences in fixture metadata, never reinterpret an ordinary array output:
+
+```yaml
+fixture:
+  expect: completed
+  iteration-stubs:
+    verdict:
+      - { done: false }
+      - { done: true }
+exec-code: true
+```
+
+Each entry is selected by the innermost loop's iteration, with the final entry repeating. A skipped round does not shift later values; nested loops restart at entry 1 on each invocation. Entries must satisfy the reached node's `output_format`, and a node cannot have both a static stub and a sequence. Plain `--stubs` files and scaffolds remain static.
+
+Only `exec-code: true` executes `loop:` and `loop_group:` completion probes. False or omission preserves assumed first-iteration completion. An authored body stub suppresses the body, not an enabled probe. Field/signal completion short-circuits the probe; numeric nonzero continues until `max_iterations`. Default exhaustion fails; `on_exhausted: complete` keeps the last output. Executed dry-run probes default to 300000 ms (five minutes) when the node omits `timeout`; set it explicitly for longer checks. Probe provisioning, reference, timeout and signal failures fail immediately. Generated placeholders cannot invent probe success. Probes with authored or executed outputs receive fresh typed-artifact and node-outcome observations, and require current output references to resolve, including composed inputs. Generated previous text and observation paths are withheld from the subprocess environment; direct references to generated data fail.
+
 Expected-red fixtures are the important ones: a guard that has never been seen
 failing proves nothing. Prove reds red before trusting them. `workflow test`
 mirrors what a real run does with its two directories: named scripts and command
@@ -446,6 +510,7 @@ files come from one frozen capture of your working tree taken per invocation —
 uncommitted edits included, so authoring works as normal — while exec-code nodes
 execute against a scratch worktree of HEAD. So a script that reaches outside
 `.archon/` with a `__file__`-relative path fails the fixture exactly as it would
-fail the run, and nothing a node executes can touch your checkout. Exec-code
+fail the run. Ordinary checkout-relative writes stay in the scratch tree, but this is
+not a security sandbox: trusted host code can affect external paths and services. Exec-code
 fixtures require a git checkout and fail explicitly outside one. Validate
 load-time errors with `archon workflow list`.

@@ -9,7 +9,9 @@ mock.module('@archon/core/services/provider-admission', () => ({
 
 const realRunConfig = await import('@archon/core/config/run-config');
 const realSealRunConfig = realRunConfig.sealWorkflowRunConfig;
+// Only sealing changes: it needs an encryption key the harness does not set.
 mock.module('@archon/core/config/run-config', () => ({
+  ...realRunConfig,
   sealWorkflowRunConfig: (...args: Parameters<typeof realSealRunConfig>) => {
     const previous = process.env.TOKEN_ENCRYPTION_KEY;
     try {
@@ -21,9 +23,6 @@ mock.module('@archon/core/config/run-config', () => ({
     }
   },
 }));
-mock.module('@archon/core/credentials/config', () => ({
-  isPerUserProviderKeysEnabled: () => false,
-}));
 mock.module('@archon/core/db/env-vars', () => ({ getCodebaseEnvVars: async () => ({}) }));
 mock.module('@archon/core/workflows/branch-launch-source', () => ({
   withBranchLaunchSource: async (
@@ -31,6 +30,38 @@ mock.module('@archon/core/workflows/branch-launch-source', () => ({
     _branch: string,
     prepare: (path: string) => Promise<unknown>
   ) => prepare('/adopted/snapshot'),
+}));
+
+/**
+ * The base-branch composition, faked: the checkout is passed through as the composed root.
+ * Unset definitions keep a harness run on the checkout; a test that sets them gets a run
+ * whose definitions came from the base branch.
+ */
+export const mockLayeredDefinitions: { definitions: unknown } = { definitions: undefined };
+mock.module('@archon/core/workflows/definition-source', () => ({
+  DefinitionSourceError: class DefinitionSourceError extends Error {},
+  withLayeredDefinitions: async (
+    input: { checkout: string },
+    use: (composed: { root: string; definitions: unknown }) => Promise<unknown>
+  ) => use({ root: input.checkout, definitions: mockLayeredDefinitions.definitions }),
+  discoverBindingWorkflows: async () => {
+    throw new Error('discoverBindingWorkflows is not mocked here');
+  },
+  bindingDefinitionsPlan: () => {
+    throw new Error('bindingDefinitionsPlan is not mocked here');
+  },
+  startsPinnedInPlace: () => {
+    throw new Error('startsPinnedInPlace is not mocked here');
+  },
+  readBindingDefinitions: () => {
+    throw new Error('readBindingDefinitions is not mocked here');
+  },
+  withOneDefinitionsRead: <T>(deps: T): T => deps,
+  baseRefName: (base: { remote?: string; branch: string }) =>
+    base.remote === undefined ? base.branch : `${base.remote}/${base.branch}`,
+  resolveDefinitionsBase: async () => {
+    throw new Error('resolveDefinitionsBase is not mocked here');
+  },
 }));
 
 export const mockCreateWorkflowEvent = mock(() => Promise.resolve());
@@ -85,7 +116,21 @@ mock.module('@archon/core/config/config-loader', () => ({
   loadRepoConfig: (...args: Parameters<typeof mockedCore.loadRepoConfig>) =>
     mockedCore.loadRepoConfig(...args),
 }));
+// The registration operation answers a row that already holds the path with these. The
+// store-free credential functions stay real; no CLI workflow path reaches them.
+const {
+  existingRegistration,
+  existingRepository,
+  rejectExistingChoice,
+  repositoryCredentials,
+  setupAppRepository,
+} = await import('@archon/core/handlers/clone');
 mock.module('@archon/core/handlers/clone', () => ({
+  existingRegistration,
+  existingRepository,
+  rejectExistingChoice,
+  repositoryCredentials,
+  setupAppRepository,
   registerRepository: (
     _records: unknown,
     ...args: Parameters<typeof mockedCore.registerRepository>
@@ -95,8 +140,11 @@ mock.module('@archon/core/handlers/clone', () => ({
   ProjectRegistrationError: MockProjectRegistrationError,
 }));
 
+const realWorkflowAdoption = await import('@archon/core/operations/workflow-adoption');
 mock.module('@archon/core/operations/workflow-adoption', () => ({
   // No test adopts unless it opts in; a loud default keeps an unexpected lane from
   // silently falling through to a fresh run.
   resolveWorkflowAdoption: mock(() => Promise.reject(new Error('adoption not expected'))),
+  WorkflowAdoptionError: class WorkflowAdoptionError extends Error {},
+  assertAdoptionWorktreePolicy: realWorkflowAdoption.assertAdoptionWorktreePolicy,
 }));

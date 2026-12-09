@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { contentDigest, forgeResponseSchema } from '@archon/forge/operations';
 import { handleGithubOperation } from './operations';
 
 const repo = { host: 'github.com', path: 'archon/test' };
@@ -42,9 +43,16 @@ function fakeGitHub(answer: (call: Call) => unknown): { fetch: typeof fetch; cal
   return { fetch: fetchImpl, calls };
 }
 
-const comment = (id: string, body: string) => ({
+const comment = (
+  id: string,
+  body: string,
+  createdAt = '2026-11-11T10:00:00Z',
+  author: unknown = { __typename: 'User', login: 'reviewer', id: 'U_reviewer', databaseId: 42 }
+) => ({
   id,
-  author: { login: 'reviewer', databaseId: 42 },
+  author,
+  createdAt,
+  originalCommit: { oid: `${id}-commit` },
   body,
   url: `https://github.com/archon/test/pull/7#discussion_${id}`,
 });
@@ -127,9 +135,99 @@ describe('pr.threads', () => {
       host: 'github.com',
       id: '42',
       login: 'reviewer',
+      type: 'user',
     });
     expect(threads[1]).toMatchObject({ resolved: true, comments: [{ author: null }] });
-    expect(github.calls.filter(call => call.query?.includes('reviewThreads'))).toHaveLength(2);
+  });
+
+  test('each comment author carries its account type and the numeric id REST gives it', async () => {
+    const author = (
+      __typename: string | undefined,
+      login: string,
+      id: string,
+      databaseId?: number
+    ) => comment(login, 'x', undefined, { __typename, login, id, databaseId });
+    const github = fakeGitHub(() => ({
+      data: {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                thread('t1', [
+                  author('Bot', 'ci', 'BOT_ci', 2),
+                  author('Organization', 'acme', 'O_acme', 9001),
+                  author(undefined, 'untyped', 'X_untyped', 4),
+                  author('Mannequin', 'imported', 'MQ_imported', 9002),
+                  author('EnterpriseUserAccount', 'ent', 'EUA_ent'),
+                ]),
+              ],
+            },
+          },
+        },
+      },
+    }));
+    const response = await handleGithubOperation(
+      { operationId: 'threads', op: 'pr.threads', ref },
+      { token: 'token', fetch: github.fetch }
+    );
+    if (!response.ok || response.result.op !== 'pr.threads')
+      throw new Error(JSON.stringify(response));
+    expect(response.result.value.threads[0]?.comments.map(item => item.author)).toEqual([
+      { host: 'github.com', id: '2', login: 'ci', type: 'bot' },
+      { host: 'github.com', id: '9001', login: 'acme', type: 'organization' },
+      { host: 'github.com', id: '4', login: 'untyped', type: null },
+      { host: 'github.com', id: '9002', login: 'imported', type: null },
+      // GitHub gives an enterprise user account no numeric id; its node id stands in.
+      { host: 'github.com', id: 'EUA_ent', login: 'ent', type: null },
+    ]);
+    expect(forgeResponseSchema.safeParse(response).success).toBe(true);
+    // The fake answers any query, so only the query text proves GitHub is asked for these.
+    expect(github.calls[0]?.query).toContain('author{__typename login');
+    for (const kind of ['Organization', 'Mannequin'])
+      expect(github.calls[0]?.query).toContain(`... on ${kind}{databaseId}`);
+  });
+
+  test('every thread and comment carries when it was created and on which commit', async () => {
+    const github = fakeGitHub(() => ({
+      data: {
+        repository: {
+          pullRequest: {
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                thread('t1', [
+                  comment('c1', 'before', '2026-11-11T09:00:00Z'),
+                  { ...comment('c2', 'after', '2026-11-11T11:00:00Z'), originalCommit: null },
+                ]),
+              ],
+            },
+          },
+        },
+      },
+    }));
+    const response = await handleGithubOperation(
+      { operationId: 'threads', op: 'pr.threads', ref },
+      { token: 'token', fetch: github.fetch }
+    );
+    expect(response).toMatchObject({
+      ok: true,
+      result: {
+        value: {
+          threads: [
+            {
+              id: 't1',
+              createdAt: '2026-11-11T09:00:00Z',
+              commit: 'c1-commit',
+              comments: [
+                { id: 'c1', createdAt: '2026-11-11T09:00:00Z', commit: 'c1-commit' },
+                { id: 'c2', createdAt: '2026-11-11T11:00:00Z', commit: null },
+              ],
+            },
+          ],
+        },
+      },
+    });
   });
 
   test('a GraphQL errors document is a failure, not an empty list', async () => {
@@ -262,6 +360,29 @@ describe('pr.thread.reply and pr.thread.resolve', () => {
       )
     ).toMatchObject({ ok: false, mutation: { outcome: 'verification_failed' } });
   });
+
+  test('a resolve whose read-back is denied keeps the GraphQL error kind', async () => {
+    let resolved = false;
+    const github = fakeGitHub(call => {
+      if (call.query?.startsWith('mutation')) {
+        resolved = true;
+        return { data: { resolveReviewThread: { thread: { id: 't1' } } } };
+      }
+      return resolved
+        ? { errors: [{ type: 'FORBIDDEN', message: 'Resource not accessible' }] }
+        : threadOwner();
+    });
+    expect(
+      await handleGithubOperation(
+        { operationId: 's', op: 'pr.thread.resolve', ref, thread: 't1' },
+        { token: 'token', fetch: github.fetch }
+      )
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization' },
+      mutation: { outcome: 'verification_failed', leaveBehind: 'the thread may be resolved' },
+    });
+  });
 });
 
 describe('workitem.edit-body', () => {
@@ -276,24 +397,54 @@ describe('workitem.edit-body', () => {
     ...(pullRequest ? { pull_request: {} } : {}),
   });
 
-  test('replaces the body and reads it back', async () => {
+  test('replaces the body and reports the body it read back, even one stored differently', async () => {
     let body = 'The contract.';
+    // GitHub here stores the body with trailing spaces trimmed, so the read-back is not the request.
     const github = fakeGitHub(call => {
-      if (call.method === 'PATCH') body = (call.body as { body: string }).body;
+      if (call.method === 'PATCH')
+        body = (call.body as { body: string }).body.replace(/[ \t]+$/gm, '');
       return issue(body);
     });
     expect(
       await handleGithubOperation(
-        { operationId: 'e', op: 'workitem.edit-body', ref, body: 'The contract.\n\n## Ruling' },
+        { operationId: 'e', op: 'workitem.edit-body', ref, body: 'The contract.  \n\n## Ruling' },
         { token: 'token', fetch: github.fetch }
       )
     ).toMatchObject({
       ok: true,
-      result: { value: { changed: true, workitem: { kind: 'issue' } } },
+      result: {
+        value: {
+          changed: true,
+          workitem: { kind: 'issue' },
+          // The digest of the body read back after the write, not of the request.
+          bodyDigest: contentDigest('The contract.\n\n## Ruling'),
+        },
+      },
     });
     expect(github.calls.filter(call => call.method === 'PATCH' && call.url === ISSUE)).toHaveLength(
       1
     );
+  });
+
+  test('an edit whose read-back fails keeps the read-back error', async () => {
+    const github = fakeGitHub(() => issue('The contract.'));
+    let patched = false;
+    const response = await handleGithubOperation(
+      { operationId: 'e', op: 'workitem.edit-body', ref, body: 'A new body' },
+      {
+        token: 'token',
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          if (init?.method === 'PATCH') patched = true;
+          else if (patched) return json({ message: 'Bad credentials' }, 401);
+          return github.fetch(input, init);
+        }) as typeof fetch,
+      }
+    );
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization', status: 401 },
+      mutation: { outcome: 'verification_failed', leaveBehind: 'the issue body may have changed' },
+    });
   });
 
   test('an unchanged body writes nothing, and a pull request is refused', async () => {

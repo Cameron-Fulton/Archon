@@ -1,7 +1,23 @@
+import { hostname } from 'node:os';
 import { serializeNodeStateRecord } from '../node-record-serialization';
 import type { NodeExecutionRecord } from '../schemas/node-execution';
 import { PAUSE_CAUSE_METADATA_KEY, type PauseCause } from '../schemas/pause-cause';
-import type { RunCancelReason } from '../schemas/run-terminal-reason';
+import {
+  CANCELLED_BY_NODE_METADATA_KEY,
+  type CancelledByNodeMetadata,
+  type RunCancelReason,
+} from '../schemas/run-terminal-reason';
+import type { ExecutionOwnerRecord } from '../schemas/run-metadata';
+import {
+  OPERATOR_PAUSE_METADATA_KEY,
+  operatorPause,
+  readOperatorPauseRecord,
+  type OperatorPause,
+  type OperatorPauseRecord,
+} from '../schemas/operator-pause';
+import type { WorkflowRun } from '../schemas/workflow-run';
+import type { WorkflowRunStatus } from '../schemas/run-status';
+import type { WorkflowRunFailureOptions } from '../workflow-run-failure';
 import {
   SOURCE_RELEASE_METADATA_KEY,
   workflowWaitStepName,
@@ -10,7 +26,48 @@ import {
   type WorkflowWaitContext,
 } from '../schemas/workflow-run';
 import type { WorkflowWaitResult } from '../schemas/wait-node';
+import { attentionAskRecord } from './attention-writes';
 import type { NodeStateEventInput, ObservabilityEventInput } from './event-types';
+
+/**
+ * Enough of a run to locate its files on disk: one `deleteOldWorkflowRuns` deleted, whose
+ * files the caller removes, or one `listRunFilesRetention` listed, eligible or kept with its
+ * reason. The store owns rows, not the paths a run wrote.
+ */
+export type DeletedWorkflowRun = Pick<WorkflowRun, 'id' | 'output_root' | 'codebase_id'>;
+
+/**
+ * Why an old run keeps its files: the guards `deleteOldWorkflowRuns` applies, named. A
+ * store without items never keeps a run for `open_asks_or_waits`.
+ */
+export type RunFilesKeptReason =
+  | 'not_ended'
+  | 'open_asks_or_waits'
+  | 'live_sub_run'
+  | 'live_continuation';
+
+/**
+ * The runs past a retention window whose files were never retired: those whose files may
+ * go, and those kept, each with the first guard that keeps it.
+ */
+export interface RunFilesRetention {
+  eligible: DeletedWorkflowRun[];
+  kept: { run: DeletedWorkflowRun; reason: RunFilesKeptReason }[];
+}
+
+/**
+ * Event rows a retention pass removes (or would remove) from runs past the window, or that
+ * the store keeps every event because its logs are append-only.
+ */
+export type RunEventRetention = { kind: 'events'; events: number } | { kind: 'append_only' };
+
+/**
+ * One batch of event retention: the rows it deleted, and where the next batch starts. `next`
+ * is opaque and only the issuing store reads it; null means the pass has reached the end.
+ */
+export type RunEventRetentionBatch =
+  | { kind: 'events'; events: number; next: string | null }
+  | { kind: 'append_only' };
 
 /** Durable wait outcome committed atomically with consumption of its active cursor. */
 export interface WorkflowWaitCompletion {
@@ -22,6 +79,31 @@ export interface WorkflowWaitCompletion {
 }
 
 export type WorkflowWaitPause = { kind: 'started'; stepName: string } | { kind: 'continued' };
+
+/**
+ * The audit row of a new wait pause, written in the pause's transaction by every store.
+ * An attention wait records the labels it opened with and its ask record
+ * (`attentionAskRecord`), which is what `countAttentionWaitStarts` counts once the wait
+ * is answered and its context is gone.
+ */
+export function waitStartedEvent(
+  workflowRunId: string,
+  wait: WorkflowWaitContext,
+  stepName: string
+): ObservabilityEventInput {
+  return {
+    workflow_run_id: workflowRunId,
+    event_type: 'wait_started',
+    step_name: stepName,
+    data: {
+      kind: wait.kind,
+      ...(wait.kind === 'attention'
+        ? { labels: wait.labels ?? {}, ...attentionAskRecord(wait) }
+        : { resume_at: wait.resumeAt }),
+      ...(wait.kind === 'event' ? { event: wait.event } : {}),
+    },
+  };
+}
 
 /** The audit row of a continued wait pause, written in the pause's transaction by every store. */
 export function waitContinuedEvent(
@@ -43,6 +125,27 @@ export const EXECUTION_CLAIM_METADATA_KEY = 'execution_claim';
 export function executionClaim(metadata: Record<string, unknown>): string | null {
   const claim = metadata[EXECUTION_CLAIM_METADATA_KEY];
   return typeof claim === 'string' ? claim : null;
+}
+
+/** The statuses a failure under `expectedExecutionClaim` ends: `paused` only with `pausedUnderClaim`. */
+export function claimedFailureStatuses(
+  options?: Pick<WorkflowRunFailureOptions, 'expectedExecutionClaim' | 'pausedUnderClaim'>
+): WorkflowRunStatus[] {
+  return options?.pausedUnderClaim && options.expectedExecutionClaim !== undefined
+    ? ['running', 'paused']
+    : ['running'];
+}
+
+/**
+ * The owner record of the calling process. Every store records it in the same update that
+ * makes a run `running` for that process (a pending claim or a resume), because the process
+ * that claims or resumes a run is the one that executes it. A resumer on another host then
+ * reads the new owner, not the previous one, and refuses instead of starting a second
+ * executor before the new owner stamps the row.
+ */
+export function currentExecutionOwner(): ExecutionOwnerRecord {
+  const uid = process.getuid?.();
+  return { host: hostname(), pid: process.pid, ...(uid === undefined ? {} : { uid }) };
 }
 
 /** What `releaseRunForUnreadableSource` records about the node whose source could not be read. */
@@ -72,6 +175,18 @@ export function sourceReleaseMetadata(
   };
 }
 
+/**
+ * What a won cancellation merges into the run's metadata: the ending `cancel:` node, or nothing
+ * for every other cancel. A store merges it only into a run that had not failed, so a run
+ * another writer failed first ends as a plain cancel that names no node.
+ */
+export function cancelledByNodeMetadata(
+  event: WorkflowCancellationEventDetails | undefined
+): { [CANCELLED_BY_NODE_METADATA_KEY]: CancelledByNodeMetadata } | undefined {
+  if (event?.cancel_reason !== 'halt_node') return undefined;
+  return { [CANCELLED_BY_NODE_METADATA_KEY]: { node_id: event.step_name, reason: event.reason } };
+}
+
 /** The row every store's source release commits with its write. */
 export function sourceReleasedEvent(
   workflowRunId: string,
@@ -86,6 +201,65 @@ export function sourceReleasedEvent(
       ...(release.path !== undefined ? { path: release.path } : {}),
       error: release.error,
       retry_at: release.retryAt,
+    },
+  };
+}
+
+/** The pause request a running run holds after an operator asked; `alreadyRequested` when an earlier one was pending. */
+export interface OperatorPauseRequest {
+  requested: OperatorPause['requested'];
+  alreadyRequested: boolean;
+}
+
+/**
+ * What every store's `requestOperatorPause` does to `run`, decided under its lock: nothing
+ * when the run is not running, nothing but report the pending request when one is, otherwise
+ * write `requested` as the run's request.
+ */
+export function operatorPauseRequestWrite(
+  run: Pick<WorkflowRun, 'status' | 'metadata'>,
+  requested: OperatorPause['requested']
+): { request: OperatorPauseRequest; metadata?: Record<string, unknown> } | undefined {
+  if (run.status !== 'running') return undefined;
+  const pending = operatorPause(run);
+  if (pending !== null)
+    return { request: { requested: pending.requested, alreadyRequested: true } };
+  const record: OperatorPauseRecord = { requested };
+  return {
+    request: { requested, alreadyRequested: false },
+    metadata: { [OPERATOR_PAUSE_METADATA_KEY]: record },
+  };
+}
+
+/**
+ * The write that pauses a run for an operator's pause request, or undefined when it must
+ * not: the run is no longer `running`, another execution claimed it, or no request is
+ * pending. Every store applies it with the row's status set to `paused`, in one
+ * transaction with the event.
+ */
+export function operatorPauseWrite(
+  run: Pick<WorkflowRun, 'id' | 'status' | 'metadata'>,
+  claimId: string | null,
+  pausedAt: string
+): { metadata: Record<string, unknown>; event: ObservabilityEventInput } | undefined {
+  const record = readOperatorPauseRecord(run.metadata);
+  if (
+    run.status !== 'running' ||
+    executionClaim(run.metadata) !== claimId ||
+    record === undefined ||
+    record.pausedAt !== undefined
+  )
+    return undefined;
+  const paused: OperatorPauseRecord = { ...record, pausedAt };
+  return {
+    metadata: {
+      [OPERATOR_PAUSE_METADATA_KEY]: paused,
+      [PAUSE_CAUSE_METADATA_KEY]: 'operator' satisfies PauseCause,
+    },
+    event: {
+      workflow_run_id: run.id,
+      event_type: 'operator_paused',
+      data: { requested: record.requested, paused_at: pausedAt },
     },
   };
 }
@@ -139,10 +313,31 @@ export const FAN_OUT_CANCEL_REASONS = [
 ] as const;
 export type FanOutCancelReason = (typeof FAN_OUT_CANCEL_REASONS)[number];
 
-export interface WorkflowCancellationEventDetails {
+/** A cancellation's event details; a `cancel:` node always names itself and gives its reason. */
+export type WorkflowCancellationEventDetails = {
   warnings?: string[];
-  step_name?: string;
-  reason?: string;
-  /** Categorical cause, reported to telemetry; `reason` is free text and never is. */
-  cancel_reason?: RunCancelReason;
+  /** A start refused because this run held its item (`holdsItem`), so item reads can name it. */
+  held_by_run_id?: string;
+} & (
+  | {
+      step_name?: string;
+      reason?: string;
+      /** Categorical cause, reported to telemetry; `reason` is free text and never is. */
+      cancel_reason?: Exclude<RunCancelReason, 'halt_node'>;
+    }
+  | { step_name: string; reason: string; cancel_reason: 'halt_node' }
+);
+
+/** How a cancellation writes, besides its event details. */
+export interface WorkflowCancellationOptions {
+  /**
+   * Cancel only a run still pending, so a caller that has not claimed the run never cancels one
+   * another process claimed meanwhile; a mismatch writes nothing.
+   */
+  pendingOnly?: true;
+  /**
+   * The `cancel:` node's completion. The store commits it only when it writes `cancelled_by_node`,
+   * before the terminal event so the terminal record shows the node finished, and hands it back.
+   */
+  nodeEvent?: NodeStateEventInput;
 }

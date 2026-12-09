@@ -1,8 +1,8 @@
 import { readFile } from 'fs/promises';
 import * as archonPaths from '@archon/paths';
 import type { ParsedWorkflowLoadError, WorkflowDefinition } from '../schemas';
-import { parsePackagedResourceReference } from '../packaged-workflow';
-import { discoverScriptsForCwd } from '../script-discovery';
+import { PACK_SHARED_SCRIPTS_PATH, parsePackagedResourceReference } from '../packaged-workflow';
+import { discoverScriptsForCwd, resolveNamedScript } from '../script-discovery';
 import {
   collectExecInputValidationTargets,
   inlineExecInputSource,
@@ -154,17 +154,26 @@ async function readTargetSources(
 ): Promise<Map<ExecInputValidationTarget, ExecInputSource> | ScriptsError> {
   const sources = new Map<ExecInputValidationTarget, ExecInputSource>();
   for (const target of targets) {
-    const script = scripts.get(target.slot.value);
-    if (script === undefined) {
-      if (parsePackagedResourceReference(target.slot.value) === null) continue;
+    const resolved = resolveNamedScript(scripts, target.slot.value, target.node);
+    if (!resolved.ok && resolved.reason === 'runtime_mismatch') {
+      // Carries the node and field so `archon validate` reports it there.
+      const problem = { nodeId: target.node.id, field: 'script', message: resolved.message };
       return {
         error: {
           workflowName: workflow.name,
-          error: `Named packaged script '${target.slot.value}' was not found in its workflow's scripts directory.`,
+          error: resolved.message,
           errorType: 'validation_error',
+          problems: [problem],
         },
       };
     }
+    if (!resolved.ok) {
+      const error = packagedScriptNotFound(target.slot.value);
+      // A flat name not found here is reported by `archon validate` and by the run.
+      if (error === undefined) continue;
+      return { error: { workflowName: workflow.name, error, errorType: 'validation_error' } };
+    }
+    const { script } = resolved;
     try {
       sources.set(target, {
         text: await readScript(script.path),
@@ -184,4 +193,11 @@ async function readTargetSources(
     }
   }
   return sources;
+}
+
+function packagedScriptNotFound(reference: string): string | undefined {
+  const packaged = parsePackagedResourceReference(reference);
+  if (packaged === null) return undefined;
+  const { pack, workflow: folder } = packaged.owner;
+  return `Named script '${packaged.name}' was not found in ${pack}/${folder}/scripts/ or ${pack}/${PACK_SHARED_SCRIPTS_PATH}/.`;
 }

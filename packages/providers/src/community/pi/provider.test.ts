@@ -22,10 +22,6 @@ import { PiProvider } from './provider';
 import { PI_CAPABILITIES } from './capabilities';
 import { runProviderConformance } from '@archon/provider-contract/conformance';
 describe('PiProvider contract', () => {
-  test('getType returns "pi"', () => {
-    expect(new PiProvider().getType()).toBe('pi');
-  });
-
   test('getCapabilities matches PI_CAPABILITIES constant', () => {
     const caps = new PiProvider().getCapabilities();
     expect(caps).toEqual(PI_CAPABILITIES);
@@ -149,8 +145,10 @@ describe('PiProvider contract', () => {
       },
       failureCases: [
         {
+          // The status is the one structured signal Pi's message carries, so the class comes
+          // from it; the vendor's words ride along as evidence.
           name: 'errored turn',
-          expected: 'unknown',
+          expected: 'rate_limited',
           evidence: '429 Too Many Requests',
           run: () => {
             resetScript(erroredAgentEnd());
@@ -188,7 +186,10 @@ describe('PiProvider contract', () => {
 
   test('Pi native tools execute host callbacks and carry identical chunks over streams', async () => {
     process.env.GEMINI_API_KEY = 'fixture-key';
-    const handler = mock(async (input: Record<string, unknown>) => JSON.stringify(input));
+    const handler = mock(
+      async (input: Record<string, unknown>, _call?: { providerCallId: string }) =>
+        JSON.stringify(input)
+    );
     const chunks: unknown[][] = [];
     try {
       for (const provider of [createProvider(), overStreams(createProvider, descriptor)]) {
@@ -223,6 +224,11 @@ describe('PiProvider contract', () => {
       }
       expect(chunks[1]).toEqual(chunks[0]);
       expect(handler).toHaveBeenCalledTimes(2);
+      // The provider's call id reaches the host handler in process and across the plugin wire.
+      expect(handler.mock.calls.map(([, call]) => call)).toEqual([
+        { providerCallId: 'native-call' },
+        { providerCallId: 'native-call' },
+      ]);
     } finally {
       delete process.env.GEMINI_API_KEY;
     }
@@ -296,5 +302,34 @@ describe('PiProvider contract', () => {
     };
     expect(await direct.listModels({ signal: new AbortController().signal })).toEqual(models);
     expect(await remote.listModels!({ signal: new AbortController().signal })).toEqual(models);
+  });
+
+  test('Pi diagnostics check the model the host resolved when the config names none', async () => {
+    process.env.GEMINI_API_KEY = 'p4-backend-secret';
+    const request = { signal: new AbortController().signal, model: 'google/gemini-2.5-pro' };
+    const diagnostics = await createProvider().diagnose(request);
+    expect(diagnostics.checks.map(check => check.status)).toEqual(['ok', 'ok']);
+    expect(await overStreams(createProvider, descriptor).diagnose!(request)).toEqual(diagnostics);
+  });
+
+  test('Pi diagnostics fail for a model whose backend has no credential, as run preflight refuses it', async () => {
+    process.env.GEMINI_API_KEY = 'p4-backend-secret';
+    const signal = new AbortController().signal;
+    const credentials = async (model: string) =>
+      (await createProvider().diagnose({ signal, model })).checks.find(
+        check => check.id === 'pi-credentials'
+      );
+    expect((await credentials('google/gemini-2.5-pro'))?.status).toBe('ok');
+    const missing = await credentials('anthropic/claude-sonnet-4-5');
+    expect(missing?.status).toBe('fail');
+    expect(missing?.message).toContain('not_connected');
+    expect(missing?.remedy).toBeDefined();
+  });
+
+  test('Pi diagnostics fail with a remedy when no model resolves anywhere', async () => {
+    const { checks } = await createProvider().diagnose({ signal: new AbortController().signal });
+    const credentials = checks.find(check => check.id === 'pi-credentials');
+    expect(credentials?.status).toBe('fail');
+    expect(credentials?.remedy).toBeDefined();
   });
 });

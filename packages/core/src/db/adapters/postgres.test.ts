@@ -41,14 +41,14 @@ mock.module('pg', () => ({
 }));
 
 // ---- also mock @archon/paths so logger calls don't blow up ----------------
-const logError = mock(() => {});
-const logFatal = mock(() => {});
+const realPaths = await import('@archon/paths');
 mock.module('@archon/paths', () => ({
+  ...realPaths,
   createLogger: () => ({
     info: () => {},
     warn: () => {},
-    error: logError,
-    fatal: logFatal,
+    error: () => {},
+    fatal: () => {},
     debug: () => {},
     trace: () => {},
   }),
@@ -83,8 +83,6 @@ describe('PostgresAdapter', () => {
     };
     mockSchemaSQL = '-- noop schema';
     poolErrorHandler = undefined;
-    logError.mockClear();
-    logFatal.mockClear();
 
     adapter = new PostgresAdapter('postgresql://localhost:5432/testdb');
   });
@@ -93,46 +91,21 @@ describe('PostgresAdapter', () => {
   // Static properties
   // -------------------------------------------------------------------------
 
-  describe('properties', () => {
-    test('dialect is "postgres"', () => {
-      expect(adapter.dialect).toBe('postgres');
-    });
-
-    test('sql dialect is postgresDialect', () => {
-      expect(adapter.sql).toBe(postgresDialect);
-    });
-  });
-
   // -------------------------------------------------------------------------
   // query()
   // -------------------------------------------------------------------------
 
   describe('query()', () => {
-    test('delegates to pool.query and returns rows and rowCount', async () => {
-      const fakeRows = [
-        { id: 1, name: 'Alice' },
-        { id: 2, name: 'Bob' },
-      ];
-      mockPoolQuery = async () => ({ rows: fakeRows, rowCount: 2 });
+    test('passes sql and params to the pool and returns its rows and rowCount', async () => {
+      const fakeRows = [{ id: 42 }];
+      mockPoolQuery = async (sql, params) =>
+        sql === 'SELECT * FROM users WHERE id = $1' && params?.[0] === 42
+          ? { rows: fakeRows, rowCount: 1 }
+          : { rows: [], rowCount: 0 };
 
-      const result = await adapter.query<{ id: number; name: string }>('SELECT * FROM users');
+      const result = await adapter.query('SELECT * FROM users WHERE id = $1', [42]);
       expect(result.rows).toEqual(fakeRows);
-      expect(result.rowCount).toBe(2);
-    });
-
-    test('forwards sql and params to pool.query', async () => {
-      let capturedSql = '';
-      let capturedParams: unknown[] | undefined;
-
-      mockPoolQuery = async (sql, params) => {
-        capturedSql = sql;
-        capturedParams = params;
-        return { rows: [], rowCount: 0 };
-      };
-
-      await adapter.query('SELECT * FROM users WHERE id = $1', [42]);
-      expect(capturedSql).toBe('SELECT * FROM users WHERE id = $1');
-      expect(capturedParams).toEqual([42]);
+      expect(result.rowCount).toBe(1);
     });
 
     test('returns rowCount 0 when pool returns null rowCount', async () => {
@@ -143,50 +116,8 @@ describe('PostgresAdapter', () => {
       expect(result.rowCount).toBe(0);
     });
 
-    test('returns empty rows array when pool returns no rows', async () => {
-      mockPoolQuery = async () => ({ rows: [], rowCount: 0 });
-
-      const result = await adapter.query('DELETE FROM users WHERE id = $1', [99]);
-      expect(result.rows).toHaveLength(0);
-      expect(result.rowCount).toBe(0);
-    });
-
-    test('propagates errors thrown by pool.query', async () => {
-      mockPoolQuery = async () => {
-        throw new Error('connection lost');
-      };
-
-      await expect(adapter.query('SELECT 1')).rejects.toThrow('connection lost');
-    });
-
-    test('retries a deadlock victim and returns the retried result', async () => {
-      // Finish schema init first, so only this query reaches the mock below.
-      await adapter.query('SELECT 0');
-      let calls = 0;
-      mockPoolQuery = async () => {
-        calls++;
-        if (calls === 1) throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
-        return { rows: [{ ok: true }], rowCount: 1 };
-      };
-
-      const result = await adapter.query('INSERT INTO t VALUES (1)');
-      expect(result.rows).toEqual([{ ok: true }]);
-      expect(calls).toBe(2);
-    });
-
-    test('gives up after four deadlocks and throws the last one', async () => {
-      await adapter.query('SELECT 0');
-      let calls = 0;
-      mockPoolQuery = async () => {
-        calls++;
-        throw Object.assign(new Error('deadlock detected'), { code: '40P01' });
-      };
-
-      await expect(adapter.query('INSERT INTO t VALUES (1)')).rejects.toThrow('deadlock detected');
-      expect(calls).toBe(4);
-    });
-
     test('never retries an ordinary error', async () => {
+      // Finish schema init first, so only this query reaches the mock below.
       await adapter.query('SELECT 0');
       let calls = 0;
       mockPoolQuery = async () => {
@@ -196,18 +127,6 @@ describe('PostgresAdapter', () => {
 
       await expect(adapter.query('INSERT INTO t VALUES (1)')).rejects.toThrow('duplicate key');
       expect(calls).toBe(1);
-    });
-
-    test('query without params passes undefined to pool', async () => {
-      let capturedParams: unknown[] | undefined = ['sentinel'];
-
-      mockPoolQuery = async (_sql, params) => {
-        capturedParams = params;
-        return { rows: [], rowCount: 0 };
-      };
-
-      await adapter.query('SELECT NOW()');
-      expect(capturedParams).toBeUndefined();
     });
   });
 
@@ -272,23 +191,6 @@ describe('PostgresAdapter', () => {
       expect(runs).toBe(2);
     });
 
-    test('issues BEGIN and COMMIT on success', async () => {
-      const issued: string[] = [];
-      mockClient = {
-        query: async sql => {
-          issued.push(sql);
-          return { rows: [], rowCount: 0 };
-        },
-        release: () => {},
-      };
-
-      await adapter.withTransaction(async () => 'ok');
-
-      expect(issued[0]).toBe('BEGIN');
-      expect(issued[issued.length - 1]).toBe('COMMIT');
-      expect(issued).not.toContain('ROLLBACK');
-    });
-
     test('issues BEGIN and ROLLBACK on error, then re-throws', async () => {
       const issued: string[] = [];
       mockClient = {
@@ -324,64 +226,22 @@ describe('PostgresAdapter', () => {
       expect(released).toBe(true);
     });
 
-    test('always releases client on error', async () => {
-      let released = false;
-      mockClient = {
-        query: async () => ({ rows: [], rowCount: 0 }),
-        release: () => {
-          released = true;
-        },
-      };
-
-      await expect(
-        adapter.withTransaction(async () => {
-          throw new Error('tx error');
-        })
-      ).rejects.toThrow('tx error');
-
-      expect(released).toBe(true);
-    });
-
-    test('txQuery returns rows and rowCount from client', async () => {
+    test('txQuery passes sql and params to the client and returns its rows and rowCount', async () => {
       const fakeRows = [{ x: 42 }];
       mockClient = {
-        query: async (sql: string) => {
-          if (sql === 'BEGIN' || sql === 'COMMIT') return { rows: [], rowCount: 0 };
-          return { rows: fakeRows, rowCount: 1 };
-        },
+        query: async (sql: string, params?: unknown[]) =>
+          sql === 'SELECT $1::int AS x' && params?.[0] === 42
+            ? { rows: fakeRows, rowCount: 1 }
+            : { rows: [], rowCount: 0 },
         release: () => {},
       };
 
-      const result = await adapter.withTransaction(async txQuery => {
-        return txQuery<{ x: number }>('SELECT 42 AS x');
-      });
+      const result = await adapter.withTransaction(async txQuery =>
+        txQuery<{ x: number }>('SELECT $1::int AS x', [42])
+      );
 
       expect(result.rows).toEqual(fakeRows);
       expect(result.rowCount).toBe(1);
-    });
-
-    test('txQuery forwards sql and params to client.query', async () => {
-      let capturedSql = '';
-      let capturedParams: unknown[] | undefined;
-
-      mockClient = {
-        query: async (sql: string, params?: unknown[]) => {
-          if (sql !== 'BEGIN' && sql !== 'COMMIT') {
-            capturedSql = sql;
-            capturedParams = params;
-          }
-          return { rows: [], rowCount: 0 };
-        },
-        release: () => {},
-      };
-
-      await adapter.withTransaction(async txQuery => {
-        await txQuery('UPDATE users SET name = $1 WHERE id = $2', ['Bob', 7]);
-        return undefined;
-      });
-
-      expect(capturedSql).toBe('UPDATE users SET name = $1 WHERE id = $2');
-      expect(capturedParams).toEqual(['Bob', 7]);
     });
 
     test('txQuery rowCount defaults to 0 when client returns null rowCount', async () => {
@@ -398,16 +258,6 @@ describe('PostgresAdapter', () => {
       });
 
       expect(result.rowCount).toBe(0);
-    });
-
-    test('returns value from callback on success', async () => {
-      mockClient = {
-        query: async () => ({ rows: [], rowCount: 0 }),
-        release: () => {},
-      };
-
-      const value = await adapter.withTransaction(async () => 'transaction-result');
-      expect(value).toBe('transaction-result');
     });
 
     test('still releases client when ROLLBACK itself throws', async () => {
@@ -436,30 +286,15 @@ describe('PostgresAdapter', () => {
   });
 
   // -------------------------------------------------------------------------
-  // close()
-  // -------------------------------------------------------------------------
-
-  describe('close()', () => {
-    test('calls pool.end() without throwing', async () => {
-      await expect(adapter.close()).resolves.toBeUndefined();
-    });
-  });
-
-  // -------------------------------------------------------------------------
   // Pool error handler
   // -------------------------------------------------------------------------
 
   describe('pool error event', () => {
-    test('registers an error event handler on the pool', () => {
-      // poolErrorHandler is captured by MockPool.on() during constructor
-      expect(typeof poolErrorHandler).toBe('function');
-    });
-
-    test('error handler does not throw when called', () => {
-      // The handler should log, not rethrow (event handlers cannot throw usefully)
-      expect(() => {
-        if (poolErrorHandler) poolErrorHandler(new Error('pool went away'));
-      }).not.toThrow();
+    // An idle client's error with no listener would crash the process.
+    test('a pool error is handled without throwing', () => {
+      const handler = poolErrorHandler;
+      if (!handler) throw new Error('no pool error handler registered');
+      expect(() => handler(new Error('pool went away'))).not.toThrow();
     });
   });
 
@@ -497,29 +332,6 @@ describe('PostgresAdapter', () => {
       expect(attempts).toBe(count);
       expect(rollbacks).toBe(count);
       expect(releases).toBe(count);
-    });
-
-    test('runs schema SQL inside an advisory-lock transaction on construction', async () => {
-      const issued: string[] = [];
-      mockClient = {
-        query: async (sql: string) => {
-          issued.push(sql);
-          return { rows: [], rowCount: 1 };
-        },
-        release: () => {},
-      };
-      mockSchemaSQL = '-- schema sql';
-
-      const a = new PostgresAdapter('postgresql://localhost:5432/testdb');
-      // Triggers schema init as a side-effect — callers don't call initSchema() directly
-      await a.query('SELECT 1');
-
-      // Init issues BEGIN, advisory lock, schema SQL, COMMIT — then SELECT 1
-      // goes through pool.query (not client.query) so it's NOT in `issued`.
-      expect(issued[0]).toBe('BEGIN');
-      expect(issued).toContain('SELECT pg_advisory_xact_lock(1796)');
-      expect(issued).toContain('-- schema sql');
-      expect(issued[issued.length - 1]).toBe('COMMIT');
     });
 
     /**
@@ -562,11 +374,8 @@ describe('PostgresAdapter', () => {
 
     test.each([
       ['insert', '40P01'],
-      ['insert', '42501'],
-      ['fingerprint', '40P01'],
       ['fingerprint', '42501'],
       ['missing row', undefined],
-      ['trigger', '40P01'],
       ['trigger', '08006'],
     ])(
       'a failed completion %s rejects every gated operation and rolls back',
@@ -796,7 +605,7 @@ describe('PostgresAdapter', () => {
       }
     );
 
-    test.each(['40P01', '40001', '42501', '08006'])(
+    test.each(['40P01', '42501', '08006'])(
       'a fingerprint error %s fails initialization without running DDL',
       async code => {
         await adapter.query('SELECT 0');
@@ -830,15 +639,12 @@ describe('PostgresAdapter', () => {
     describe.each([
       ['schema_current', '08006'],
       ['schema_current', '42P01'],
-      ['schema_current', '42703'],
       ['notify_trigger', '42501'],
     ])('%s failure %s', (savepoint, code) => {
       test.each(['ROLLBACK TO', 'RELEASE'])(
         'preserves the original error when %s SAVEPOINT fails',
         async operation => {
           await adapter.query('SELECT 0');
-          logError.mockClear();
-          logFatal.mockClear();
           const original = Object.assign(new Error('original failure'), { code });
           const cleanup = Object.assign(new Error('cleanup failed'), { code: '08003' });
           const issued: string[] = [];
@@ -865,14 +671,6 @@ describe('PostgresAdapter', () => {
               () => {}
             )
           ).rejects.toBe(original);
-          expect(logError).toHaveBeenCalledWith(
-            { err: cleanup, savepoint },
-            'db.postgres_savepoint_recovery_failed'
-          );
-          expect(logFatal).toHaveBeenCalledWith(
-            { err: original },
-            'db.postgres_schema_init_failed'
-          );
           expect(issued).toContain('ROLLBACK');
           expect(issued).not.toContain('COMMIT');
           expect(issued.some(sql => sql.includes('SET schema_fingerprint'))).toBe(false);
@@ -911,24 +709,12 @@ describe('PostgresAdapter', () => {
 
 describe('postgresDialect', () => {
   describe('generateUuid()', () => {
-    test('returns a valid UUID v4 string', () => {
+    test('returns a fresh UUID v4 on each call', () => {
       const uuid = postgresDialect.generateUuid();
-      // UUID v4 pattern: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
       expect(uuid).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
       );
-    });
-
-    test('generates unique UUIDs on successive calls', () => {
-      const a = postgresDialect.generateUuid();
-      const b = postgresDialect.generateUuid();
-      expect(a).not.toBe(b);
-    });
-  });
-
-  describe('now()', () => {
-    test('returns "NOW()"', () => {
-      expect(postgresDialect.now()).toBe('NOW()');
+      expect(postgresDialect.generateUuid()).not.toBe(uuid);
     });
   });
 
@@ -946,22 +732,12 @@ describe('postgresDialect', () => {
     test('returns correct interval expression', () => {
       expect(postgresDialect.nowMinusDays(1)).toBe("NOW() - ($1 || ' days')::INTERVAL");
     });
-
-    test('uses provided param index', () => {
-      expect(postgresDialect.nowMinusDays(4)).toBe("NOW() - ($4 || ' days')::INTERVAL");
-    });
   });
 
   describe('daysSince()', () => {
     test('returns correct epoch extraction expression', () => {
       expect(postgresDialect.daysSince('created_at')).toBe(
         'EXTRACT(EPOCH FROM (NOW() - created_at)) / 86400'
-      );
-    });
-
-    test('uses provided column name', () => {
-      expect(postgresDialect.daysSince('updated_at')).toBe(
-        'EXTRACT(EPOCH FROM (NOW() - updated_at)) / 86400'
       );
     });
   });

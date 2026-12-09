@@ -1,13 +1,12 @@
-import { useState, type ReactElement } from 'react';
+import type { ReactElement } from 'react';
 import { useNavigate } from 'react-router';
-import * as skill from '../skills';
-import { HttpError } from '../lib/http';
-import { invalidate } from '../store/cache';
-import { K } from '../store/keys';
+import { continuePath, rerunPath } from '../lib/rerun';
+import { workflowEnding } from '../lib/run-status';
+import { useRunActions } from '../lib/use-run-actions';
 import type { Run } from '../primitives/run';
 import { isLegacyAttention } from './AttentionAnswerPanel';
-
-type RunAction = 'cancel' | 'resume' | 'abandon';
+import { AbandonButton, ActionFeedback, ResumeButton } from './RunActionButtons';
+import { extractStructuredReturnEntries } from './RunReturnDetails';
 
 interface RunActionBarProps {
   run: Run;
@@ -27,55 +26,30 @@ function offersRunningAbandon(run: Run, cancelRefused: boolean): boolean {
  *               provider-limit wait (it continues by itself, Resume tries sooner) and for
  *               an attention wait paused before answers existed; AttentionAnswerPanel
  *               answers attention waits, gates use ApprovalPanel
- *   failed    → Resume · Abandon
+ *   failed    → Resume · Abandon · Re-run; no Resume for a run that failed at launch,
+ *               which has no checkout to resume in
  *   completed → Re-run when the run has a project
  *   cancelled → Re-run
- *
- * Demo runs short-circuit the backend calls.
  */
 export function RunActionBar({ run }: RunActionBarProps): ReactElement | null {
-  const [busy, setBusy] = useState<RunAction | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [cancelRefused, setCancelRefused] = useState(false);
-  const isDemo = run.id.startsWith('demo-');
-
-  const call = async (action: RunAction): Promise<void> => {
-    setBusy(action);
-    setError(null);
-    try {
-      if (!isDemo) {
-        if (action === 'cancel') await skill.cancelRun(run.id);
-        if (action === 'resume') await skill.resumeRun(run.id);
-        if (action === 'abandon') await skill.abandonRun(run.id);
-      }
-      invalidate('runs');
-      invalidate(K.run(run.id));
-    } catch (e: unknown) {
-      if (action === 'cancel' && e instanceof HttpError && e.status === 409) {
-        setCancelRefused(true);
-      }
-      setError(actionErrorMessage(e));
-    } finally {
-      setBusy(null);
-    }
-  };
+  const { busy, error, notice, cancelRefused, resumeRefused, call } = useRunActions(run);
 
   const abandonableWait =
     run.attention?.kind === 'attention' || run.attention?.kind === 'usage_limit';
   if (run.status === 'paused' && !abandonableWait) return null;
   // An attention wait is answered in its own panel; only one paused before answers
   // existed still continues with a bare resume.
-  const canResume = offersResume(run);
+  const canResume = offersResume(run) && resumeRefused?.closed !== true;
 
   return (
-    <div className="sticky bottom-0 border-t border-border bg-surface px-[30px] py-3.5">
-      <div className="flex items-center gap-[11px]">
+    <div className="sticky bottom-0 border-t border-border bg-surface px-7.5 py-3.5">
+      <div className="flex flex-wrap items-center gap-2.75">
         {run.status === 'running' ? (
           <button
             type="button"
             onClick={() => void call('cancel')}
             disabled={busy !== null}
-            className="rounded-[9px] border border-error/40 px-[18px] py-2.5 text-[13px] font-semibold text-error transition-colors hover:bg-error/10 disabled:opacity-50"
+            className="rounded-lg border border-error/40 px-4.5 py-2.5 text-console-13 font-semibold text-error transition-colors hover:bg-error/10 disabled:opacity-50"
           >
             {busy === 'cancel' ? 'Cancelling…' : 'Cancel'}
           </button>
@@ -87,25 +61,14 @@ export function RunActionBar({ run }: RunActionBarProps): ReactElement | null {
 
         {run.status === 'failed' || abandonableWait ? (
           <>
-            {canResume ? (
-              <button
-                type="button"
-                onClick={() => void call('resume')}
-                disabled={busy !== null}
-                className="brand-bar rounded-[9px] px-5 py-2.5 text-[13px] font-bold text-white shadow-[0_6px_18px_-8px_color-mix(in_oklch,var(--brand-magenta),transparent_20%)] transition-all hover:-translate-y-px hover:brightness-110 disabled:translate-y-0 disabled:opacity-50 disabled:shadow-none"
-              >
-                {busy === 'resume' ? 'Resuming…' : 'Resume'}
-              </button>
-            ) : null}
+            {canResume ? <ResumeButton busy={busy} onClick={() => void call('resume')} /> : null}
             <AbandonButton busy={busy} onClick={() => void call('abandon')} />
           </>
         ) : null}
 
         <RerunAction run={run} />
 
-        {error !== null ? (
-          <span className="ml-2 whitespace-pre-line font-mono text-[11px] text-error">{error}</span>
-        ) : null}
+        <ActionFeedback notice={notice} error={error} resumeRefused={resumeRefused} />
       </div>
     </div>
   );
@@ -113,70 +76,72 @@ export function RunActionBar({ run }: RunActionBarProps): ReactElement | null {
 
 function offersResume(run: Run): boolean {
   return (
-    run.status === 'failed' ||
+    (run.status === 'failed' && run.stopReason?.reason !== 'launch_failed') ||
     run.attention?.kind === 'usage_limit' ||
     (run.attention?.kind === 'attention' && isLegacyAttention(run.attention))
   );
 }
 
-function RerunAction({ run }: RunActionBarProps): ReactElement | null {
-  const navigate = useNavigate();
-  const isDemo = run.id.startsWith('demo-');
-  const canRerun =
+function isContinueEligible(run: Run): run is Run & { projectId: string } {
+  return (
     run.projectId !== null &&
     run.workflow !== '' &&
-    !isDemo &&
-    (run.status === 'completed' || run.status === 'cancelled');
-
-  const onRerun = (): void => {
-    if (!canRerun || run.projectId === null) return;
-    const params = new URLSearchParams({ rerun: '1', workflow: run.workflow });
-    if (run.userMessage !== '') params.set('message', run.userMessage);
-    navigate(`/console/p/${run.projectId}?${params.toString()}`);
-  };
-
-  return canRerun ? (
-    <button
-      type="button"
-      onClick={onRerun}
-      className="rounded-[9px] border bg-surface-elevated px-[18px] py-2.5 text-[13px] font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
-      style={{ borderColor: 'var(--border-bright)' }}
-    >
-      Re-run
-    </button>
-  ) : run.status === 'completed' || run.status === 'cancelled' ? (
-    <span className="text-[12px] text-text-tertiary">
-      This run is {run.status}. Choose a project to start a new run.
-    </span>
-  ) : null;
+    (run.status === 'completed' || run.status === 'failed')
+  );
 }
 
-function actionErrorMessage(error: unknown): string {
-  return error instanceof HttpError && error.serverError !== undefined
-    ? error.serverError
-    : error instanceof Error
-      ? error.message
-      : 'Action failed.';
-}
-
-function AbandonButton({
-  busy,
-  onClick,
-}: {
-  busy: RunAction | null;
-  onClick: () => void;
-}): ReactElement {
+function ContinueActionButton({ run }: { run: Run }): ReactElement | null {
+  const navigate = useNavigate();
+  if (!isContinueEligible(run)) return null;
+  const emphasize =
+    run.status === 'failed' ||
+    run.outcome === 'failed' ||
+    extractStructuredReturnEntries(run.terminalRecord).length > 0;
   return (
     <button
       type="button"
-      onClick={onClick}
-      disabled={busy !== null}
-      className="rounded-[9px] border bg-surface-elevated px-[18px] py-2.5 text-[13px] font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary disabled:opacity-50"
-      // Inline because the console scope's wildcard border-color rule
-      // repaints Tailwind border utilities (see theme.css).
-      style={{ borderColor: 'var(--border-bright)' }}
+      onClick={() => navigate(continuePath(run))}
+      className={
+        emphasize
+          ? 'brand-bar rounded-lg px-5 py-2.5 text-console-13 font-bold text-white shadow-[0_6px_18px_-8px_color-mix(in_oklch,var(--brand-magenta),transparent_20%)] transition-all hover:-translate-y-px hover:brightness-110'
+          : 'rounded-lg border bg-surface-elevated px-4.5 py-2.5 text-console-13 font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary'
+      }
+      style={emphasize ? undefined : { borderColor: 'var(--border-bright)' }}
     >
-      {busy === 'abandon' ? 'Abandoning…' : 'Abandon'}
+      Continue with note
     </button>
   );
+}
+
+function RerunAction({ run }: RunActionBarProps): ReactElement | null {
+  const navigate = useNavigate();
+  const canRerun =
+    run.projectId !== null &&
+    run.workflow !== '' &&
+    run.status !== 'running' &&
+    run.status !== 'paused';
+
+  const onRerun = (): void => {
+    if (!canRerun || run.projectId === null) return;
+    navigate(rerunPath({ ...run, projectId: run.projectId }));
+  };
+
+  return canRerun ? (
+    <>
+      <ContinueActionButton run={run} />
+      <button
+        type="button"
+        onClick={onRerun}
+        className="rounded-lg border bg-surface-elevated px-4.5 py-2.5 text-console-13 font-semibold text-text-secondary transition-colors hover:bg-surface-hover hover:text-text-primary"
+        style={{ borderColor: 'var(--border-bright)' }}
+      >
+        Re-run
+      </button>
+    </>
+  ) : run.status === 'completed' || run.status === 'cancelled' ? (
+    <span className="text-console-12 text-text-tertiary">
+      This run {workflowEnding(run) === null ? `is ${run.status}` : 'was ended by the workflow'}.
+      Choose a project to start a new run.
+    </span>
+  ) : null;
 }

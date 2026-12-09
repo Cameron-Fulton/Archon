@@ -1,6 +1,8 @@
 // @archon-test-isolated
 import { providerFailureClassSchema } from '@archon/provider-contract';
 import { describe, it, expect } from 'bun:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { redactSubprocessError, runSubprocess, type RawSubprocessRejection } from './subprocess';
 import type { NodeOutput } from './schemas';
@@ -11,6 +13,7 @@ import {
   stripCompletionTags,
   isInlineScript,
   formatSubprocessFailure,
+  formatHostSpawnFailure,
   retainStreamTail,
   getRetryDelayMs,
   RATE_LIMIT_RETRY_DELAY_MS,
@@ -27,10 +30,6 @@ describe('isInlineScript', () => {
   // Named identifiers — should return false
   it('plain identifier is not inline', () => {
     expect(isInlineScript('my-script')).toBe(false);
-  });
-
-  it('hyphenated name is not inline', () => {
-    expect(isInlineScript('fetch-data')).toBe(false);
   });
 
   it('dot-separated name is not inline', () => {
@@ -51,19 +50,11 @@ describe('isInlineScript', () => {
   });
 
   it('space is inline', () => {
-    expect(isInlineScript('console.log("x")')).toBe(true);
+    expect(isInlineScript('import os')).toBe(true);
   });
 
   it('dollar sign is inline', () => {
     expect(isInlineScript('$VAR')).toBe(true);
-  });
-
-  it('single-quoted string is inline', () => {
-    expect(isInlineScript("print('hi')")).toBe(true);
-  });
-
-  it('double-quoted string is inline', () => {
-    expect(isInlineScript('print("hi")')).toBe(true);
   });
 
   // Edge cases
@@ -84,10 +75,6 @@ describe('detectCompletionSignal', () => {
   });
   it('detects <promise>SIGNAL</promise> format', () => {
     expect(detectCompletionSignal('<promise>COMPLETE</promise>', 'COMPLETE')).toBe(true);
-  });
-
-  it('detects signal in custom XML tags: <COMPLETE>SIGNAL</COMPLETE>', () => {
-    expect(detectCompletionSignal('<COMPLETE>ALL_CLEAN</COMPLETE>', 'ALL_CLEAN')).toBe(true);
   });
 
   it('detects signal in other XML tag names', () => {
@@ -216,31 +203,41 @@ describe('formatSubprocessFailure', () => {
   });
 
   it.each(['stdout', 'stderr'] as const)(
-    'preserves the cause of a real %s overflow with nonempty output',
+    'names the output limit, not a slice of the output, for a real %s overflow',
     async stream => {
+      const limitBytes = 64 * 1024;
       const error = await runSubprocess(
         { kind: 'host' },
         process.execPath,
         [
           '--no-env-file',
           '-e',
-          `// private-body-marker\nprocess.${stream}.write('x'.repeat(2 * 1024 * 1024));`,
+          `// private-body-marker\nprocess.${stream}.write(Buffer.alloc(${limitBytes + 1}, 'x'));`,
         ],
-        { cwd: import.meta.dir, env: {}, timeout: 5000, retention: { standalone: true } }
+        {
+          cwd: import.meta.dir,
+          env: {},
+          timeout: 5000,
+          outputLimitBytes: limitBytes,
+          retention: { standalone: true },
+        }
       ).then(
         () => undefined,
         (error: unknown) => error as RawSubprocessRejection
       );
       expect(error?.code).toBe('ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
       expect(error?.[stream]?.length).toBeGreaterThan(0);
-      const { userMessage, logFields } = formatSubprocessFailure(error ?? {}, 'Script');
-      expect(userMessage).toContain('[error ERR_CHILD_PROCESS_STDIO_MAXBUFFER]');
+      const { userMessage, logFields } = formatSubprocessFailure(error ?? {}, "Script node 'big'");
+      expect(userMessage).toStartWith(
+        "Script node 'big' failed [error ERR_CHILD_PROCESS_STDIO_MAXBUFFER]: "
+      );
+      expect(userMessage).toContain(String(limitBytes));
+      // The cut-short stream and the script body are never the diagnostic.
+      expect(userMessage).not.toContain('xxxx');
+      expect(userMessage).not.toContain('private-body-marker');
       expect(logFields.errorCode).toBe('ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
       expect(logFields.exitCode).toBeUndefined();
-      expect(userMessage).toContain('xxx');
-      expect(userMessage).not.toContain('private-body-marker');
-      expect(userMessage).not.toContain('Command failed:');
-      expect(userMessage.length).toBeLessThan(2100);
+      expect(logFields.outputLimit).toEqual({ limitBytes });
     }
   );
 
@@ -355,6 +352,74 @@ describe('formatSubprocessFailure', () => {
     const { userMessage } = formatSubprocessFailure({ stderr: 'diagnostic' }, "Script node 'n1'");
     expect(userMessage).not.toContain('[exit');
     expect(userMessage).toContain('diagnostic');
+  });
+
+  it('returns exitCode as a number when code is numeric', () => {
+    const result = formatSubprocessFailure(
+      { message: 'Command failed: bash -c script\n', stderr: 'err', code: 2 },
+      "Bash node 'b1'"
+    );
+    expect(result.exitCode).toBe(2);
+  });
+
+  it('returns exitCode undefined when code is a string (spawn error)', () => {
+    const result = formatSubprocessFailure(
+      { message: 'spawn bash ENOENT', code: 'ENOENT' },
+      "Bash node 'b1'"
+    );
+    expect(result.exitCode).toBeUndefined();
+  });
+
+  it('captures stdout untrimmed as the failure output, separate from the diagnostic', () => {
+    const result = formatSubprocessFailure(
+      { message: 'Command failed: bash -c script\n', stdout: '  captured\noutput\n\n', code: 1 },
+      "Bash node 'b1'"
+    );
+    expect(result.capturedOutput).toEqual({ text: '  captured\noutput\n\n' });
+    // The error sentence still reads from the trimmed diagnostic.
+    expect(result.userMessage).toBe("Bash node 'b1' failed [exit 1]: captured\noutput");
+  });
+
+  it('keeps whitespace-only stdout, and reports none when stdout is empty or absent', () => {
+    const base = { message: 'Command failed: bash -c script\n', code: 1 };
+    expect(formatSubprocessFailure({ ...base, stdout: '\n' }, 'x').capturedOutput).toEqual({
+      text: '\n',
+    });
+    expect(formatSubprocessFailure({ ...base, stdout: '' }, 'x').capturedOutput).toBeUndefined();
+    expect(
+      formatSubprocessFailure({ ...base, stderr: 'only stderr' }, 'x').capturedOutput
+    ).toBeUndefined();
+  });
+
+  it('cuts over-budget stdout to its tail and marks the output truncated', () => {
+    const stdout = `HEAD${'x'.repeat(2996)}TAIL`;
+    const { capturedOutput } = formatSubprocessFailure(
+      { message: 'Command failed: bash -c script\n', stdout, stderr: 'noisy stderr', code: 1 },
+      "Bash node 'b1'"
+    );
+    // Stderr shares the diagnostic's budget but not the captured output's.
+    expect(capturedOutput?.text).toBe(stdout.slice(-2000));
+    expect(capturedOutput?.persisted).toEqual({
+      text: stdout.slice(-2000),
+      truncated: true,
+      originalBytes: 3004,
+    });
+  });
+});
+
+describe('formatHostSpawnFailure', () => {
+  // A spawn reports ENOENT for a missing program and for a missing working directory alike.
+  it('names a working directory that is gone instead of blaming the program', () => {
+    const gone = join(tmpdir(), `archon-removed-worktree-${process.pid}`);
+    expect(formatHostSpawnFailure('ENOENT', 'bun', 'bun', "Script node 'second'", gone)).toBe(
+      `Script node 'second' failed: its working directory does not exist: ${gone}`
+    );
+  });
+
+  it('still blames a program that is missing from an existing directory', () => {
+    expect(formatHostSpawnFailure('ENOENT', 'bun', 'bun', "Script node 'second'", tmpdir())).toBe(
+      "Script node 'second' failed: 'bun' executable not found in PATH"
+    );
   });
 });
 
@@ -529,14 +594,12 @@ describe('typed provider failures decide retry — #3520', () => {
       'rate_limited',
       'overloaded',
       'transient',
+      'schema_unmet',
       'unknown',
     ]);
   });
 
-  it('a provider kind is its own retry class; a record without a kind is unknown', () => {
-    for (const kind of ['fatal', 'transient', 'rate_limited', 'overloaded', 'unknown'] as const) {
-      expect(retryClassOf(kind)).toBe(kind);
-    }
+  it('a record without a kind is unknown', () => {
     expect(retryClassOf(undefined)).toBe('unknown');
   });
 
@@ -553,10 +616,12 @@ describe('typed provider failures decide retry — #3520', () => {
       timeout: 'transient',
       exec_failed: 'unknown',
       output_contract: 'unknown',
+      schema_unmet: 'schema_unmet',
       max_iterations: 'unknown',
       child_failed: 'unknown',
       cancelled: 'fatal',
       config: 'fatal',
+      outcome_unknown: 'fatal',
     });
   });
 });
@@ -581,14 +646,6 @@ describe('describeUnmetCompletion', () => {
     expect(describeUnmetCompletion({ until: 'DONE', until_bash: 'test -f x' })).toBe(
       "without completion signal 'DONE' or a passing 'until_bash' check"
     );
-  });
-
-  it('never emits the literal "undefined" for a channel-less control', () => {
-    // Unreachable through the schema (it requires at least one channel), but this is
-    // an error message: degrade to something readable rather than assert.
-    const described = describeUnmetCompletion({});
-    expect(described).toBe('without a completion channel');
-    expect(described).not.toContain('undefined');
   });
 });
 

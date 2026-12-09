@@ -39,13 +39,16 @@
  * Runtime `workflow:` children are deliberately NOT part of the closure. A child is not a
  * run until it starts and freezes its own source — see {@link resolveChildDiscoveryRoot}.
  * The exception is installed packs: a child copies them from its parent's capture, so a
- * pack's children run at the revision its parent started with.
+ * pack's children run at the revision its parent started with. A parent whose definitions
+ * came from the base branch with the checkout's uncommitted changes on top (a composition
+ * that no longer exists once it is captured) gives its child its whole project scope too.
  *
  * This module is the public entry. The concerns live in `workflow-source/`: the roots
  * lookups resolve under (`roots.ts`), installed-pack listing (`installed-packs.ts`), taking
  * a capture (`capture.ts`, walking trees with `tree.ts` and writing the build's bundled
  * bytes with `bundled-scope.ts`), the manifest and digest (`manifest.ts`), loading and
- * verifying a capture (`load.ts`), and the read-failure types (`integrity.ts`).
+ * verifying a capture (`load.ts`), the shared store a run's capture is published into
+ * (`store.ts`), and the read-failure types (`integrity.ts`).
  */
 export { workflowSourceConfigSchema, type WorkflowSourceConfig } from './schemas/workflow-run';
 export {
@@ -59,10 +62,13 @@ export {
   type WorkflowSourceRoots,
 } from './workflow-source/roots';
 export {
+  installedPackKey,
   installedWorkflowName,
+  isPublishedAs,
   listInstalledPacks,
   packDirectory,
   packagedWorkflowDirectory,
+  splitInstalledPackKey,
   type InstalledPack,
 } from './workflow-source/installed-packs';
 export {
@@ -74,11 +80,39 @@ export {
   WorkflowSourceUnavailableError,
 } from './workflow-source/integrity';
 export type { WorkflowSourceCapture, WorkflowSourceManifest } from './workflow-source/manifest';
-export { captureWorkflowSource, recordSelectedWorkflow } from './workflow-source/capture';
+export {
+  AmbiguousSourcePackError,
+  loadablePackFolder,
+  sourcePackFolder,
+  type SourcePackFolder,
+} from './workflow-source/source-pack';
+export { captureWorkflowSource } from './workflow-source/capture';
+export {
+  publishCapture,
+  unreferencedEntries,
+  withdrawUnreferencedEntries,
+} from './workflow-source/store';
+export { projectSourceDirs } from './workflow-source/tree';
+export {
+  changedPaths,
+  commitView,
+  DefinitionViewError,
+  sameEntry,
+  worktreeView,
+  writeEntry,
+  writeView,
+  type DefinitionView,
+  type ViewEntry,
+} from './workflow-source/definition-views';
 export {
   assertWorkflowSourceIntegrity,
   loadWorkflowSource,
+  preparedSourceConfigRoot,
+  resolveChildBaseDefinitions,
   resolveChildDiscoveryRoot,
   resolveChildInstalledPacks,
+  runProjectConfigRoot,
+  resolveRecordedRunSource,
   resolveRunSourceCapture,
+  RunFilesRetiredError,
 } from './workflow-source/load';

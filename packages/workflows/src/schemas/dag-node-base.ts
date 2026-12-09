@@ -11,10 +11,13 @@ import { modelRefSchema } from './model-binding';
 import {
   betasSchema,
   nodeMcpSchema,
+  nodeSkillSchema,
   piNodeConfigSchema,
   sandboxSettingsSchema,
+  scriptToolsSchema,
 } from './provider-options';
 import { workflowNodeHooksSchema } from './hooks';
+import { nodeDisplaySchema } from './display';
 
 // ---------------------------------------------------------------------------
 // TriggerRule
@@ -29,19 +32,19 @@ export const triggerRuleSchema = z.enum([
 
 export type TriggerRule = z.infer<typeof triggerRuleSchema>;
 
-/** Canonical list of trigger rules — derived from schema, do not duplicate. */
-export const TRIGGER_RULES: readonly TriggerRule[] = triggerRuleSchema.options;
-
-/** Type guard: validates a value is a known TriggerRule */
-export function isTriggerRule(value: unknown): value is TriggerRule {
-  return typeof value === 'string' && (TRIGGER_RULES as readonly string[]).includes(value);
-}
-
 export const nodeContextResumeSchema = z.object({
   resume: z.string().trim().min(1, "'context.resume' must name a node"),
 });
 
-export const nodeContextSchema = z.union([z.enum(['fresh', 'shared']), nodeContextResumeSchema]);
+/**
+ * `fresh` starts a new session, `shared` continues the previous sequential node's,
+ * `same` continues the session this node itself last had (its previous loop round, else
+ * the run's item), and `{ resume }` forks a named node's session.
+ */
+export const nodeContextSchema = z.union([
+  z.enum(['fresh', 'shared', 'same']),
+  nodeContextResumeSchema,
+]);
 
 export type NodeContext = z.infer<typeof nodeContextSchema>;
 
@@ -49,6 +52,10 @@ export function isNodeContextResume(
   context: NodeContext | undefined
 ): context is { resume: string } {
   return typeof context === 'object' && context !== null && 'resume' in context;
+}
+
+export function isNodeContextSame(context: NodeContext | undefined): context is 'same' {
+  return context === 'same';
 }
 
 // Kebab-case: no leading/trailing/double hyphens (e.g. `brief-gen`, not `-brief`, `brief-`, `brief--gen`).
@@ -64,6 +71,9 @@ export const dagNodeBaseSchema = z.object({
   // the executor never reads it. Declared so workflow authors can self-document
   // nodes inline in the YAML instead of Zod silently stripping the field (#2012).
   description: z.string().optional(),
+  // The node's words for a person (`display.ts`), served by the pack graph. Never read by
+  // the executor. Strict, so a misspelt key fails the node instead of showing no label.
+  display: nodeDisplaySchema.optional(),
   depends_on: z.array(z.string()).optional(),
   when: z.string().optional(),
   trigger_rule: triggerRuleSchema.optional(),
@@ -77,7 +87,7 @@ export const dagNodeBaseSchema = z.object({
   retry: stepRetryConfigSchema.optional(),
   hooks: workflowNodeHooksSchema.optional(),
   mcp: nodeMcpSchema.optional(),
-  skills: z.array(z.string().min(1, 'each skill must be a non-empty string')).optional(),
+  skills: z.array(nodeSkillSchema).optional(),
   // Exact provider plugin ids (Claude: `name@marketplace`). A workflow node loads
   // only the plugins it names; the provider fails the node when it cannot.
   plugins: z.array(z.string().trim().min(1, 'each plugin must be a non-empty string')).optional(),
@@ -100,14 +110,14 @@ export const dagNodeBaseSchema = z.object({
     })
     .refine(map => Object.keys(map).length > 0, "'agents' must have at least one entry")
     .optional(),
+  tools: scriptToolsSchema.optional(),
   // Portable per-node Pi extension posture (#2133). Highest-precedence layer
   // over the install-level `assistants.pi.nodes.<id>` map. Pi-only; ignored
   // (with a warning) on other providers and on non-AI node types.
   pi: piNodeConfigSchema.optional(),
   effort: effortLevelSchema.optional(),
   maxBudgetUsd: z.number().positive().optional(),
-  // YAML workflows: string-only. The wider SystemPromptInput (preset object) is used
-  // programmatically by the orchestrator for prompt caching; Zod intentionally stays narrow.
+  // YAML workflows: string-only, though the provider contract also accepts an array.
   systemPrompt: z.string().min(1).optional(),
   fallbackModel: z.string().min(1).optional(),
   // Per-node override for which filesystem setting sources Claude loads
@@ -125,7 +135,9 @@ export const dagNodeBaseSchema = z.object({
   // Post-run tree-integrity assertion (#2771): when explicitly `false`, the engine
   // snapshots the git working tree before the node runs and fails the node with an
   // error naming it if the snapshot changed — outside the run's engine-owned
-  // directories (artifacts/state/logs). Enforced for exec and agent nodes; warned
+  // directories (artifacts/state/logs). New untracked files alone are moved to the
+  // run's artifacts with a warning instead when the run holds its worktree alone
+  // (#6750, see assertCheckoutUntouched). Enforced for exec and agent nodes; warned
   // as ignored on wait and workflow (sub-run) nodes, whose execution is not a
   // single checkout-scoped payload. Absent means no enforcement. A layer of guarded
   // nodes only runs concurrently; a layer mixing guarded nodes with any node that
@@ -145,6 +157,14 @@ export const dagNodeBaseSchema = z.object({
   // of guessing filenames. Valid on every node type (bash/script produce typed
   // outputs too) — not an AI-only field.
   output_type: z.string().min(1).optional(),
+  // The node writes asks for an operator: the engine adds the run's ask schema to its
+  // `output_format` as the required property `asks`, with recommendations limited to the
+  // resolving workflow's `returns.options`, so no node restates that schema. `false` and
+  // absent mean the same. The engine still opens a run's asks only from `returns.asks`.
+  asks: z.boolean().optional(),
 });
 
 export type DagNodeBase = z.infer<typeof dagNodeBaseSchema>;
+
+/** The output property a node that declares `asks: true` writes its asks to. */
+export const NODE_ASKS_PROPERTY = 'asks';

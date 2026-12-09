@@ -26,11 +26,9 @@ Keep the upstream private so clients cannot bypass the proxy. For a proxy on the
 | `/api/auth/*` | Forward login/session requests and cookies to Archon when using web auth; do not put them behind a proxy login that prevents users reaching Archon's login. |
 | Other `/api/*`, UI pages, and assets | Forward normally, with the authentication posture described below. |
 
-`/health` is also registered by the server and used as a local-development convenience endpoint. Use **`/api/health`** for production checks, matching Docker and the Caddy reference.
-
 ### Internal credentials: deny before forwarding
 
-In GitHub App mode, `POST /internal/git-credential` hands out live installation tokens. It is registered only when the GitHub adapter is in App mode. The server refuses a non-loopback bind in App mode unless `ARCHON_ALLOW_INTERNAL_ON_PUBLIC_BIND=1` explicitly acknowledges it. **That flag does not protect the endpoint.** Set it only when the topology requires a non-loopback upstream, the upstream is private, and the proxy already denies `/internal/*`.
+With GitHub App credentials configured, `POST /internal/git-credential` hands out live installation tokens. It is registered whenever `GITHUB_APP_ID` and a private key are set, with or without `WEBHOOK_SECRET`. The server then refuses a non-loopback bind unless `ARCHON_ALLOW_INTERNAL_ON_PUBLIC_BIND=1` explicitly acknowledges it. **That flag does not protect the endpoint.** Set it only when the topology requires a non-loopback upstream, the upstream is private, and the proxy already denies `/internal/*`.
 
 The Caddy reference denies `/internal/*` with a proxy-generated 404 before its catch-all forwards other paths. **Keep that denial in your deployed configuration.** Follow [Internal endpoint security](/adapters/github-app-setup/#internal-endpoint-security--required) for the Docker port restrictions and external **POST** probe, too. A GET returning 404 does not prove that the credential endpoint is blocked.
 
@@ -43,6 +41,33 @@ Archon reads webhook bodies as raw text before verification. Do not parse and re
 Both the dashboard stream (`/api/stream/__dashboard__`) and conversation streams (`/api/stream/:conversationId`) send an initial heartbeat and another every **30 seconds**. Disable response buffering and caching for these routes. Set any idle/read timeout in the proxy chain above 30 seconds with margin, for example 60 seconds or longer, and avoid a fixed response-duration limit that cuts off a healthy stream.
 
 The Caddy reference uses `flush_interval -1` for `/api/stream/*`. Verify events arrive as they are emitted, rather than appearing in a batch when the connection closes.
+
+## Serving under a path prefix
+
+To publish Archon under a path such as `https://tools.example.com/tools/archon/` next to other apps on one origin,
+set **`ARCHON_BASE_PATH=/tools/archon`** and have the proxy **strip** the prefix before forwarding: Archon's own
+routes, including the contract above, stay at the root. The server announces the prefix in `index.html`, and the UI
+builds every link, API call, stream and service-worker URL under it. One web build serves both layouts.
+
+```nginx
+location /tools/archon/internal {
+    return 404;                          # never forward /internal/*
+}
+
+location /tools/archon/ {
+    proxy_pass http://127.0.0.1:3090/;   # trailing slash: strips /tools/archon
+    proxy_set_header X-Archon-User "";   # drop a client-supplied identity
+    proxy_buffering off;                 # /api/stream/*
+}
+```
+
+The rest of the route contract applies to the prefixed paths in the same way. Archon does not add the prefix to the
+webhook URLs it shows, so register the public URL with the provider yourself, for example
+`https://tools.example.com/tools/archon/webhooks/github`. Cookies are set for the whole origin, as at the root.
+
+**Moving an existing install under a prefix:** browser push is registered per path. Turn push off in Settings >
+Alerts before the move, and turn it on again from the prefixed URL afterward. A subscription left at the old path
+keeps receiving alerts, and its notifications open the old URLs.
 
 ## Authentication and headers
 

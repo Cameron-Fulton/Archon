@@ -6,19 +6,23 @@
  * enabled AND the run was initiated by a specific user, the run's subprocess
  * env is rewritten so:
  *
- *   - User has a personal token → inject it as GH_TOKEN / GITHUB_TOKEN.
- *     COPILOT_GITHUB_TOKEN and the GitHub Enterprise token keys are always
- *     cleared (Copilot is a paid SaaS; an OAuth token does not grant equivalent
- *     access, and the host's GHES token is not the user's).
+ *   - User has a personal token → inject it as GH_TOKEN / GITHUB_TOKEN (and the
+ *     Enterprise keys gh reads when the GitHub host is an Enterprise Server), and
+ *     point git's credential helper for the GitHub host at it (see
+ *     {@link connectedGithubEnv}), so neither the host's stored logins nor the
+ *     repository's bot helper answer git over HTTPS to it. COPILOT_GITHUB_TOKEN is
+ *     always cleared (Copilot is a paid SaaS; an OAuth token does not grant
+ *     equivalent access), and so are the Enterprise keys on github.com.
  *   - User has NO personal token:
  *       - ARCHON_ALLOW_ORG_GITHUB_TOKEN_FALLBACK=true → keep the org token
  *         (legacy behavior — opt-in).
  *       - Otherwise (default) → scrub, so `gh` and `git` cannot authenticate as
  *         the org, the operator, or another user (see {@link scrubbedGithubEnv}).
  *
- * Server-initiated runs (no originating userId — GitHub webhooks, cron, CLI)
- * are NOT scrubbed: trusted server context. Per-user mode disabled (solo PAT
- * installs) is NEVER scrubbed — there is no "other user" to leak to.
+ * A run with no originating userId is NOT scrubbed: trusted server context. A CLI
+ * run carries the CLI user, so it is treated like any user-owned run. Per-user
+ * mode disabled (solo PAT installs) is NEVER scrubbed — there is no "other user"
+ * to leak to.
  *
  * Adapted from the #1774 donor: the KEYCLOAK_URL mode-detector is replaced by an
  * injected `perUserEnabled` flag (resolved from `isPerUserGitHubEnabled()` at
@@ -27,7 +31,17 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GH_DOTCOM_TOKEN_KEYS, GH_ENTERPRISE_TOKEN_KEYS } from '@archon/paths/github-token-env';
+import { resolveGitHubHost } from '@archon/git';
+import {
+  appendGitConfigParameters,
+  GH_TOKEN_HELPER,
+  gitConfigParameter,
+} from '@archon/git/credential-helper-env';
+import {
+  GH_DOTCOM_TOKEN_KEYS,
+  GH_ENTERPRISE_TOKEN_KEYS,
+  ghTokenKeysForHost,
+} from '@archon/paths/github-token-env';
 
 /**
  * Every env var gh reads a token from: github.com, GitHub Enterprise Server, and
@@ -68,21 +82,53 @@ export function isOrgTokenFallbackAllowed(env: NodeJS.ProcessEnv = process.env):
  *     `gh auth git-credential`). Settings already in it are kept. GIT_CONFIG_COUNT
  *     would also work for git, but Codex drops env vars whose names contain `KEY`
  *     from its shells, which would leave a count with no `GIT_CONFIG_KEY_0` and
- *     break every git command there.
+ *     break every git command there. A connected user's env uses the same channel
+ *     ({@link connectedGithubEnv}).
  *
  * An existing GIT_CONFIG_PARAMETERS in the host environment (`env`) is kept. A
  * codebase env entry for it is replaced: it is git's internal channel, not
  * project configuration.
  */
 function scrubbedGithubEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-  const gitParameters = env.GIT_CONFIG_PARAMETERS?.trim();
   // Typed by STORED_LOGIN_KEYS, so the redirects and the list `loadCliEnv` protects
   // cannot drift apart: a missing or extra key fails to compile.
   const redirects: Record<(typeof STORED_LOGIN_KEYS)[number], string> = {
     GH_CONFIG_DIR: join(tmpdir(), `archon-gh-scrubbed-${randomUUID()}`),
-    GIT_CONFIG_PARAMETERS: `${gitParameters ? `${gitParameters} ` : ''}'credential.helper='`,
+    GIT_CONFIG_PARAMETERS: appendGitConfigParameters(env, [
+      gitConfigParameter('credential.helper', ''),
+    ]),
   };
   return { ...clearedTokens(), ...redirects };
+}
+
+/**
+ * The env for a per-user run whose user has a personal token.
+ *
+ * gh reads GH_TOKEN (the Enterprise keys on an Enterprise Server). git does not: without
+ * a helper of its own it would ask the host's helpers (a keychain login) or the
+ * repository's bot helper first. So this resets every helper for the GitHub host
+ * (`GITHUB_URL`, or github.com) and adds {@link GH_TOKEN_HELPER}, scoped to that host's
+ * web root so helpers for other hosts are untouched. Appended after an inherited GIT_CONFIG_PARAMETERS,
+ * it also restores git over HTTPS for a run started from a scrubbed caller, whose
+ * `credential.helper=` reset it inherits. GH_CONFIG_DIR is left as inherited: gh uses
+ * GH_TOKEN before any stored login.
+ */
+function connectedGithubEnv(env: NodeJS.ProcessEnv, userToken: string): Record<string, string> {
+  const github = resolveGitHubHost(env).webUrl;
+  const helperKey = `credential.${github}.helper`;
+  const enterprise = ghTokenKeysForHost(new URL(github).hostname) === GH_ENTERPRISE_TOKEN_KEYS;
+  return {
+    ...clearedTokens(),
+    GH_TOKEN: userToken,
+    GITHUB_TOKEN: userToken,
+    ...(enterprise
+      ? Object.fromEntries(GH_ENTERPRISE_TOKEN_KEYS.map(key => [key, userToken]))
+      : {}),
+    GIT_CONFIG_PARAMETERS: appendGitConfigParameters(env, [
+      gitConfigParameter(helperKey, ''),
+      gitConfigParameter(helperKey, GH_TOKEN_HELPER),
+    ]),
+  };
 }
 
 /**
@@ -106,9 +152,7 @@ export function resolveGithubTokenOverrides(
   if (!perUserEnabled) return {};
   if (!userId) return {}; // server-initiated trusted run
 
-  if (userToken) {
-    return { ...clearedTokens(), GH_TOKEN: userToken, GITHUB_TOKEN: userToken };
-  }
+  if (userToken) return connectedGithubEnv(env, userToken);
 
   if (isOrgTokenFallbackAllowed(env)) return {};
 
@@ -119,8 +163,9 @@ export function resolveGithubTokenOverrides(
 export const GITHUB_TOKEN_KEYS: readonly string[] = SENSITIVE_KEYS;
 
 /**
- * Every key that carries a run's GitHub identity: the tokens and the scrub's
- * stored-login redirects. Inside a run, Archon's env files must not replace any of
+ * Every key that carries a run's GitHub identity: the tokens and the keys that
+ * redirect gh's and git's stored logins (the scrub's, and a connected user's git
+ * helper). Inside a run, Archon's env files must not replace any of
  * them (see `loadCliEnv`). Only the token keys are secrets.
  */
 export const RUN_GITHUB_IDENTITY_KEYS: readonly string[] = [

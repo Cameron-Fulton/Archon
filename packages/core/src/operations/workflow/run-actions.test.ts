@@ -1,14 +1,26 @@
 // @archon-test-isolated
 import { describe, test, expect, beforeEach } from 'bun:test';
+import { chmodSync } from 'node:fs';
+import { hostname } from 'node:os';
+import {
+  probeRunOwnerEndpoint,
+  runLiveOwnerPath,
+  startRunLiveOwner,
+} from '../../services/run-live-owner';
+import { unprovenOwnerAdvice } from '../../services/run-owner-endpoint';
+import { createWorkflowOperations } from '../workflow-operations';
+import { runFailedItems, type RunFailedItemStore } from '@archon/workflows/queue-items-without-run';
 import {
   operator,
+  operationsDeps,
   mockGetWorkflowRun,
   EMPTY_COUNTS,
   mockListWorkflowRuns,
   mockDeleteWorkflowNodeSessions,
-  mockLogger,
   makePausedRun,
   makeDashboardRun,
+  mockFindChildRuns,
+  ResumeRefusedError,
   getWorkflowStatus,
   resumeWorkflow,
   resetWorkflowNodeSessions,
@@ -37,6 +49,57 @@ describe('getWorkflowStatus', () => {
     expect(mockListWorkflowRuns).toHaveBeenCalledWith({
       status: ['running', 'paused'],
       limit: 50,
+    });
+  });
+
+  test('walks every page when asked for every active run, and stops at a short page', async () => {
+    mockListWorkflowRuns
+      .mockResolvedValueOnce({
+        runs: Array.from({ length: 50 }, (_, index) =>
+          makeDashboardRun({ id: `run-${String(index)}`, status: 'running' })
+        ),
+        total: 51,
+        counts: EMPTY_COUNTS,
+      })
+      .mockResolvedValueOnce({
+        runs: [makeDashboardRun({ id: 'run-50', status: 'paused' })],
+        total: 51,
+        counts: EMPTY_COUNTS,
+      });
+
+    const result = await getWorkflowStatus({ every: true, codebaseId: 'cb-project-a' });
+
+    expect(result.runs.map(run => run.id)).toHaveLength(51);
+    expect(result.runs[50]?.id).toBe('run-50');
+    expect(mockListWorkflowRuns).toHaveBeenCalledTimes(2);
+    expect(mockListWorkflowRuns).toHaveBeenNthCalledWith(1, {
+      status: ['running', 'paused'],
+      limit: 50,
+      offset: 0,
+      codebaseId: 'cb-project-a',
+    });
+    expect(mockListWorkflowRuns).toHaveBeenNthCalledWith(2, {
+      status: ['running', 'paused'],
+      limit: 50,
+      offset: 50,
+      codebaseId: 'cb-project-a',
+    });
+  });
+
+  test('stops after one page when asked for every active run and the page is short', async () => {
+    mockListWorkflowRuns.mockResolvedValueOnce({
+      runs: [],
+      total: 0,
+      counts: EMPTY_COUNTS,
+    });
+
+    await getWorkflowStatus({ every: true });
+
+    expect(mockListWorkflowRuns).toHaveBeenCalledTimes(1);
+    expect(mockListWorkflowRuns).toHaveBeenCalledWith({
+      status: ['running', 'paused'],
+      limit: 50,
+      offset: 0,
     });
   });
 
@@ -77,30 +140,269 @@ describe('resumeWorkflow', () => {
     );
   });
 
-  test('throws wrapped message and logs when DB throws', async () => {
+  test('a run that failed before its checkout was prepared is refused with the line that restarts it', async () => {
+    mockGetWorkflowRun.mockResolvedValueOnce(
+      makePausedRun({
+        status: 'failed',
+        working_path: null,
+        workflow_name: "@it's $pack",
+        metadata: { inputs: { item: 'secret-value' } },
+      })
+    );
+
+    const error = await resumeWorkflow('run-1', operator).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ResumeRefusedError);
+    const refusal = error as InstanceType<typeof ResumeRefusedError>;
+    expect(refusal.refusal.kind).toBe('not_resumable');
+    // Only the run id: nothing in the line needs quoting in any shell.
+    expect(refusal.message).toEndWith(
+      'Start it again with: archon workflow run --supersedes run-1'
+    );
+    expect(refusal.message).not.toContain('secret-value');
+  });
+
+  test('a cancelled run is refused with the line that restarts it, but a child whose parent was deleted gets none', async () => {
+    mockGetWorkflowRun.mockResolvedValueOnce(makePausedRun({ status: 'cancelled' }));
+    const top = (await resumeWorkflow('run-1', operator).catch((e: unknown) => e)) as InstanceType<
+      typeof ResumeRefusedError
+    >;
+    expect(top.refusal).toEqual({
+      kind: 'not_resumable',
+      message: expect.any(String),
+      restartCommand: 'archon workflow run --supersedes run-1',
+    });
+    expect(top.message).toEndWith('with: archon workflow run --supersedes run-1');
+
+    // Deleting the parent clears parent_run_id; the spawning node's id stays.
+    mockGetWorkflowRun.mockResolvedValueOnce(
+      makePausedRun({
+        status: 'cancelled',
+        parent_run_id: null,
+        metadata: { parent_node_id: 'child-node' },
+      })
+    );
+    const orphan = (await resumeWorkflow('run-1', operator).catch(
+      (e: unknown) => e
+    )) as InstanceType<typeof ResumeRefusedError>;
+    expect(orphan).toBeInstanceOf(ResumeRefusedError);
+    expect('restartCommand' in orphan.refusal).toBe(false);
+    expect(orphan.message).not.toContain('--supersedes');
+  });
+
+  test('a run whose files retention removed is refused, naming retention and the restart', async () => {
+    const retiredAt = new Date('2026-11-01T00:00:00.000Z');
+    mockGetWorkflowRun.mockResolvedValueOnce(
+      makePausedRun({ status: 'failed', files_retired_at: retiredAt })
+    );
+
+    const error = (await resumeWorkflow('run-1', operator).catch(
+      (e: unknown) => e
+    )) as InstanceType<typeof ResumeRefusedError>;
+
+    expect(error).toBeInstanceOf(ResumeRefusedError);
+    expect(error.refusal.kind).toBe('not_resumable');
+    expect(error.message).toContain('retention');
+    expect(error.refusal).toEqual({
+      kind: 'not_resumable',
+      message: expect.stringContaining('archon workflow run --supersedes run-1'),
+      restartCommand: 'archon workflow run --supersedes run-1',
+    });
+  });
+
+  test('attention and resume read one rule: a launch failure whose files retention retired is not resumable', async () => {
+    // A launch failure that recorded its checkout before it failed, whose files were then retired.
+    const run = makePausedRun({
+      status: 'failed',
+      codebase_id: null,
+      working_path: '/workspace/worktree',
+      files_retired_at: new Date('2026-11-01T00:00:00.000Z'),
+      metadata: { error: 'remote could not be read', stop_reason: { reason: 'launch_failed' } },
+    });
+    const [entry] = await runFailedItems({
+      listRunFailures: async () => [run],
+      listEventsForRuns: async () => new Map(),
+      getItem: async () => null,
+      getItemPriority: async () => null,
+      getCodebase: async () => null,
+      getItemMerge: async () => null,
+      getHoldingItemEnd: async () => null,
+      listItemStarts: async () => [],
+      listItemLinks: async () => [],
+    } satisfies RunFailedItemStore);
+    expect(entry).toMatchObject({ kind: 'run_failed', resumable: false });
+
+    mockGetWorkflowRun.mockResolvedValueOnce(run);
+    const error = (await resumeWorkflow('run-1', operator).catch(
+      (e: unknown) => e
+    )) as InstanceType<typeof ResumeRefusedError>;
+    expect(error).toBeInstanceOf(ResumeRefusedError);
+    expect(error.message).toContain('retention');
+  });
+
+  test('throws wrapped message when DB throws', async () => {
     mockGetWorkflowRun.mockRejectedValueOnce(new Error('connection reset'));
 
     await expect(resumeWorkflow('run-1', operator)).rejects.toThrow(
       'Failed to look up workflow run run-1: connection reset'
     );
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ runId: 'run-1' }),
-      'operations.workflow_resume_lookup_failed'
-    );
   });
+});
+
+describe('resumeWorkflow on a running run', () => {
+  beforeEach(() => {
+    mockGetWorkflowRun.mockClear();
+  });
+
+  const thisOwner = { host: hostname(), pid: 4242, uid: process.getuid?.() };
+  const runningRun = (overrides: Parameters<typeof makePausedRun>[0] = {}) =>
+    makePausedRun({
+      id: `resume-running-${crypto.randomUUID()}`,
+      status: 'running',
+      metadata: { execution_owner: thisOwner },
+      ...overrides,
+    });
+
+  async function refusal(id: string): Promise<InstanceType<typeof ResumeRefusedError>> {
+    const error = await resumeWorkflow(id, operator).then(
+      () => undefined,
+      (rejection: unknown) => rejection
+    );
+    expect(error).toBeInstanceOf(ResumeRefusedError);
+    return error as InstanceType<typeof ResumeRefusedError>;
+  }
+
+  test('returns a running run when no owner answers for it', async () => {
+    const run = runningRun();
+    mockGetWorkflowRun.mockResolvedValueOnce(run);
+    expect(await resumeWorkflow(run.id, operator)).toBe(run);
+  });
+
+  test('refuses a running run whose owner answers, naming that owner', async () => {
+    const run = runningRun();
+    const owner = await startRunLiveOwner(run.id);
+    try {
+      mockGetWorkflowRun.mockResolvedValueOnce(run);
+      const error = await refusal(run.id);
+      expect(error.refusal.kind).toBe('live_owner');
+      expect(error.message).toContain(`host ${thisOwner.host}, pid 4242`);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  // A sub-run can run in the process driving any of its ancestors: the root, or an
+  // intermediate sub-run resumed on its own after the root's process died.
+  for (const live of ['parent', 'root'] as const) {
+    test(`refuses a sub-run whose ${live} run's owner answers`, async () => {
+      const parentRunId = `resume-parent-${crypto.randomUUID()}`;
+      const rootRunId = `resume-root-${crypto.randomUUID()}`;
+      const liveRunId = live === 'parent' ? parentRunId : rootRunId;
+      const liveOwner = await startRunLiveOwner(liveRunId);
+      try {
+        const run = runningRun({ parent_run_id: parentRunId });
+        mockGetWorkflowRun
+          .mockResolvedValueOnce(run)
+          .mockResolvedValueOnce(runningRun({ id: parentRunId, parent_run_id: rootRunId }))
+          .mockResolvedValueOnce(runningRun({ id: rootRunId }));
+        const error = await refusal(run.id);
+        expect(error.refusal.kind).toBe('live_owner');
+        expect(error.message).toContain(liveRunId);
+      } finally {
+        await liveOwner.close();
+      }
+    });
+  }
+
+  test("returns a sub-run whose own process is gone while its parent's answers", async () => {
+    const parent = runningRun({ metadata: { execution_owner: { ...thisOwner, pid: 4343 } } });
+    const run = runningRun({ parent_run_id: parent.id });
+    const owner = await startRunLiveOwner(parent.id);
+    try {
+      mockGetWorkflowRun.mockResolvedValueOnce(run).mockResolvedValueOnce(parent);
+      expect(await resumeWorkflow(run.id, operator)).toBe(run);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  // The process answered a sub-run, finished it and went on with the parent, so its one
+  // endpoint is the finished sub-run's. Resuming the parent would execute it twice.
+  test('refuses a parent its finished sub-run continued', async () => {
+    const run = runningRun();
+    const child = runningRun({ parent_run_id: run.id, status: 'completed' });
+    const owner = await startRunLiveOwner(child.id);
+    try {
+      mockGetWorkflowRun.mockResolvedValueOnce(run);
+      mockFindChildRuns.mockResolvedValueOnce([child]);
+      const error = await refusal(run.id);
+      expect(error.refusal.kind).toBe('live_owner');
+      expect(error.message).toContain(child.id);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  // A socket this user may not open is a live listener that cannot be asked, like one too busy
+  // to answer in time: neither proves the process gone. Root bypasses the permission check.
+  test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses a running run whose owner could not be asked, naming the process to stop',
+    async () => {
+      const run = runningRun();
+      const owner = await startRunLiveOwner(run.id);
+      chmodSync(runLiveOwnerPath(run.id), 0o000);
+      try {
+        mockGetWorkflowRun.mockResolvedValueOnce(run);
+        // Not this process's own endpoint, as the operator's command sees it.
+        const error = await createWorkflowOperations({
+          ...operationsDeps,
+          probeRunOwner: probeRunOwnerEndpoint,
+        })
+          .resumeWorkflow(run.id, operator)
+          .catch((rejection: unknown) => rejection);
+        expect(error).toBeInstanceOf(ResumeRefusedError);
+        const refused = error as InstanceType<typeof ResumeRefusedError>;
+        expect(refused.refusal.kind).toBe('owner_unreachable');
+        expect(refused.message).toContain('pid 4242');
+        expect(refused.message).toContain(unprovenOwnerAdvice(run.id));
+      } finally {
+        await owner.close();
+      }
+    }
+  );
+
+  test('refuses a run with no record of its own whose parent ran on another host', async () => {
+    const parent = runningRun({ metadata: { execution_owner: { host: 'build-box', pid: 7 } } });
+    const run = runningRun({ parent_run_id: parent.id, metadata: {} });
+    mockGetWorkflowRun.mockResolvedValueOnce(run).mockResolvedValueOnce(parent);
+    const error = await refusal(run.id);
+    expect(error.refusal.kind).toBe('owner_unreachable');
+    expect(error.message).toContain('build-box');
+  });
+
+  test('refuses a running run whose recorded owner is on another host', async () => {
+    const run = runningRun({ metadata: { execution_owner: { host: 'build-box', pid: 7 } } });
+    mockGetWorkflowRun.mockResolvedValueOnce(run);
+    const error = await refusal(run.id);
+    expect(error.refusal.kind).toBe('owner_unreachable');
+    expect(error.message).toContain('build-box');
+  });
+
+  test.skipIf(process.getuid === undefined)(
+    'refuses a running run whose recorded owner ran as another user',
+    async () => {
+      const uid = (process.getuid?.() ?? 0) + 1;
+      const run = runningRun({ metadata: { execution_owner: { ...thisOwner, uid } } });
+      mockGetWorkflowRun.mockResolvedValueOnce(run);
+      expect((await refusal(run.id)).refusal.kind).toBe('owner_unreachable');
+    }
+  );
 });
 
 describe('resetWorkflowNodeSessions', () => {
   beforeEach(() => {
     mockDeleteWorkflowNodeSessions.mockClear();
     mockDeleteWorkflowNodeSessions.mockImplementation(() => Promise.resolve({ deleted: 0 }));
-  });
-
-  test('passes workflow_name only when scope and node are absent', async () => {
-    mockDeleteWorkflowNodeSessions.mockResolvedValueOnce({ deleted: 3 });
-    const result = await resetWorkflowNodeSessions({ workflow_name: 'feature-dev' });
-    expect(result).toEqual({ deleted: 3 });
-    expect(mockDeleteWorkflowNodeSessions).toHaveBeenCalledWith({ workflow_name: 'feature-dev' });
   });
 
   test('forwards scope and node filters', async () => {

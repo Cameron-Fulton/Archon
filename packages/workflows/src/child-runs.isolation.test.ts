@@ -8,12 +8,16 @@ import {
 } from './child-runs/test-utils';
 import { InMemoryStore } from './child-runs/test-store';
 import { providerRegistry } from '@archon/providers';
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { mkdir, writeFile, rm, cp } from 'fs/promises';
+import { existsSync } from 'fs';
+import * as git from '@archon/git';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { executeWorkflow } from './executor';
+import * as forgeAccess from './run-forge-access';
+import type { ForgeCheckRequest } from './run-forge-access';
 import { hydrateResumableRun } from './run-resume';
 import { discoverWorkflows } from './workflow-discovery';
 import type { WorkflowDeps } from './deps';
@@ -118,6 +122,58 @@ nodes:
     expect(child?.status).toBe('completed');
     expect(child?.working_path).toBe(childCwd);
     expect(child?.working_path).not.toBe(cwd);
+  });
+
+  it("an isolated child holds its worktree alone, so its guarded node's scratch is moved (#6750)", async () => {
+    await writeWorkflow(
+      'child-scratch',
+      `
+name: child-scratch
+description: child whose read-only node leaves scratch
+nodes:
+  - id: verdict
+    bash: touch stray.txt
+    mutates_checkout: false
+`
+    );
+    await writeWorkflow(
+      'parent-scratch',
+      `
+name: parent-scratch
+description: parent that isolates its child
+nodes:
+  - id: sub
+    workflow: child-scratch
+    input: "x"
+    isolation: worktree
+`
+    );
+    const childCwd = join(cwd, 'child-worktree-0');
+    await mkdir(childCwd, { recursive: true });
+    await git.execFileAsync('git', ['init', '-q'], { cwd: childCwd });
+    await git.execFileAsync(
+      'git',
+      ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init', '--allow-empty'],
+      { cwd: childCwd }
+    );
+    const store = new InMemoryStore();
+    const { resolver } = makeFakeResolver(childCwd);
+
+    const result = await executeWorkflow(
+      makeDeps(store),
+      makePlatform(),
+      'conv-plat',
+      cwd,
+      await discover('parent-scratch'),
+      'goal',
+      { conversationId: 'conv-db' },
+      { resolveChildIsolation: resolver }
+    );
+
+    expect(result.success).toBe(true);
+    const child = [...store.runs.values()].find(r => r.workflow_name === 'child-scratch');
+    expect(child?.status).toBe('completed');
+    expect(existsSync(join(childCwd, 'stray.txt'))).toBe(false);
   });
 
   it("isolation: 'worktree' with NO resolver injected fails the node fast (no shared-checkout fallback)", async () => {
@@ -963,5 +1019,98 @@ nodes:
     ]);
     const completedParent = await store.getWorkflowRun(parentRun!.id);
     expect(readRunDispatchMetadata(completedParent?.metadata)?.source).toBe('bundled');
+  });
+});
+
+describe('an isolated sub-run whose pack names its repository by settings', () => {
+  let cwd: string;
+  const saved = {
+    archonHome: process.env.ARCHON_HOME,
+    cliCommand: process.env.ARCHON_CLI_COMMAND,
+  };
+
+  function restore(name: 'ARCHON_HOME' | 'ARCHON_CLI_COMMAND', value: string | undefined): void {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+
+  async function nameRepository(checkout: string, repoPath: string): Promise<void> {
+    await mkdir(join(checkout, '.archon', 'packs'), { recursive: true });
+    await writeFile(
+      join(checkout, '.archon', 'packs', 'factory.yaml'),
+      `settings:\n  repo_host: github.com\n  repo_path: ${repoPath}\n`
+    );
+  }
+
+  beforeEach(async () => {
+    cwd = join(tmpdir(), `subrun-forge-repo-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const pack = join(cwd, '.archon', 'workflows', 'factory');
+    await mkdir(join(pack, '.pack'), { recursive: true });
+    await mkdir(join(pack, 'deliver'), { recursive: true });
+    await writeFile(
+      join(pack, '.pack', 'pack.yaml'),
+      'inputs:\n  repo_host: {}\n  repo_path: {}\n' +
+        'forge:\n  operations: [pr.view]\n  repository: { host: repo_host, path: repo_path }\n'
+    );
+    await writeFile(
+      join(pack, 'deliver', 'deliver.yaml'),
+      'name: deliver\ndescription: d\nnodes:\n  - id: work\n    bash: echo ok\n'
+    );
+    await writeFile(
+      join(cwd, '.archon', 'workflows', 'parent.yaml'),
+      'name: parent\ndescription: d\nnodes:\n  - id: sub\n    workflow: deliver\n    isolation: worktree\n'
+    );
+    process.env.ARCHON_HOME = join(cwd, 'home');
+    process.env.ARCHON_CLI_COMMAND = JSON.stringify(['/opt/archon/bin/archon']);
+  });
+
+  afterEach(async () => {
+    await removeTempTree(cwd);
+    restore('ARCHON_HOME', saved.archonHome);
+    restore('ARCHON_CLI_COMMAND', saved.cliCommand);
+  });
+
+  it('runs against the repository the forge check judged, not the one its worktree names', async () => {
+    await nameRepository(cwd, 'o/project');
+    const childCwd = join(cwd, 'child-worktree-0');
+    await nameRepository(childCwd, 'o/worktree');
+    const checked: ForgeCheckRequest[] = [];
+    const realAssert = forgeAccess.assertRunForgeAccess;
+    const spy = spyOn(forgeAccess, 'assertRunForgeAccess').mockImplementation(
+      (deps, workflow, prepared, site) =>
+        realAssert(deps, workflow, prepared, site, async request => {
+          checked.push(request);
+          return undefined;
+        })
+    );
+    try {
+      const { workflows } = await discoverWorkflows(cwd, {
+        providers: providerRegistry,
+        loadDefaults: false,
+      });
+      const parent = workflows.find(w => w.workflow.name === 'parent')?.workflow;
+      if (!parent) throw new Error('parent not discovered');
+      const store = new InMemoryStore();
+      const result = await executeWorkflow(
+        makeDeps(store),
+        makePlatform(),
+        'conv',
+        cwd,
+        parent,
+        'goal',
+        { conversationId: 'conv-db' },
+        { resolveChildIsolation: makeFakeResolver(childCwd).resolver }
+      );
+
+      expect(result.success).toBe(true);
+      expect(checked).toEqual([
+        { repo: { host: 'github.com', path: 'o/project' }, operations: ['pr.view'] },
+      ]);
+      const child = [...store.runs.values()].find(r => r.workflow_name === 'deliver');
+      expect(child?.working_path).toBe(childCwd);
+      expect(child?.metadata?.inputs).toEqual({ repo_host: 'github.com', repo_path: 'o/project' });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

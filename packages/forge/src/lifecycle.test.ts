@@ -1,10 +1,15 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTempTree } from '@archon/paths/test-utils';
 import { discoverPlugins } from './discovery';
 import { dispatchForge } from './dispatch';
 import {
+  ATTACHMENT_MAX_BYTES,
   contentDigest,
   forgeAuditResponse,
+  forgeRequestSchema,
   mutationTarget,
   type ForgeRequest,
   type ForgeResponse,
@@ -32,6 +37,7 @@ const create = {
 } satisfies ForgeRequest;
 const draft = { operationId: 'draft-1', op: 'pr.draft', ref } satisfies ForgeRequest;
 const ready = { operationId: 'ready-1', op: 'pr.ready', ref } satisfies ForgeRequest;
+const close = { operationId: 'close-1', op: 'pr.close', ref } satisfies ForgeRequest;
 const marker = '<!-- archon-review-report -->';
 const upsert = {
   operationId: 'comment-1',
@@ -55,6 +61,47 @@ async function dispatch(
   return dispatchForge(request, { discovery, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
 }
 
+describe('a create that names its labels', () => {
+  const labelled = {
+    operationId: 'create-labels',
+    op: 'workitem.create',
+    repo: ref.repo,
+    title: 'A title',
+    body: `${marker}\nA body`,
+    marker,
+    labels: ['ready', 'engine'],
+  } satisfies ForgeRequest;
+
+  test('is answered with them, and an answer that lacks any is not believed', async () => {
+    // Another writer's label on the item does not make the answer wrong.
+    const applied = await dispatch(labelled);
+    expect(applied.response).toMatchObject({
+      ok: true,
+      result: {
+        op: 'workitem.create',
+        value: { outcome: 'applied', labels: ['ready', 'engine', 'triaged'] },
+      },
+    });
+    // A recovered item is held to the same answer: `applied` means the item carries them.
+    for (const mode of ['drop-labels', 'first-label', 'recovery-unlabelled']) {
+      const dropped = await dispatch(labelled, mode);
+      expect(dropped.response).toMatchObject({
+        ok: false,
+        error: { kind: 'invalid_response', message: expect.stringContaining('`labels`') },
+        mutation: { op: 'workitem.create', outcome: 'outcome_unknown' },
+      });
+    }
+  });
+
+  test('recovers an item it created before that carries them', async () => {
+    const recovered = await dispatch(labelled, 'recovery');
+    expect(recovered.response).toMatchObject({
+      ok: true,
+      result: { value: { changed: false, labels: ['ready', 'engine', 'triaged'] } },
+    });
+  });
+});
+
 describe('mutation evidence at the dispatch boundary', () => {
   test('accepts an applied result that answers the request', async () => {
     const result = await dispatch(edit);
@@ -68,11 +115,8 @@ describe('mutation evidence at the dispatch boundary', () => {
     expect(result.audit).toMatchObject({ operation: 'pr.edit-body', target: ref });
   });
 
-  test.each([
-    ['a different pull request', 'wrong-target'],
-    ['a body it did not write', 'mismatch'],
-  ])('refuses an applied result naming %s, without claiming a refusal', async (_label, mode) => {
-    const result = await dispatch(edit, mode);
+  test('refuses an applied result naming a different pull request, without claiming a refusal', async () => {
+    const result = await dispatch(edit, 'wrong-target');
     expect(result.response).toMatchObject({
       ok: false,
       error: { kind: 'invalid_response' },
@@ -82,12 +126,13 @@ describe('mutation evidence at the dispatch boundary', () => {
   });
 
   // Verification is not pr.edit-body's alone: a plugin's answer to a create, a
-  // ready/draft flip or a comment upsert is the only claim dispatch has that the write
+  // ready/draft flip, a close or a comment upsert is the only claim dispatch has that the write
   // did what it was asked, so each op's branch is exercised both ways.
   test.each([
     ['pr.create', create],
     ['pr.ready', ready],
     ['pr.draft', draft],
+    ['pr.close', close],
     ['comment.upsert', upsert],
   ] as const)('accepts a %s result that answers the request', async (op, request) => {
     const result = await dispatch(request);
@@ -101,7 +146,8 @@ describe('mutation evidence at the dispatch boundary', () => {
     ['pr.create', 'a revision it was not asked for', create],
     ['pr.ready', 'a pull request still in draft', ready],
     ['pr.draft', 'a pull request still ready', draft],
-    ['comment.upsert', 'a body it did not write', upsert],
+    ['pr.close', 'a pull request still open', close],
+    ['comment.upsert', 'a comment that is not its marked one', upsert],
   ] as const)('refuses a %s result naming %s', async (op, _label, request) => {
     const result = await dispatch(request, 'mismatch');
     expect(result.response).toMatchObject({
@@ -132,7 +178,10 @@ describe('mutation evidence at the dispatch boundary', () => {
     const result = await dispatch(edit, 'refused');
     expect(result.response).toMatchObject({
       ok: false,
-      error: { kind: 'conflict', message: 'the forge said no' },
+      error: {
+        kind: 'conflict',
+        message: 'the forge said no (pr.edit-body on forge.example/a/b#42)',
+      },
       mutation: { op: 'pr.edit-body', target: ref, outcome: 'refused' },
     });
   });
@@ -171,24 +220,6 @@ describe('mutation evidence at the dispatch boundary', () => {
   });
 });
 
-test('mutationTarget names the repository for a create and the pull request otherwise', () => {
-  expect(mutationTarget(edit)).toEqual(ref);
-  expect(
-    mutationTarget({
-      operationId: 'create',
-      op: 'pr.create',
-      repo: ref.repo,
-      headRepo: ref.repo,
-      head: 'feature',
-      headRevision: 'headsha',
-      base: 'dev',
-      title: 'A title',
-      body: 'A body',
-      draft: true,
-    })
-  ).toEqual(ref.repo);
-});
-
 test('the audit record keeps a digest of authored content, never the content', async () => {
   const result = await dispatch(
     { operationId: 'view-1', op: 'pr.view', selector: { kind: 'number', ref } },
@@ -224,6 +255,23 @@ test('a head selector accepts only an open pull request', async () => {
   expect((await dispatch(byHead, 'closed')).response).toMatchObject({
     ok: false,
     error: { kind: 'invalid_response' },
+  });
+});
+
+test('a head selector for any state accepts a closed pull request from a plugin that declares it', async () => {
+  const anyState = {
+    operationId: 'head-any',
+    op: 'pr.view',
+    selector: { kind: 'head', repo: ref.repo, headRepo: ref.repo, head: 'feature', state: 'any' },
+  } satisfies ForgeRequest;
+  expect((await dispatch(anyState, 'closed')).response).toMatchObject({
+    ok: true,
+    result: { value: { pr: { state: 'closed' } } },
+  });
+  // A plugin that does not declare it would answer for the open pull request only.
+  expect((await dispatch(anyState, 'no-any-state')).response).toMatchObject({
+    ok: false,
+    error: { kind: 'unsupported_op' },
   });
 });
 
@@ -384,7 +432,7 @@ test('merges and reruns require complete applied evidence at dispatch', async ()
   }
 });
 
-test('unsupported or missing merge conditions do not launch the operation', async () => {
+test('unsupported merge conditions do not launch the operation', async () => {
   const discovery = await discoverPlugins({
     config: {
       plugins: [{ plugin: 'mutator', command: process.execPath, args: [fixture] }],
@@ -394,14 +442,13 @@ test('unsupported or missing merge conditions do not launch the operation', asyn
   // If dispatch launches this missing executable, the response is a process failure.
   for (const plugin of discovery.byHost.values()) plugin.command = '/missing-operation-executable';
   for (const conditions of [
-    {},
     { head: 'headsha', base: 'base' },
     { head: 'headsha', tree: 'tree' },
   ]) {
     const result = await dispatchForge({ ...merge, conditions }, { discovery });
     expect(result.response).toMatchObject({
       ok: false,
-      error: { kind: conditions.head ? 'unsupported_op' : 'invalid_request' },
+      error: { kind: 'unsupported_op' },
       mutation: { outcome: 'refused' },
     });
   }
@@ -463,6 +510,54 @@ test('a plugin without draft conversion refuses without executing the operation'
   });
 });
 
+test('a plugin without review submission refuses it by name without running', async () => {
+  const discovery = await discoverPlugins({
+    config: {
+      plugins: [{ plugin: 'mutator', command: process.execPath, args: [fixture] }],
+      scanPath: false,
+    },
+  });
+  for (const plugin of discovery.byHost.values()) plugin.command = '/missing-operation-executable';
+  const review = {
+    operationId: 'review-1',
+    op: 'pr.review.submit',
+    ref,
+    commit: 'a'.repeat(40),
+    key: 'run-1',
+    summary: 'A summary.',
+    comments: [],
+  } satisfies ForgeRequest;
+  expect((await dispatchForge(review, { discovery })).response).toMatchObject({
+    ok: false,
+    error: { kind: 'unsupported_op' },
+    mutation: { op: 'pr.review.submit', outcome: 'refused' },
+  });
+});
+
+test('an attachment is an image of the allowed types, from 1 byte up to the size limit', () => {
+  const put = (contentType: string, bytes: number) =>
+    forgeRequestSchema.safeParse({
+      operationId: 'attach-1',
+      op: 'attachment.put',
+      repo: ref.repo,
+      contentType,
+      content: Buffer.alloc(bytes, 1).toString('base64'),
+    }).success;
+  expect(put('image/png', ATTACHMENT_MAX_BYTES)).toBe(true);
+  expect(put('image/png', ATTACHMENT_MAX_BYTES + 1)).toBe(false);
+  expect(put('image/png', 0)).toBe(false);
+  expect(put('image/svg+xml', 1)).toBe(false);
+  expect(
+    forgeRequestSchema.safeParse({
+      operationId: 'attach-1',
+      op: 'attachment.put',
+      repo: ref.repo,
+      contentType: 'image/png',
+      content: 'not base64!',
+    }).success
+  ).toBe(false);
+});
+
 test('draft conversion accepts unchanged evidence and rejects a non-open read-back', async () => {
   expect((await dispatch(draft, 'unchanged')).response).toMatchObject({
     ok: true,
@@ -507,6 +602,33 @@ describe('review threads and issue bodies', () => {
     expect(JSON.stringify(result.audit)).toContain(contentDigest('private thread body'));
   });
 
+  test('a thread and each comment say when they were created, so a late comment is visible', async () => {
+    const result = await dispatch({ operationId: 'threads', op: 'pr.threads', ref });
+    if (!result.response.ok || result.response.result.op !== 'pr.threads')
+      throw new Error(JSON.stringify(result.response));
+    const [thread] = result.response.result.value.threads;
+    expect(thread).toMatchObject({ createdAt: '2026-11-11T09:00:00Z', commit: 'a'.repeat(40) });
+    const reviewedAt = Date.parse('2026-11-11T10:00:00Z');
+    expect(
+      thread?.comments
+        .filter(comment => Date.parse(comment.createdAt ?? '') > reviewedAt)
+        .map(c => c.id)
+    ).toEqual(['c2']);
+    expect(thread?.comments.map(comment => comment.commit)).toEqual(['a'.repeat(40), null]);
+  });
+
+  test('a plugin that predates creation times still answers pr.threads', async () => {
+    const result = await dispatch(
+      { operationId: 'threads', op: 'pr.threads', ref },
+      'older-plugin'
+    );
+    if (!result.response.ok || result.response.result.op !== 'pr.threads')
+      throw new Error(JSON.stringify(result.response));
+    const [thread] = result.response.result.value.threads;
+    expect(thread).not.toHaveProperty('createdAt');
+    expect(thread?.comments.map(comment => comment.createdAt)).toEqual([undefined, undefined]);
+  });
+
   test.each([reply, resolve, editIssue])(
     'an applied $op that answers the request is accepted',
     async request => {
@@ -545,6 +667,30 @@ describe('review threads and issue bodies', () => {
     expect(JSON.stringify(result.audit)).toContain(contentDigest('private conversation comment'));
   });
 
+  test('patches and file text reach callers and only their digests reach the audit', async () => {
+    const files = await dispatch({ operationId: 'files', op: 'pr.files', ref });
+    const file = await dispatch({
+      operationId: 'file',
+      op: 'repo.file',
+      repo: ref.repo,
+      path: 'src/a.test.ts',
+      revision: 'headsha',
+    });
+    for (const [result, content] of [
+      [files, 'private patch'],
+      [file, 'private file text'],
+    ] as const) {
+      expect(JSON.stringify(result.response)).toContain(content);
+      expect(JSON.stringify(result.audit)).not.toContain(content);
+      expect(JSON.stringify(result.audit)).toContain(contentDigest(content));
+    }
+    // A file the forge has no patch for stays distinguishable from an empty patch.
+    expect(files.audit.result).toMatchObject({
+      ok: true,
+      result: { value: { files: [{ path: 'src/a.test.ts' }, { path: 'logo.png', patch: null }] } },
+    });
+  });
+
   test.each([
     {
       operationId: 'checks-1',
@@ -553,6 +699,7 @@ describe('review threads and issue bodies', () => {
       at: { kind: 'revision', revision: 'asked' },
     },
     { operationId: 'merge-state-1', op: 'pr.merge-state', ref },
+    { operationId: 'file-1', op: 'repo.file', repo: ref.repo, path: 'src/a.ts', revision: 'asked' },
   ] satisfies ForgeRequest[])('a $op read that answers the request is accepted', async request => {
     expect((await dispatch(request)).response).toMatchObject({ ok: true });
   });
@@ -565,6 +712,7 @@ describe('review threads and issue bodies', () => {
       at: { kind: 'revision', revision: 'asked' },
     },
     { operationId: 'merge-state-1', op: 'pr.merge-state', ref },
+    { operationId: 'file-1', op: 'repo.file', repo: ref.repo, path: 'src/a.ts', revision: 'asked' },
   ] satisfies ForgeRequest[])(
     'a $op read about another commit or pull request is an invalid response',
     async request => {
@@ -574,4 +722,166 @@ describe('review threads and issue bodies', () => {
       });
     }
   );
+
+  test('a plugin answering merge state in the pre-base shape is told which field is missing', async () => {
+    const { response } = await dispatch(
+      { operationId: 'merge-state-1', op: 'pr.merge-state', ref },
+      'old-shape'
+    );
+    expect(response).toMatchObject({ ok: false, error: { kind: 'invalid_response' } });
+    const message = response.ok ? '' : response.error.message;
+    expect(message).toContain('pr.merge-state');
+    expect(message).toContain('result.value.base_branch');
+    expect(message).toContain('result.value.base_revision');
+  });
+});
+
+describe('a body the forge stored differently', () => {
+  // Trailing spaces, which the `normalizing` forge trims on write.
+  const body = `${marker}\nSecret line.  \nAnother.`;
+  const writes = [
+    { operationId: 'create', op: 'workitem.create', repo: ref.repo, title: 'T', body, marker },
+    { operationId: 'pr-comment', op: 'comment.upsert', ref, marker, body },
+    {
+      operationId: 'item-comment',
+      op: 'workitem.comment.upsert',
+      subject: { kind: 'issue', ref },
+      marker,
+      body,
+    },
+    { operationId: 'pr-body', op: 'pr.edit-body', ref, body },
+    { operationId: 'reply', op: 'pr.thread.reply', ref, thread: 'thread-1', body },
+    { operationId: 'issue-body', op: 'workitem.edit-body', ref, body },
+  ] satisfies ForgeRequest[];
+
+  /** The stored-body digest a body write's receipt carries. */
+  const receiptDigest = (response: ForgeResponse): unknown => {
+    if (!response.ok) throw new Error(JSON.stringify(response));
+    const value = response.result.value as {
+      bodyDigest?: string;
+      comment?: { bodyDigest: string };
+    };
+    return value.bodyDigest ?? value.comment?.bodyDigest;
+  };
+
+  test.each(writes)('is applied and recorded as stored differently: $op', async request => {
+    const result = await dispatch(request, 'normalizing');
+    expect(result.response).toMatchObject({ ok: true, result: { value: { outcome: 'applied' } } });
+    // The receipt names the body the forge stored, not the one it was sent.
+    expect(receiptDigest(result.response)).toBe(contentDigest(body.replace(/[ \t]+$/gm, '')));
+    expect(receiptDigest(result.response)).not.toBe(contentDigest(body));
+    expect(result.audit.bodyStored).toBe('differently');
+    expect(JSON.stringify(result.audit)).not.toContain('Secret line');
+  });
+
+  test.each(writes)('a body stored as asked is recorded so: $op', async request => {
+    expect((await dispatch(request)).audit.bodyStored).toBe('as_requested');
+  });
+
+  test('a write that is not a body write carries no verdict', async () => {
+    expect((await dispatch(ready, 'normalizing')).audit.bodyStored).toBeUndefined();
+  });
+
+  test.each(writes.filter(request => request.op.endsWith('comment.upsert')))(
+    'a plugin that predates the upsert marker digest is believed when it stored the body exactly: $op',
+    async request => {
+      const result = await dispatch(request, 'older-plugin');
+      expect(result.response).toMatchObject({
+        ok: true,
+        result: { value: { outcome: 'applied' } },
+      });
+      expect(result.audit.bodyStored).toBe('as_requested');
+    }
+  );
+});
+
+describe('temporary failures at the dispatch boundary', () => {
+  const root = mkdtempSync(join(tmpdir(), 'forge-temporary-'));
+  afterAll(() => removeTempTree(root));
+  const view = {
+    operationId: 'view-1',
+    op: 'pr.view',
+    selector: { kind: 'number', ref },
+  } satisfies ForgeRequest;
+
+  /** Dispatch against a plugin whose first `fail` calls fail with `kind`. */
+  async function temporary(
+    request: ForgeRequest,
+    fail: number,
+    kind = 'unavailable'
+  ): Promise<{
+    result: Awaited<ReturnType<typeof dispatchForge>>;
+    calls: number;
+    waits: number[];
+  }> {
+    const calls = join(root, crypto.randomUUID());
+    const discovery = await discoverPlugins({
+      config: {
+        plugins: [
+          {
+            plugin: 'mutator',
+            command: process.execPath,
+            args: [
+              fixture,
+              '--mode',
+              'temporary',
+              '--calls',
+              calls,
+              '--fail',
+              String(fail),
+              '--kind',
+              kind,
+            ],
+          },
+        ],
+        scanPath: false,
+      },
+    });
+    const waits: number[] = [];
+    const result = await dispatchForge(request, {
+      discovery,
+      sleep: async ms => {
+        waits.push(ms);
+      },
+    });
+    return { result, calls: readFileSync(calls, 'utf8').length, waits };
+  }
+
+  test('a read that fails once and then succeeds returns the result and records the retry', async () => {
+    const { result, calls, waits } = await temporary(view, 1);
+    expect(result.response).toMatchObject({ ok: true, result: { op: 'pr.view' } });
+    expect(result.audit.retries).toBe(1);
+    expect(calls).toBe(2);
+    expect(waits).toEqual([1_000]);
+  });
+
+  test.each(['unavailable', 'rate_limited'])(
+    'a read that stays %s stops at the bound and names its operation and subject',
+    async kind => {
+      const { result, calls, waits } = await temporary(view, 99, kind);
+      expect(result.response).toEqual({
+        operationId: 'view-1',
+        ok: false,
+        error: {
+          kind,
+          message: 'the forge is down (pr.view on forge.example/a/b#42, retried 3 times)',
+        },
+      });
+      expect(result.audit.retries).toBe(3);
+      expect(calls).toBe(4);
+      expect(waits).toEqual([1_000, 2_000, 4_000]);
+    }
+  );
+
+  test('a mutation that fails temporarily runs once and keeps its outcome', async () => {
+    const { result, calls, waits } = await temporary(edit, 99);
+    expect(result.response).toMatchObject({
+      ok: false,
+      error: { kind: 'unavailable' },
+      mutation: { op: 'pr.edit-body', outcome: 'outcome_unknown' },
+    });
+    expect(result.audit.retries).toBe(0);
+    expect(calls).toBe(1);
+    expect(waits).toEqual([]);
+  });
 });

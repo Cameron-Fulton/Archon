@@ -29,18 +29,22 @@ export interface SetupConfig {
     piApiKey?: string;
     /** Canonical env var name for the chosen Pi backend, e.g. 'ANTHROPIC_API_KEY' */
     piApiKeyEnvVar?: string;
+    /** Every name Pi reads for that backend, primary first: a hand-set fallback overrides
+     *  Pi's own login too, so the credential check walks the whole list. */
+    piApiKeyEnvVars?: readonly string[];
+    /** True when the user chose Pi's own login (`pi /login`) over a key */
+    piLogin?: boolean;
     defaultAssistant: string | undefined;
     /** Gates the config.yaml write so an empty selection preserves the saved default. */
     defaultAssistantSelected?: boolean;
     /** Default CHAT model for the default assistant — written to
      *  ~/.archon/config.yaml as `assistants.<defaultAssistant>.model` (#1999).
-     *  Unset when the user keeps the SDK default (or the default is Pi, whose
-     *  model is collected in collectPiConfig). */
+     *  Unset when the user keeps the SDK default. For Pi it is the model
+     *  chosen in collectPiConfig. */
     defaultModel?: string;
   };
   platforms: PlatformSelection;
   github?: GitHubConfig;
-  telegram?: TelegramConfig;
   slack?: SlackConfig;
   botDisplayName: string;
 }
@@ -58,11 +62,6 @@ export type GitHubConfig = {
       privateKey: { source: 'path' | 'inline'; value: string };
     }
 );
-
-export interface TelegramConfig {
-  botToken: string;
-  allowedUserIds: string;
-}
 
 export interface SlackConfig {
   botToken: string;

@@ -8,14 +8,12 @@
 
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { GitHubAdapter } from '@archon/adapters';
-import type { GiteaAdapter } from '@archon/adapters/community/forge/gitea';
-import type { GitLabAdapter } from '@archon/adapters/community/forge/gitlab';
 import { createLogger } from '@archon/paths';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type {
   WebhookSourceOutcome,
   WebhookSourcePluginHost,
-} from '../services/webhook-source-plugins';
+} from '@archon/core/workflows/source-plugins';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -136,67 +134,6 @@ export function registerGithubWebhookRoute(app: OpenAPIHono, github: GithubWebho
   });
 }
 
-/** The slice of GiteaAdapter the webhook route depends on. */
-export type GiteaWebhookTarget = Pick<GiteaAdapter, 'handleWebhook'>;
-
-export function registerGiteaWebhookRoute(app: OpenAPIHono, gitea: GiteaWebhookTarget): void {
-  app.post('/webhooks/gitea', async c => {
-    const eventType = c.req.header('x-gitea-event');
-
-    try {
-      const signature = c.req.header('x-gitea-signature');
-      if (!signature) {
-        return c.json({ error: 'Missing signature header' }, 400);
-      }
-
-      const payload = await readBoundedBody(c.req.raw);
-      if (payload.kind === 'too_large') return c.json({ error: 'Payload too large' }, 413);
-      if (payload.kind === 'read_failed') throw payload.error;
-
-      // Process async (fire-and-forget for fast webhook response)
-      gitea.handleWebhook(payload.bytes, signature).catch((error: unknown) => {
-        getLog().error({ err: error, eventType }, 'gitea_webhook_processing_error');
-      });
-
-      return c.text('OK', 200);
-    } catch (error) {
-      getLog().error({ err: error, eventType }, 'gitea_webhook_endpoint_error');
-      return c.json({ error: 'Internal server error' }, 500);
-    }
-  });
-}
-
-/** The slice of GitLabAdapter the webhook route depends on. */
-export type GitlabWebhookTarget = Pick<GitLabAdapter, 'handleWebhook'>;
-
-export function registerGitlabWebhookRoute(app: OpenAPIHono, gitlab: GitlabWebhookTarget): void {
-  app.post('/webhooks/gitlab', async c => {
-    const eventType = c.req.header('x-gitlab-event');
-
-    try {
-      const token = c.req.header('x-gitlab-token');
-      if (!token) {
-        return c.json({ error: 'Missing token header' }, 400);
-      }
-
-      const payload = await readSignedBody(c.req.raw);
-      if (payload.kind === 'too_large') return c.json({ error: 'Payload too large' }, 413);
-      if (payload.kind === 'read_failed') throw payload.error;
-      if (payload.kind === 'invalid_utf8') return c.json({ error: 'Body is not UTF-8' }, 400);
-
-      // The adapter validates the token after this point; process async for a fast response.
-      gitlab.handleWebhook(payload.body, token).catch((error: unknown) => {
-        getLog().error({ err: error, eventType }, 'gitlab.webhook_processing_error');
-      });
-
-      return c.text('OK', 200);
-    } catch (error) {
-      getLog().error({ err: error, eventType }, 'gitlab.webhook_endpoint_error');
-      return c.json({ error: 'Internal server error' }, 500);
-    }
-  });
-}
-
 const sourceRejections: Record<
   Exclude<WebhookSourceOutcome, 'accepted'>,
   { status: ContentfulStatusCode; error: string }
@@ -208,7 +145,7 @@ const sourceRejections: Record<
 
 export function registerWebhookSourceRoutes(
   app: OpenAPIHono,
-  sources: WebhookSourcePluginHost,
+  sources: Pick<WebhookSourcePluginHost, 'hasSource' | 'receive'>,
   /** Called after a receipt commits, without awaiting, so execution never delays the ACK. */
   onReceiptAccepted?: () => void
 ): void {

@@ -56,7 +56,9 @@ export async function assertNodeSourceReadable(
 }
 
 export async function loadNodeCommandPrompt(
-  ctx: RunLayersContext,
+  ctx: Pick<RunLayersContext, 'cwd' | 'workflowSourceRoots' | 'configuredCommandFolder'> & {
+    deps: Pick<RunLayersContext['deps'], 'loadConfig'>;
+  },
   command: string,
   stepName: string
 ): Promise<Awaited<ReturnType<typeof loadCommandPrompt>>> {
@@ -70,26 +72,34 @@ export async function loadNodeCommandPrompt(
       ctx.workflowSourceRoots,
       verifiedFiles
     );
-    if (!result.success && isSourceReadFailure(result.cause, verifiedFiles)) {
-      // Packaged commands resolve by path, so ENOENT can also mean an authored command
-      // never existed. Only a file in the verified capture was lost on this host.
-      if (
-        result.reason === 'not_found' &&
-        !(
-          isSystemError(result.cause) &&
-          typeof result.cause.path === 'string' &&
-          verifiedFiles?.has(result.cause.path)
-        )
-      )
-        return result;
-      throw result.cause;
-    }
+    if (!result.success && isSourceReadFailure(result.cause, verifiedFiles)) throw result.cause;
     return result;
   } catch (error) {
     if (isSourceReadFailure(error, verifiedFiles))
       throw new RunSourceUnreadableError(stepName, error);
     throw error;
   }
+}
+
+/**
+ * Await thunks one at a time, collecting outcomes in `Promise.allSettled` shape so the
+ * caller's result handling is identical for the sequential and concurrent paths.
+ * `stopBefore` ends the walk before the next thunk, leaving it unstarted.
+ */
+export async function settleSequentially<T>(
+  thunks: readonly (() => Promise<T>)[],
+  stopBefore?: () => Promise<boolean>
+): Promise<PromiseSettledResult<T>[]> {
+  const settled: PromiseSettledResult<T>[] = [];
+  for (const thunk of thunks) {
+    if (settled.length > 0 && (await stopBefore?.())) break;
+    try {
+      settled.push({ status: 'fulfilled', value: await thunk() });
+    } catch (reason) {
+      settled.push({ status: 'rejected', reason });
+    }
+  }
+  return settled;
 }
 
 /** Preserve the rejection that determines run recovery after all claimed work settles. */

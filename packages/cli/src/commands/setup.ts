@@ -3,7 +3,7 @@
  *
  * Guides users through configuring:
  * - Selected maintained AI providers and their native authentication
- * - Platform connections (GitHub, Telegram, Slack — all skippable)
+ * - Platform connections (GitHub, Slack — all skippable)
  *
  * SQLite is the implicit default; no database prompt. PostgreSQL users set
  * DATABASE_URL by hand (documented separately).
@@ -36,6 +36,10 @@ import {
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import { type Document, isScalar, parseDocument, Scalar, YAMLMap } from 'yaml';
+import { parseConfigMapping } from '@archon/core/config/config-file';
+import { yamlTextReadsAs } from '@archon/core/config';
+import { updateGlobalConfig } from '@archon/core/config/config-loader';
+import { getArchonConfigPath } from '@archon/paths';
 import { copyArchonSkill } from './skill';
 import {
   SetupExit,
@@ -45,7 +49,7 @@ import {
   type SetupConfig,
   type SetupOptions,
 } from './setup-shared';
-import { writeHomePiModelConfig } from './setup-provider-auth';
+import { reconcilePiCredential } from './setup-pi-credential';
 import {
   checkExistingConfig,
   generateEnvContent,
@@ -58,12 +62,7 @@ import {
   collectGitHubConfig,
   reconcileGitHubAuth,
 } from './setup-github';
-import {
-  collectBotDisplayName,
-  collectPlatforms,
-  collectSlackConfig,
-  collectTelegramConfig,
-} from './setup-platforms';
+import { collectBotDisplayName, collectPlatforms, collectSlackConfig } from './setup-platforms';
 import { setupLaunchCommand, spawnTerminalWithSetup } from './setup-spawn';
 import {
   createPlatformSelection,
@@ -149,6 +148,11 @@ export async function setupCommand(options: SetupOptions): Promise<number> {
   }
 }
 
+/**
+ * The wizard in order: add providers and collect answers, settle credential conflicts,
+ * write the env file and config, then finish the project steps. Every credential conflict
+ * is settled before the env file is written, so cancelling one leaves that file unchanged.
+ */
 async function runSetup(options: SetupOptions): Promise<void> {
   if (options.spawn) {
     await openSetupTerminal(options);
@@ -167,6 +171,10 @@ async function runSetup(options: SetupOptions): Promise<void> {
   const mode = await selectSetupMode(existing, force);
   const s = spinner();
   const ai = await collectAIConfig(options);
+  const inheritedEnv = options.inheritedEnv ?? process.env;
+  // Right after the Pi answers, so a conflict is settled before the platform questions
+  // and cancelling here doesn't throw away the platform and bot-name answers.
+  const replaceKeys = await reconcilePiCredential(ai, target, inheritedEnv);
   let config: SetupConfig;
   if (mode === 'add') {
     config = await collectAdditionalConfig(ai, existing, force, s);
@@ -176,17 +184,10 @@ async function runSetup(options: SetupOptions): Promise<void> {
     await collectPlatformCredentials(config, platforms);
     config.botDisplayName = await collectBotDisplayName();
   }
-  const writeResult = await writeConfiguration(
-    config,
-    target,
-    options.inheritedEnv ?? process.env,
-    s
-  );
+  const writeResult = await writeConfiguration(config, target, inheritedEnv, replaceKeys, s);
 
-  writePiModelPreference(config.ai);
-  // The Pi writer must run first: it refuses to append once an assistants block
-  // exists, and writeInstallDefaults can materialize that block.
   await writeInstallDefaults(config.ai);
+  await writePiModelPreference(config.ai);
   if (config.ai.defaultAssistant !== undefined) await confirmModelTiers(config.ai.defaultAssistant);
   reportEnvWrite(writeResult);
 
@@ -312,9 +313,6 @@ async function collectPlatformCredentials(
     github: async () => {
       config.github = await collectGitHubConfig();
     },
-    telegram: async () => {
-      config.telegram = await collectTelegramConfig();
-    },
     slack: async () => {
       config.slack = await collectSlackConfig();
     },
@@ -325,10 +323,15 @@ async function collectPlatformCredentials(
   }
 }
 
+/**
+ * Settle GitHub auth against the saved env files, then write the scoped env file. Saved
+ * values for `replaceKeys` are dropped first so the user's Pi choice takes effect.
+ */
 async function writeConfiguration(
   config: SetupConfig,
   target: Parameters<typeof reconcileGitHubAuth>[1],
   inheritedEnv: NodeJS.ProcessEnv,
+  replaceKeys: readonly string[],
   s: ReturnType<typeof spinner>
 ): Promise<ReturnType<typeof writeScopedEnv>> {
   const { scope, force, repoPath, targetEnvPath } = target;
@@ -351,6 +354,7 @@ async function writeConfiguration(
       repoPath,
       force,
       replaceGitHubAuth: githubAuth.replaceGitHubAuth,
+      replaceKeys,
     });
   } catch (error) {
     s.stop('Failed to write configuration');
@@ -365,13 +369,20 @@ async function writeConfiguration(
   return writeResult;
 }
 
-function writePiModelPreference(ai: SetupConfig['ai']): void {
-  if (!ai.pi || !ai.piModel) return;
+/**
+ * Save the chosen Pi model through the global config writer when Pi is not the default
+ * assistant; as the default, `writeInstallDefaults` already saved it with the default.
+ * `collectPiConfig` already stopped setup when the file does not load, so a refusal here
+ * comes from the write itself (a provider cap admission would refuse, YAML that cannot be
+ * patched, I/O). It only warns, since the env file is already written.
+ */
+async function writePiModelPreference(ai: SetupConfig['ai']): Promise<void> {
+  if (!ai.pi || !ai.piModel || ai.defaultAssistant === 'pi') return;
   try {
-    writeHomePiModelConfig(ai.piModel);
+    await updateGlobalConfig({ assistants: { pi: { model: ai.piModel } } });
+    log.info(`Pi model ${ai.piModel} saved to ${getArchonConfigPath()}`);
   } catch (err) {
-    // Non-fatal: env write already succeeded, so the user can hand-edit
-    // ~/.archon/config.yaml later. Surface the error so it's not silent.
+    // The error names the file and what to change. Surface it so it's not silent.
     const e = err as NodeJS.ErrnoException;
     const code = e.code ? ` (${e.code})` : '';
     log.warning(`Could not write Pi model config: ${e.message}${code}`);
@@ -548,13 +559,19 @@ async function installProjectSkill(
 }
 
 /**
- * Return `existing` config text with `docs.path` set, or null when a real `docs` key
- * already exists. Comments and other content are preserved.
+ * `existing` config text with `docs.path` set, keeping comments and other content. Not
+ * written when a real `docs` key already exists, or when the edited text would read back
+ * with any other value changed (the editor and the loader's parser can disagree, as on a
+ * `%YAML 1.1` sexagesimal number).
  */
-function withDocsPath(existing: string, docsPath: string): string | null {
-  // Use the runtime loader's parser to resolve aliases, merges and complex keys.
-  const parsed: unknown = Bun.YAML.parse(existing);
-  if (parsed !== null && typeof parsed === 'object' && Object.hasOwn(parsed, 'docs')) return null;
+function withDocsPath(
+  existing: string,
+  configPath: string,
+  docsPath: string
+): { kind: 'written'; text: string } | { kind: 'docs-exists' } | { kind: 'would-change' } {
+  // Read as the loader reads it, so aliases, merges and complex keys resolve the same way.
+  const current = parseConfigMapping(existing, configPath, 'repo');
+  if (Object.hasOwn(current, 'docs')) return { kind: 'docs-exists' };
 
   const document: Document = parseDocument(existing, { uniqueKeys: false });
   if (document.errors.length > 0) throw document.errors[0];
@@ -570,7 +587,10 @@ function withDocsPath(existing: string, docsPath: string): string | null {
   const docs = new YAMLMap(document.schema);
   docs.set('path', path);
   document.set('docs', docs);
-  return document.toString();
+  const text = document.toString();
+  return yamlTextReadsAs(text, { ...current, docs: { path: docsPath } })
+    ? { kind: 'written', text }
+    : { kind: 'would-change' };
 }
 
 /** Optionally record a non-default docs directory in `<repo>/.archon/config.yaml`. */
@@ -592,14 +612,15 @@ export async function configureDocsPath(repoPath: string): Promise<void> {
     mkdirSync(archonDir, { recursive: true });
     const configPath = join(archonDir, 'config.yaml');
     const existing = existsSync(configPath) ? readFileSync(configPath, 'utf-8') : '';
-    const updated = withDocsPath(existing, docsPath.trim());
-    if (updated !== null) {
-      writeFileSync(configPath, updated);
+    const updated = withDocsPath(existing, configPath, docsPath.trim());
+    if (updated.kind === 'written') {
+      writeFileSync(configPath, updated.text);
     } else {
-      note(
-        `A "docs:" key already exists in ${configPath}.\nEdit it manually to set path: ${docsPath.trim()}`,
-        'Docs path not written'
-      );
+      const reason =
+        updated.kind === 'docs-exists'
+          ? `A "docs:" key already exists in ${configPath}.`
+          : `Adding docs to ${configPath} would change another setting as it reads back.`;
+      note(`${reason}\nEdit it manually to set path: ${docsPath.trim()}`, 'Docs path not written');
     }
   } catch (err) {
     cancel(`Could not write docs config: ${(err as NodeJS.ErrnoException).message}`);

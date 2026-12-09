@@ -13,8 +13,10 @@ import {
 } from '@archon/forge/operations';
 import type { PrRef } from '@archon/forge';
 import { githubPages, githubRequest, location, type Fetch } from './api';
-import { applied, refused, unverified, type Submit } from './mutation-outcome';
-import { readIssue, subjectRecord } from './workitems';
+import { applied, refused, unreadable, unverified, type Submit } from './mutation-outcome';
+
+import { namesRepository } from './api-url';
+import { firstLine, readIssue, subjectRecord } from './workitems';
 import { actor, userSchema } from './actor';
 
 const commentSchema = z.object({
@@ -77,6 +79,7 @@ export async function upsertComment(
       changed: false,
       ...subject,
       comment: commentRecord(ref, previous),
+      markerDigest: contentDigest(firstLine(previous.body)),
     });
   }
   submit('submitted');
@@ -110,14 +113,13 @@ export async function upsertComment(
         `${root}/repos/${path}/issues/comments/${String(written.id)}`
       )
     );
-  } catch {
-    return unverified(request, 'Comment could not be read back', leaveBehind, subject);
+  } catch (cause) {
+    return unreadable(request, 'Comment could not be read back', cause, leaveBehind, subject);
   }
   const comment = commentRecord(ref, observed);
   if (
     String(observed.id) !== String(written.id) ||
-    // GitHub echoes owner/name in its registered case (see sameRepo).
-    observed.issue_url.toLowerCase() !== issue.toLowerCase() ||
+    !namesRepository(observed.issue_url, path, ref.number) ||
     (observed.body ?? '') !== request.body
   ) {
     return unverified(request, 'Comment read-back did not match', leaveBehind, {
@@ -125,7 +127,12 @@ export async function upsertComment(
       comment,
     });
   }
-  return applied(request, { changed: true, ...subject, comment });
+  return applied(request, {
+    changed: true,
+    ...subject,
+    comment,
+    markerDigest: contentDigest(firstLine(observed.body)),
+  });
 }
 
 export async function handleGithubWorkItemComments(

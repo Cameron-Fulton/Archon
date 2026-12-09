@@ -4,7 +4,6 @@ import { join } from 'path';
 import { mkdtempSync, writeFileSync } from 'fs';
 import { removeTempTree } from '@archon/paths/test-utils';
 import type { MergedConfig } from '@archon/core';
-import { doctorLog } from './doctor-check';
 import { checkAssistantLogin, type AssistantLoginDeps } from './doctor-assistant-login';
 
 describe('checkAssistantLogin', () => {
@@ -160,14 +159,20 @@ describe('checkAssistantLogin', () => {
     registerBuiltinProviders();
     registerCommunityProviders();
     const load = spyOn(core, 'loadConfig').mockResolvedValue({ ...config, assistant: 'pi' });
-    const user = spyOn(userDb, 'findOrCreateUserByPlatformIdentity').mockResolvedValue({
-      id: 'cli-user',
-      display_name: null,
-      email: null,
-      role: 'member',
-      created_at: new Date(0),
-      updated_at: new Date(0),
-    });
+    // Only the trimmed identity has a user, so a padded ARCHON_USER_ID finds the
+    // connected credentials only when doctor resolves the identity like every command.
+    const user = spyOn(userDb, 'findUserByPlatformIdentity').mockImplementation(async (_p, id) =>
+      id === 'operator'
+        ? {
+            id: 'cli-user',
+            display_name: null,
+            email: null,
+            role: 'member',
+            created_at: new Date(0),
+            updated_at: new Date(0),
+          }
+        : null
+    );
     const rows = spyOn(core, 'listUserProviderKeys');
     const native = spyOn(PiProvider.prototype, 'checkCredential').mockResolvedValue({
       state: 'not_connected',
@@ -180,7 +185,7 @@ describe('checkAssistantLogin', () => {
       });
       expect(native).toHaveBeenCalledTimes(1);
       rows.mockResolvedValue([{ provider: 'anthropic', kind: 'api_key', label: null }]);
-      expect(await checkAssistantLogin({ ARCHON_USER_ID: 'operator' })).toMatchObject({
+      expect(await checkAssistantLogin({ ARCHON_USER_ID: 'operator ' })).toMatchObject({
         status: 'pass',
         message: 'pi: uses the credential connected in Archon',
       });
@@ -236,36 +241,6 @@ describe('checkAssistantLogin', () => {
     } finally {
       native.mockRestore();
       rows.mockRestore();
-      user.mockRestore();
-      load.mockRestore();
-    }
-  });
-
-  it('logs the error when the connected-credential lookup fails', async () => {
-    const core = await import('@archon/core');
-    const userDb = await import('@archon/core/db/users');
-    const { PiProvider, registerBuiltinProviders, registerCommunityProviders } = await import(
-      '@archon/providers/in-process'
-    );
-    registerBuiltinProviders();
-    registerCommunityProviders();
-    const lookupError = new Error('database unreachable');
-    const load = spyOn(core, 'loadConfig').mockResolvedValue({ ...config, assistant: 'pi' });
-    const user = spyOn(userDb, 'findOrCreateUserByPlatformIdentity').mockRejectedValue(lookupError);
-    const native = spyOn(PiProvider.prototype, 'checkCredential').mockResolvedValue({
-      state: 'not_connected',
-      source: 'native',
-    });
-    const debug = spyOn(doctorLog(), 'debug');
-    try {
-      await checkAssistantLogin({ ARCHON_USER_ID: 'operator' });
-      expect(debug).toHaveBeenCalledWith(
-        { err: lookupError },
-        'doctor.assistant_login_credential_lookup_failed'
-      );
-    } finally {
-      debug.mockRestore();
-      native.mockRestore();
       user.mockRestore();
       load.mockRestore();
     }

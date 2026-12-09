@@ -1,5 +1,6 @@
 // @archon-test-isolated
-import { afterEach, expect, mock, test } from 'bun:test';
+import { afterEach, expect, mock, spyOn, test } from 'bun:test';
+import * as gitModule from '@archon/git';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,10 +10,9 @@ import { trackTempRoots } from '@archon/paths/test-utils';
 import { toBranchName, toRepoPath } from '@archon/git';
 import { configureIsolation, WorktreeProvider } from '@archon/isolation';
 import { setPlatformPolicies } from '../platforms/registry';
-
-import { stubVerificationImageRelease } from '../test/stub-verification-image-release';
-
-const releaseImages = stubVerificationImageRelease();
+// Worktree creation waits up to a second for the clock to pass before refreshing the index,
+// a speedup for later `git status` calls that changes nothing these tests observe.
+spyOn(gitModule, 'refreshWorktreeIndex').mockResolvedValue(undefined);
 
 setLogLevel('silent');
 const sqlOpen = mock(() => {
@@ -38,7 +38,6 @@ afterEach(() => {
     else process.env[key] = value;
   }
   sqlOpen.mockClear();
-  releaseImages.mockClear();
 });
 async function git(cwd: string, ...args: string[]): Promise<void> {
   const child = Bun.spawn(['git', '-C', cwd, ...args], { stdout: 'pipe', stderr: 'pipe' });
@@ -110,6 +109,24 @@ async function createClaimant(
   proof: { envId: string; creationId: string }
 ): Promise<string | undefined> {
   if (claimant === 'none') return undefined;
+  if (claimant === 'handoff') {
+    // Admitted on a hand-off from a run that owns the checkout, before its lane is laid out.
+    const from = await createClaimant({ host, codebase, created, env }, 'completed', proof);
+    const admitted = await host.deps.store.createWorkflowRun({
+      workflow_name: 'next-stage',
+      user_message: '',
+      codebase_id: codebase.id,
+      metadata: {
+        checkout_handoff: {
+          runId: from,
+          branch: created.branchName,
+          commit: 'a'.repeat(40),
+          lane: 'continue',
+        },
+      },
+    });
+    return admitted.id;
+  }
   const row = await host.deps.store.createWorkflowRun({
     workflow_name: 'other',
     user_message: '',
@@ -126,13 +143,14 @@ async function createClaimant(
   });
   if (claimant === 'proof') await host.deps.store.failWorkflowRun(row.id, 'failure');
   if (claimant === 'env') await host.deps.store.updateWorkflowRun(row.id, { status: 'paused' });
-  if (claimant === 'completed') await host.deps.store.claimPendingWorkflowRun(row.id);
+  if (claimant === 'completed')
+    await host.deps.store.claimPendingWorkflowRun(row.id, undefined, { mutatesCheckout: false });
   if (claimant === 'completed')
     await host.deps.store.completeWorkflowRun(row.id, { duration_ms: 1 });
   return row.id;
 }
 
-test.each(['none', 'path', 'proof', 'partial-proof', 'env', 'completed'] as const)(
+test.each(['none', 'path', 'proof', 'partial-proof', 'env', 'completed', 'handoff'] as const)(
   'file abandonment reclaims its own checkout and respects a %s claimant without SQL',
   async claimant => {
     const { home, repo, host, codebase, created, creationId, env } = await fileHostWithWorktree();
@@ -155,7 +173,6 @@ test.each(['none', 'path', 'proof', 'partial-proof', 'env', 'completed'] as cons
     });
     const other = await createClaimant({ host, codebase, created, env }, claimant, proof);
     const result = await host.operations.abandonWorkflow(run.id, { kind: 'operator' });
-    expect(releaseImages).toHaveBeenCalledWith(run.id, undefined);
     if (claimant === 'none' || claimant === 'completed') {
       expect(result.releasedWorktrees, JSON.stringify(result)).toHaveLength(1);
       expect(result.cleanupWarnings ?? []).toEqual([]);
@@ -164,7 +181,7 @@ test.each(['none', 'path', 'proof', 'partial-proof', 'env', 'completed'] as cons
       await git(repo, 'rev-parse', '--verify', created.branchName);
     } else {
       expect(result.releasedWorktrees ?? []).toHaveLength(0);
-      expect(result.cleanupWarnings?.join('\n')).toContain(`claimable run ${other}`);
+      expect(result.cleanupWarnings?.join('\n')).toContain(`run ${String(other).slice(0, 8)} is `);
       expect(existsSync(created.workingPath)).toBe(true);
       expect((await host.records.isolation.getById(env.id))?.status).toBe('active');
     }

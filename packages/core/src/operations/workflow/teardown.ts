@@ -6,6 +6,7 @@ import {
   isContainerRun,
   isRunBlockedOnChild,
   readExecutionOwner,
+  SUBRUN_METADATA_KEYS,
 } from '@archon/workflows/schemas/workflow-run';
 import type { ExecutionOwnerRecord, WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import type { ReleasedWorktree } from '../../services/cleanup/run-worktree';
@@ -13,7 +14,18 @@ import {
   DetachedRunOwnerUnavailableError,
   type DetachedRunStopTarget,
 } from '../../services/run-owner-stop';
+import { unprovenOwnerAdvice } from '../../services/run-owner-endpoint';
 import { getLog, releaseRunResources, type OperationContext } from './context';
+
+/**
+ * Whether a run is a `workflow:` sub-run. Deleting the parent clears `parent_run_id`, but
+ * the spawning node's id stays in the metadata, so a child stays a child.
+ */
+export function isSubrun(run: Pick<WorkflowRun, 'parent_run_id' | 'metadata'>): boolean {
+  return (
+    run.parent_run_id !== null || Object.hasOwn(run.metadata, SUBRUN_METADATA_KEYS.parentNodeId)
+  );
+}
 
 /** Maximum parent expansions in the abandon tree walks. */
 export const MAX_CASCADE_RUNS = 500;
@@ -93,7 +105,7 @@ export interface AbandonWorkflowResult {
    */
   cascadeFailures: number;
   cleanupWarnings?: string[];
-  /** Worktrees removed because their run was abandoned; each branch is kept. */
+  /** Worktrees removed because their run was abandoned; `branchDeleted` says whether its branch went too. */
   releasedWorktrees?: ReleasedWorktree[];
   /**
    * When the abandoned run was itself a `workflow:` sub-run and its parent is
@@ -122,8 +134,8 @@ export function ownerNotStoppedMessage(
       );
     case 'unproven':
       return (
-        `Something answered at run ${runId}'s owner endpoint, but it could not be proven to be ` +
-        `the run's owner (${error.detail}). The run was not changed.`
+        `Run ${runId}'s process could not be reached, and it may still be running ` +
+        `(${error.detail}). The run was not changed. ${unprovenOwnerAdvice(runId)}`
       );
     case 'unreachable':
     case undefined:
@@ -395,6 +407,14 @@ export async function stopLiveOwner(
         `${(error as Error).message}. The run was not changed.`,
     };
   }
+}
+
+/** The top of `runId`'s `parent_run_id` chain; undefined when no ancestor row remains. */
+export async function rootRunIdOf(
+  ctx: OperationContext,
+  runId: string
+): Promise<string | undefined> {
+  return (await ctx.store.getRunAncestry(runId)).at(-1)?.id;
 }
 
 /** Every cancel and abandon here is an operator's request, whichever surface sent it. */

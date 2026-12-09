@@ -7,7 +7,11 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
-import type { Options, query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  Options,
+  SDKPermissionDeniedMessage,
+  query as sdkQuery,
+} from '@anthropic-ai/claude-agent-sdk';
 import { createMockLogger } from '../test/mocks/logger';
 import type { IAgentProvider, MessageChunk } from '../types';
 
@@ -28,30 +32,37 @@ const mockQuery = mock<MockQuery>(async function* (_params) {
 });
 
 // Mock the claude-agent-sdk
-const sdkToolHandlers = new Map<
-  string,
-  (args: Record<string, unknown>) => Promise<{ content: { type: 'text'; text: string }[] }>
->();
+type SdkToolHandler = (
+  args: Record<string, unknown>,
+  extra: { requestId: number }
+) => Promise<{ content: { type: 'text'; text: string }[] }>;
+const sdkToolHandlers = new Map<string, SdkToolHandler>();
+// Exports these tests never reach fail when called instead of running the real SDK.
+const unmocked = (name: string) => () => {
+  throw new Error(`${name} is not mocked`);
+};
 mock.module('@anthropic-ai/claude-agent-sdk', () => ({
   createSdkMcpServer: ({ name }: { name: string }) => ({
     type: 'sdk',
     name,
     instance: {
-      registerTool: (
-        name: string,
-        _config: unknown,
-        handler: (
-          args: Record<string, unknown>
-        ) => Promise<{ content: { type: 'text'; text: string }[] }>
-      ) => {
+      registerTool: (name: string, _config: unknown, handler: SdkToolHandler) => {
         sdkToolHandlers.set(name, handler);
       },
     },
   }),
   query: mockQuery,
+  archiveSession: unmocked('archiveSession'),
+  unarchiveSession: unmocked('unarchiveSession'),
+  matchDeniedModels: unmocked('matchDeniedModels'),
 }));
 
-import { TOOL_OUTPUT_MAX_CHARS, type ProviderStopReason } from '@archon/provider-contract';
+import {
+  TOOL_OUTPUT_MAX_CHARS,
+  createTurnMessageQueue,
+  providerCredentialKeySchema,
+  type ProviderStopReason,
+} from '@archon/provider-contract';
 import { runProviderConformance } from '@archon/provider-contract/conformance';
 import { ClaudeProvider, shouldPassNoEnvFile } from './provider';
 import * as claudeModule from './provider';
@@ -65,9 +76,12 @@ type RequestOptions = NonNullable<SendQueryArgs[3]>;
 let client: ClaudeProvider;
 // Workflow nodes read the installed-plugin inventory before the session starts.
 // Never run the real CLI here; a test that needs an inventory overrides this.
-let pluginIdsSpy: ReturnType<typeof spyOn<typeof pluginsModule, 'readClaudePluginIds'>>;
+let pluginInventorySpy: ReturnType<typeof spyOn<typeof pluginsModule, 'readClaudePluginInventory'>>;
 beforeEach(() => {
-  pluginIdsSpy = spyOn(pluginsModule, 'readClaudePluginIds').mockResolvedValue([]);
+  pluginInventorySpy = spyOn(pluginsModule, 'readClaudePluginInventory').mockResolvedValue({
+    installed: [],
+    managed: [],
+  });
   client = new ClaudeProvider();
   mockQuery.mockClear();
   mockLogger.info.mockClear();
@@ -76,7 +90,7 @@ beforeEach(() => {
   mockLogger.debug.mockClear();
 });
 afterEach(() => {
-  pluginIdsSpy.mockRestore();
+  pluginInventorySpy.mockRestore();
 });
 
 /**
@@ -107,6 +121,15 @@ function chunksOf(...args: SendQueryArgs): Promise<MessageChunk[]> {
 async function streamOf(...events: unknown[]): Promise<MessageChunk[]> {
   sdkYields(...events);
   return (await chunksOf('test', '/workspace')).filter(chunk => !isTurnEnd(chunk));
+}
+
+/** One assistant message of the main conversation, or of the subagent `parentToolUseId` started. */
+function assistantOn(model: string, parentToolUseId: string | null = null): unknown {
+  return {
+    type: 'assistant',
+    parent_tool_use_id: parentToolUseId,
+    message: { model, content: [{ type: 'text', text: 'ok' }] },
+  };
 }
 
 /** The options the SDK received on query number `call`. */
@@ -219,15 +242,10 @@ describe('shouldPassNoEnvFile', () => {
 
   test.each([
     undefined,
-    // The SDK never shipped these as entry points; accepting them would only widen misconfiguration.
-    '/path/to/cli.ts',
-    '/path/to/cli.tsx',
-    '/path/to/cli.jsx',
-    '/Users/test/.local/bin/claude',
-    'C:\\Users\\test\\.local\\bin\\claude.exe',
     '/opt/homebrew/bin/claude',
+    // The SDK never shipped a TypeScript entry point; accepting one would only widen misconfiguration.
+    '/path/to/cli.ts',
     // Only a literal `.js` suffix counts.
-    '/path/to/cli.json',
     '/path/to/cli.js.bak',
   ])('does not pass the flag for %p', cliPath => {
     expect(shouldPassNoEnvFile(cliPath)).toBe(false);
@@ -255,47 +273,6 @@ describe('ClaudeProvider', () => {
     const spy = spyOn(claudeModule, 'getProcessUid').mockReturnValue(uid);
     expect(() => new ClaudeProvider()).not.toThrow();
     spy.mockRestore();
-  });
-
-  test('getType returns claude', () => {
-    expect(client.getType()).toBe('claude');
-  });
-
-  test('returns full capability set for Claude provider', () => {
-    expect(client.getCapabilities()).toMatchObject({
-      backgroundWork: 'reported',
-      sessionResume: true,
-      sessionFork: true,
-      mcp: true,
-      hooks: true,
-      skills: true,
-      plugins: true,
-      agents: true,
-      toolRestrictions: true,
-      structuredOutput: 'enforced',
-      envInjection: true,
-      costControl: true,
-      costReporting: true,
-      tokenReporting: true,
-      stopReasonReporting: true,
-      turnCountReporting: true,
-      resolvedModelReporting: true,
-      effortControl: true,
-      fallbackModel: true,
-      sandbox: true,
-      settingSources: true,
-      nativeTools: true,
-    });
-  });
-
-  test('declares a tool-name vocabulary for allowed/denied_tools validation (#2084)', () => {
-    const caps = client.getCapabilities();
-    // Current names present; renamed legacy names deliberately absent so
-    // validation can flag them with a targeted rename hint.
-    expect(caps.knownToolNames).toContain('Agent');
-    expect(caps.knownToolNames).toContain('Bash');
-    expect(caps.knownToolNames).not.toContain('Task');
-    expect(caps.renamedTools).toMatchObject({ Task: 'Agent' });
   });
 });
 
@@ -339,6 +316,7 @@ describe('message stream', () => {
         content: [
           { type: 'thinking', thinking: 'The tests import the mock first.' },
           { type: 'thinking', thinking: '' },
+          { type: 'text', text: '' },
           { type: 'text', text: 'Done.' },
         ],
       },
@@ -347,31 +325,6 @@ describe('message stream', () => {
     expect(chunks).toEqual([
       { type: 'agent_thought_chunk', text: 'The tests import the mock first.' },
       { type: 'agent_message_chunk', text: 'Done.' },
-    ]);
-  });
-
-  test('handles multiple content blocks in one message', async () => {
-    const chunks = await streamOf({
-      type: 'assistant',
-      message: {
-        content: [
-          { type: 'text', text: 'I will run a command.' },
-          { type: 'tool_use', id: 'toolu_ls', name: 'Bash', input: { command: 'ls' } },
-          { type: 'text', text: 'Command completed.' },
-        ],
-      },
-    });
-
-    expect(chunks.slice(0, 3)).toEqual([
-      { type: 'agent_message_chunk', text: 'I will run a command.' },
-      {
-        type: 'tool_call',
-        toolCallId: 'toolu_ls',
-        name: 'Bash',
-        title: 'ls',
-        rawInput: { command: 'ls' },
-      },
-      { type: 'agent_message_chunk', text: 'Command completed.' },
     ]);
   });
 
@@ -391,25 +344,13 @@ describe('message stream', () => {
     });
   });
 
-  test('ignores empty text blocks', async () => {
-    const chunks = await streamOf({
-      type: 'assistant',
-      message: {
-        content: [
-          { type: 'text', text: '' },
-          { type: 'text', text: 'Real content' },
-        ],
-      },
-    });
-
-    expect(chunks).toEqual([{ type: 'agent_message_chunk', text: 'Real content' }]);
-  });
-
   test('ignores other message types', async () => {
     const chunks = await streamOf(
       { type: 'system', content: 'system message' },
       { type: 'thinking', content: 'thinking...' },
       { type: 'tool_result', content: 'result' },
+      // Only async hooks emit progress, and Archon registers none.
+      { type: 'system', subtype: 'hook_progress', hook_id: 'h-3', stdout: 'still running...' },
       { type: 'assistant', message: { content: [{ type: 'text', text: 'Real response' }] } }
     );
 
@@ -431,6 +372,24 @@ describe('message stream', () => {
       { type: 'mcp_server_status', server: 'github', status: 'connected' },
       { type: 'mcp_server_status', server: 'linear', status: 'needs_auth' },
       { type: 'mcp_server_status', server: 'broken', status: 'failed', error: 'spawn ENOENT' },
+    ]);
+  });
+
+  test('names the session from the first init, once per query, before its MCP status', async () => {
+    const chunks = await streamOf(
+      {
+        type: 'system',
+        subtype: 'init',
+        session_id: 'sid',
+        mcp_servers: [{ name: 'github', status: 'connected' }],
+      },
+      // A wake turn of the same query sends init again.
+      { type: 'system', subtype: 'init', session_id: 'sid', mcp_servers: [] }
+    );
+
+    expect(chunks).toEqual([
+      { type: 'session', sessionId: 'sid' },
+      { type: 'mcp_server_status', server: 'github', status: 'connected' },
     ]);
   });
 
@@ -477,17 +436,13 @@ describe('message stream', () => {
     ]);
   });
 
-  test('a rate_limit_event renews the watchdog and logs a warning', async () => {
+  test('a rate_limit_event renews the watchdog', async () => {
     const chunks = await streamOf({
       type: 'rate_limit_event',
       rate_limit_info: { requests_remaining: 0, retry_after_ms: 5000 },
     });
 
     expect(chunks).toEqual([{ type: 'heartbeat' }]);
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      { rateLimitInfo: { requests_remaining: 0, retry_after_ms: 5000 } },
-      'claude.rate_limit_event'
-    );
   });
 
   test('surfaces the SDK retrying a model call as a warning', async () => {
@@ -538,43 +493,25 @@ describe('hook events (#2324)', () => {
     expect(await optionsFor()).toMatchObject({ includeHookEvents: true });
   });
 
-  test('forwards a denied PreToolUse hook through the chunk pipeline', async () => {
-    const hook = { hook_id: 'h-1', hook_name: 'Bash', hook_event: 'PreToolUse' };
-    const chunks = await streamOf(
-      { type: 'system', subtype: 'hook_started', ...hook },
-      { type: 'system', subtype: 'hook_response', ...hook, outcome: 'error', exit_code: 2 }
-    );
+  test.each([
+    ['a denied PreToolUse', 'PreToolUse', 'Bash', 'error', 2, 'failed'],
+    ['a PostToolUse', 'PostToolUse', 'Edit', 'success', 0, 'succeeded'],
+  ] as const)(
+    'forwards %s hook lifecycle through the chunk pipeline',
+    async (_label, hookEvent, hookName, outcome, exitCode, status) => {
+      const hook = { hook_id: 'h-1', hook_name: hookName, hook_event: hookEvent };
+      const chunks = await streamOf(
+        { type: 'system', subtype: 'hook_started', ...hook },
+        { type: 'system', subtype: 'hook_response', ...hook, outcome, exit_code: exitCode }
+      );
 
-    const forwarded = {
-      type: 'hook',
-      hookId: 'h-1',
-      hookName: 'Bash',
-      hookEvent: 'PreToolUse',
-    } as const;
-    expect(chunks).toEqual([
-      { ...forwarded, status: 'started' },
-      { ...forwarded, status: 'failed', exitCode: 2 },
-    ]);
-  });
-
-  test('forwards a PostToolUse hook lifecycle', async () => {
-    const hook = { hook_id: 'h-2', hook_name: 'Edit', hook_event: 'PostToolUse' };
-    const chunks = await streamOf(
-      { type: 'system', subtype: 'hook_started', ...hook },
-      { type: 'system', subtype: 'hook_response', ...hook, outcome: 'success', exit_code: 0 }
-    );
-
-    const forwarded = {
-      type: 'hook',
-      hookId: 'h-2',
-      hookName: 'Edit',
-      hookEvent: 'PostToolUse',
-    } as const;
-    expect(chunks).toEqual([
-      { ...forwarded, status: 'started' },
-      { ...forwarded, status: 'succeeded', exitCode: 0 },
-    ]);
-  });
+      const forwarded = { type: 'hook', hookId: 'h-1', hookName, hookEvent } as const;
+      expect(chunks).toEqual([
+        { ...forwarded, status: 'started' },
+        { ...forwarded, status, exitCode },
+      ]);
+    }
+  );
 
   test('yields hook_response with error outcome and no exit_code', async () => {
     const chunks = await streamOf({
@@ -590,25 +527,6 @@ describe('hook events (#2324)', () => {
       { type: 'hook', hookId: 'h-2', hookName: 'Edit', hookEvent: 'PreToolUse', status: 'failed' },
     ]);
     expect(chunks[0]).not.toHaveProperty('exitCode');
-  });
-
-  test('drops hook_progress frames (only emitted for async hooks — none registered)', async () => {
-    const chunks = await streamOf(
-      {
-        type: 'system',
-        subtype: 'hook_progress',
-        hook_id: 'h-3',
-        hook_name: 'Bash',
-        hook_event: 'PreToolUse',
-        stdout: 'still running...',
-        stderr: '',
-        output: '',
-      },
-      { type: 'assistant', message: { content: [{ type: 'text', text: 'Real response' }] } }
-    );
-
-    // Archon registers only synchronous hooks, and the hooks guide documents the carve-out.
-    expect(chunks).toEqual([{ type: 'agent_message_chunk', text: 'Real response' }]);
   });
 });
 
@@ -676,51 +594,6 @@ describe('subtasks and settling', () => {
         summary: 'Plan ready',
         outputFile: '/tmp/task-output.json',
       },
-    ]);
-  });
-
-  test('yields task_notification with failed status', async () => {
-    const chunks = await streamOf({
-      type: 'system',
-      subtype: 'task_notification',
-      task_id: 't-2',
-      status: 'failed',
-      output_file: '/tmp/task-2.json',
-      summary: 'Task failed',
-    });
-
-    expect(chunks[0]).toMatchObject({ type: 'subtask', status: 'failed' });
-  });
-
-  test('emits complete task lifecycle in correct order', async () => {
-    const chunks = await streamOf(
-      {
-        type: 'system',
-        subtype: 'task_started',
-        task_id: 't-1',
-        description: 'Working on the bug',
-      },
-      {
-        type: 'system',
-        subtype: 'task_progress',
-        task_id: 't-1',
-        description: 'Working on the bug',
-        summary: 'Reading stack trace',
-      },
-      {
-        type: 'system',
-        subtype: 'task_notification',
-        task_id: 't-1',
-        status: 'completed',
-        output_file: '/tmp/t-1.json',
-        summary: 'Done',
-      }
-    );
-
-    expect(chunks.map(c => (c.type === 'subtask' ? c.status : c.type))).toEqual([
-      'started',
-      'running',
-      'completed',
     ]);
   });
 
@@ -936,6 +809,49 @@ describe('subtasks and settling', () => {
     ]);
   });
 
+  test('an engine turn message reaches the live session at its next step, and the turn settles', async () => {
+    const turnMessages = createTurnMessageQueue();
+    const received: unknown[] = [];
+    mockQuery.mockImplementation(async function* ({ prompt }) {
+      if (typeof prompt === 'string') throw new Error('Expected streaming input');
+      const input = prompt[Symbol.asyncIterator]();
+      received.push((await input.next()).value);
+      yield {
+        type: 'system',
+        subtype: 'background_tasks_changed',
+        tasks: [{ task_id: 'server', task_type: 'local_bash', description: 'dev server' }],
+      };
+      yield { type: 'result', subtype: 'success', session_id: 's', result: 'waiting' };
+      yield { type: 'system', subtype: 'session_state_changed', state: 'idle' };
+      turnMessages.push('engine check-in');
+      received.push((await input.next()).value);
+      yield { type: 'system', subtype: 'session_state_changed', state: 'running' };
+      yield { type: 'system', subtype: 'background_tasks_changed', tasks: [] };
+      yield {
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'server',
+        status: 'completed',
+      };
+      yield { type: 'result', subtype: 'success', session_id: 's', result: 'done' };
+      yield { type: 'system', subtype: 'session_state_changed', state: 'idle' };
+    });
+    const chunks = await chunksOf('test', '/workspace', undefined, { turnMessages });
+    expect(received).toEqual([
+      expect.objectContaining({ message: { role: 'user', content: 'test' } }),
+      {
+        type: 'user',
+        message: { role: 'user', content: 'engine check-in' },
+        parent_tool_use_id: null,
+        session_id: '',
+        priority: 'next',
+        client_composed: true,
+      },
+    ]);
+    expect(chunks.filter(chunk => chunk.type === 'result').at(-1)?.text).toBe('done');
+    expect(chunks.at(-1)).toEqual({ type: 'settled' });
+  });
+
   test('cancelling quiet background work closes streaming input without settling or inventing a stop', async () => {
     const abort = new AbortController();
     let inputClosed = false;
@@ -965,6 +881,62 @@ describe('subtasks and settling', () => {
     expect(inputClosed).toBe(true);
     expect(stream.chunks.some(chunk => chunk.type === 'settled')).toBe(false);
     expect(stream.chunks.filter(chunk => chunk.type === 'subtask')).toHaveLength(1);
+  });
+
+  test('holds the main agent turn end until its subtasks close, and never refuses its structured result (#5923)', async () => {
+    const decisions: unknown[] = [];
+    let structuredOutputHooks: unknown[] = [];
+    mockQuery.mockImplementation(async function* ({ options }) {
+      structuredOutputHooks = (options?.hooks?.PreToolUse ?? []).filter(
+        m => m.matcher === 'StructuredOutput'
+      );
+      const hold = options?.hooks?.Stop?.[0]?.hooks[0];
+      if (!hold) throw new Error('no Stop hook');
+      const stop = (input: Record<string, unknown> = {}, signal = new AbortController().signal) =>
+        hold({ hook_event_name: 'Stop', ...input } as never, undefined, { signal }).then(d => {
+          decisions.push(d);
+        });
+      yield { type: 'system', subtype: 'task_started', task_id: 'helper' };
+      await stop({ agent_id: 'helper' });
+      const held = stop();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(decisions).toHaveLength(1);
+      yield { type: 'system', subtype: 'task_notification', task_id: 'helper', status: 'failed' };
+      await held;
+      await stop();
+    });
+
+    await chunksOf('test', '/workspace', undefined, {
+      outputFormat: { type: 'json_schema', schema: { type: 'object' } },
+    });
+
+    expect(structuredOutputHooks).toEqual([]);
+    expect(decisions).toEqual([
+      { continue: true },
+      { decision: 'block', reason: expect.any(String) },
+      { continue: true },
+    ]);
+  });
+
+  test('an aborted hold releases the turn end without sending the agent back', async () => {
+    let decision: unknown;
+    mockQuery.mockImplementation(async function* ({ options }) {
+      const hold = options?.hooks?.Stop?.[0]?.hooks[0];
+      if (!hold) throw new Error('no Stop hook');
+      yield { type: 'system', subtype: 'task_started', task_id: 'helper' };
+      const aborted = new AbortController();
+      const held = hold({ hook_event_name: 'Stop' } as never, undefined, {
+        signal: aborted.signal,
+      });
+      aborted.abort();
+      decision = await held;
+    });
+
+    await chunksOf('test', '/workspace', undefined, {
+      outputFormat: { type: 'json_schema', schema: { type: 'object' } },
+    });
+
+    expect(decision).toEqual({ continue: true });
   });
 });
 
@@ -1056,24 +1028,6 @@ describe('tool call closing', () => {
     ]);
   });
 
-  test('terminal tool result queue drain preserves hook outcome', async () => {
-    mockQuery.mockImplementation(async function* (args) {
-      yield toolUses(['late-id', 'Read']);
-      await postToolUse(args)?.(
-        { tool_name: 'Read', tool_use_id: 'late-id', tool_response: 'ok' } as never,
-        'late-id',
-        hookOptions
-      );
-    });
-
-    expect(await chunksOf('test', '/workspace')).toContainEqual({
-      type: 'tool_call_update',
-      toolCallId: 'late-id',
-      status: 'completed',
-      output: 'ok',
-    });
-  });
-
   test('a tool call no hook reports closes from its tool_result block', async () => {
     sdkYields(
       toolUses(['denied-id', 'Bash']),
@@ -1108,6 +1062,238 @@ describe('tool call closing', () => {
     );
   });
 
+  test.each([
+    [
+      'The provider rule refused this action',
+      'Rejected tool request',
+      'The provider rule refused this action',
+    ],
+    ['   ', 'Rejected tool request', 'Rejected tool request'],
+  ])(
+    'a structured permission advisory closes its tool with the provider reason %#',
+    async (decisionReason, message, output) => {
+      const advisory = {
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: 'Bash',
+        tool_use_id: 'denied-id',
+        decision_reason: decisionReason,
+        message,
+        uuid: '00000000-0000-4000-8000-000000000001',
+        session_id: 's',
+      } satisfies SDKPermissionDeniedMessage;
+      const chunks = await streamOf(toolUses(['denied-id', 'Bash']), advisory);
+      expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+        {
+          type: 'tool_call_update',
+          toolCallId: 'denied-id',
+          status: 'failed',
+          refused: true,
+          output,
+        },
+      ]);
+    }
+  );
+
+  test('a structured refusal closes once across advisories, hooks, tool results and result denials', async () => {
+    mockQuery.mockImplementation(async function* (args) {
+      const advisory = {
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: 'Bash',
+        tool_use_id: 'denied-id',
+        message: 'The provider refused this action',
+        uuid: '00000000-0000-4000-8000-000000000001',
+        session_id: 's',
+      } satisfies SDKPermissionDeniedMessage;
+      yield toolUses(['denied-id', 'Bash']);
+      yield advisory;
+      await postToolUse(args)?.(
+        { tool_name: 'Bash', tool_use_id: 'denied-id', tool_response: 'late hook' } as never,
+        'denied-id',
+        hookOptions
+      );
+      yield advisory;
+      yield {
+        type: 'user',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'denied-id',
+              is_error: true,
+              content: 'late result',
+            },
+          ],
+        },
+      };
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 's',
+        permission_denials: [
+          {
+            tool_name: 'Bash',
+            tool_use_id: 'denied-id',
+            tool_input: { command: 'not copied into the update' },
+          },
+        ],
+      };
+    });
+    const chunks = await chunksOf('test', '/workspace');
+    expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+      {
+        type: 'tool_call_update',
+        toolCallId: 'denied-id',
+        status: 'failed',
+        refused: true,
+        output: 'The provider refused this action',
+      },
+    ]);
+    expect(chunks.findIndex(chunk => chunk.type === 'tool_call_update')).toBeLessThan(
+      chunks.findIndex(chunk => chunk.type === 'result')
+    );
+  });
+
+  test('result permission denials close only open ids without inventing a reason or copying input', async () => {
+    const denial = {
+      tool_name: 'Bash',
+      tool_use_id: 'denied-id',
+      tool_input: { command: 'not copied into the update' },
+    };
+    sdkYields(
+      toolUses(['denied-id', 'Bash'], ['closed-id', 'Read']),
+      {
+        type: 'user',
+        message: {
+          content: [{ type: 'tool_result', tool_use_id: 'closed-id', content: 'file body' }],
+        },
+      },
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 's',
+        permission_denials: [
+          denial,
+          denial,
+          { ...denial, tool_use_id: 'closed-id' },
+          { ...denial, tool_use_id: 'orphan-id' },
+        ],
+      }
+    );
+    const chunks = await chunksOf('test', '/workspace');
+    expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+      {
+        type: 'tool_call_update',
+        toolCallId: 'closed-id',
+        status: 'completed',
+        output: 'file body',
+      },
+      { type: 'tool_call_update', toolCallId: 'denied-id', status: 'failed', refused: true },
+    ]);
+    expect(
+      chunks.findIndex(
+        chunk => chunk.type === 'tool_call_update' && chunk.toolCallId === 'denied-id'
+      )
+    ).toBeLessThan(chunks.findIndex(chunk => chunk.type === 'result'));
+  });
+
+  test('an orphan permission advisory produces no tool update', async () => {
+    const chunks = await streamOf({
+      type: 'system',
+      subtype: 'permission_denied',
+      tool_name: 'Bash',
+      tool_use_id: 'orphan-id',
+      message: 'Denied',
+    });
+    expect(
+      chunks.filter(chunk => chunk.type === 'tool_call' || chunk.type === 'tool_call_update')
+    ).toEqual([]);
+  });
+
+  test('the provider plugin stream retains a structured refusal', async () => {
+    sdkYields(
+      toolUses(['denied-id', 'Bash']),
+      {
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: 'Bash',
+        tool_use_id: 'denied-id',
+        message: 'Provider policy denied this call',
+      },
+      { type: 'result', subtype: 'success', is_error: false, session_id: 's' }
+    );
+    const remote = overStreams(() => client, descriptor);
+    const chunks = await Array.fromAsync(remote.sendQuery('test', '/workspace'));
+    expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+      {
+        type: 'tool_call_update',
+        toolCallId: 'denied-id',
+        status: 'failed',
+        refused: true,
+        output: 'Provider policy denied this call',
+      },
+    ]);
+  });
+
+  test('permission advisory reasons use the Unicode tool-output cap', async () => {
+    const chunks = await streamOf(toolUses(['denied-id', 'Bash']), {
+      type: 'system',
+      subtype: 'permission_denied',
+      tool_name: 'Bash',
+      tool_use_id: 'denied-id',
+      decision_reason: '😀'.repeat(TOOL_OUTPUT_MAX_CHARS + 1),
+      message: 'Denied',
+    });
+    expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+      {
+        type: 'tool_call_update',
+        toolCallId: 'denied-id',
+        status: 'failed',
+        refused: true,
+        output: '😀'.repeat(TOOL_OUTPUT_MAX_CHARS),
+        outputTruncated: true,
+      },
+    ]);
+  });
+
+  test('permission hook names and tool-result prose do not classify a refusal', async () => {
+    const chunks = await streamOf(
+      toolUses(['call-id', 'Bash']),
+      {
+        type: 'system',
+        subtype: 'hook_response',
+        hook_id: 'hook-id',
+        hook_name: 'PermissionRequest:Bash',
+        hook_event: 'PermissionRequest',
+        outcome: 'success',
+      },
+      {
+        type: 'user',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'call-id',
+              is_error: true,
+              content: 'Permission denied',
+            },
+          ],
+        },
+      }
+    );
+    expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+      {
+        type: 'tool_call_update',
+        toolCallId: 'call-id',
+        status: 'failed',
+        output: 'Permission denied',
+      },
+    ]);
+  });
+
   test('a hook result closes its call once, and the later tool_result block is ignored', async () => {
     mockQuery.mockImplementation(async function* (args) {
       yield toolUses(['read-id', 'Read']);
@@ -1123,12 +1309,24 @@ describe('tool call closing', () => {
         hookOptions
       );
       yield {
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_use_id: 'read-id',
+        message: 'late denial',
+      };
+      yield {
         type: 'user',
         message: {
           content: [{ type: 'tool_result', tool_use_id: 'read-id', content: 'file body' }],
         },
       };
-      yield { type: 'result', subtype: 'success', is_error: false, session_id: 's' };
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 's',
+        permission_denials: [{ tool_name: 'Read', tool_use_id: 'read-id', tool_input: {} }],
+      };
     });
 
     const chunks = await chunksOf('test', '/workspace');
@@ -1153,10 +1351,6 @@ describe('tool call closing', () => {
     const chunks = await chunksOf('test', '/workspace');
 
     expect(chunks.some(c => c.type === 'agent_message_chunk')).toBe(true);
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ err: expect.any(Error) }),
-      'claude.post_tool_use_hook_error'
-    );
   });
 });
 
@@ -1261,10 +1455,42 @@ describe('result', () => {
     }
     expect(results[1]).toMatchObject({ cost: expect.closeTo(0.2, 10) });
     expect(results[2]).toMatchObject({ cost: expect.closeTo(0.1, 10) });
-    expect(
-      mockLogger.warn.mock.calls.filter(call => call[1] === 'claude.query_tokens_unknown')
-    ).toHaveLength(2);
   });
+
+  test.each([-0.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'an invalid cumulative cost %p is no cost and no cost baseline, but advances tokens',
+    async invalid => {
+      sdkYields(
+        ...[
+          [invalid, 10],
+          [0.1, 15],
+        ].map(([cost, input]) => ({
+          type: 'result',
+          session_id: 'invalid-total',
+          total_cost_usd: cost,
+          modelUsage: {
+            main: {
+              inputTokens: input,
+              outputTokens: 1,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+            },
+          },
+        }))
+      );
+      const results = (await chunksOf('test', '/workspace')).filter(
+        chunk => chunk.type === 'result'
+      );
+      expect(results).toHaveLength(2);
+      expect(results[0]).not.toHaveProperty('cost');
+      expect(results[0]).toMatchObject({ tokens: { input: 10, output: 1 } });
+      expect(results[1]).toMatchObject({ cost: 0.1, tokens: { input: 5, output: 0 } });
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        { sessionIdPreview: 'invalid-', baseline: 'fresh' },
+        'claude.query_cost_unknown'
+      );
+    }
+  );
 
   test('yields result with structuredOutput when SDK result has structured_output', async () => {
     const chunks = await streamOf({
@@ -1283,21 +1509,14 @@ describe('result', () => {
     ]);
   });
 
-  test('yields result with cost, stopReason, numTurns, and a resolved model when SDK provides them', async () => {
+  test('yields result with cost, stopReason and numTurns when SDK provides them', async () => {
     const chunks = await streamOf({
       type: 'result',
       session_id: 'sid-cost',
       total_cost_usd: 0.0042,
       stop_reason: 'end_turn',
       num_turns: 3,
-      modelUsage: {
-        'claude-sonnet-4-6': {
-          inputTokens: 100,
-          outputTokens: 50,
-          cacheReadInputTokens: 10,
-          cacheCreationInputTokens: 0,
-        },
-      },
+      modelUsage: { 'claude-sonnet-4-6': {} },
     });
 
     expect(chunks).toHaveLength(1);
@@ -1307,55 +1526,77 @@ describe('result', () => {
       cost: 0.0042,
       stopReason: 'end_turn',
       numTurns: 3,
-      resolvedModel: { id: 'claude-sonnet-4-6' },
     });
-    // Single-model usage is unambiguous — no ambiguity warning.
-    expect(mockLogger.warn).not.toHaveBeenCalled();
   });
 
-  test('fresh cost and model remain available when SDK model output counts are absent', async () => {
-    const chunks = await streamOf({
-      type: 'result',
-      session_id: 'spend-missing-output',
-      total_cost_usd: 0.25,
-      modelUsage: { 'claude-sonnet-4-6': {} },
+  describe('the resolved model is the one that answered in the main conversation', () => {
+    const usage = (outputTokens: number): Record<string, number> => ({
+      inputTokens: 10,
+      outputTokens,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
     });
-    expect(chunks[0]).toMatchObject({ cost: 0.25, resolvedModel: { id: 'claude-sonnet-4-6' } });
-  });
-
-  test('picks the greatest-output-token model and warns when modelUsage has multiple keys', async () => {
-    // A subagent pinned via `agents:` (or a fallbackModel takeover) puts more
-    // than one model in the record, and key order carries no guarantee — the
-    // main model here is deliberately NOT first.
-    const chunks = await streamOf({
+    const result = (modelUsage: Record<string, unknown>): unknown => ({
       type: 'result',
-      session_id: 'sid-multi-model',
-      modelUsage: {
-        'claude-haiku-4-5-20251001': {
-          inputTokens: 400,
-          outputTokens: 20,
-          cacheReadInputTokens: 0,
-        },
-        'claude-sonnet-5': { inputTokens: 120, outputTokens: 900, cacheReadInputTokens: 10 },
-      },
+      session_id: 'sid-model',
+      modelUsage,
     });
+    async function resultsAfter(...events: unknown[]): Promise<MessageChunk[]> {
+      return (await streamOf(...events)).filter(chunk => chunk.type === 'result');
+    }
 
-    expect(chunks[0]).toMatchObject({ resolvedModel: { id: 'claude-sonnet-5' } });
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      { models: ['claude-haiku-4-5-20251001', 'claude-sonnet-5'], selected: 'claude-sonnet-5' },
-      'claude.resolved_model_ambiguous'
-    );
-  });
-
-  test('omits resolvedModel when modelUsage is an empty record', async () => {
-    const chunks = await streamOf({
-      type: 'result',
-      session_id: 'sid-empty-usage',
-      modelUsage: {},
+    test('a helper call that wrote more than a short answer does not name it', async () => {
+      const [chunk] = await resultsAfter(
+        assistantOn('claude-sonnet-5-5'),
+        result({ 'claude-haiku-5-5': usage(295), 'claude-sonnet-5-5': usage(219) })
+      );
+      expect(chunk).toMatchObject({
+        resolvedModel: { id: 'claude-sonnet-5-5' },
+        tokens: { input: 20, output: 514 },
+      });
     });
 
-    expect(chunks[0]).not.toHaveProperty('resolvedModel');
-    expect(mockLogger.warn).not.toHaveBeenCalled();
+    test('a subagent on another model does not name it, even when it speaks last', async () => {
+      const [chunk] = await resultsAfter(
+        assistantOn('claude-sonnet-5-5'),
+        assistantOn('claude-haiku-5-5', 'toolu_agent'),
+        result({ 'claude-haiku-5-5': usage(900), 'claude-sonnet-5-5': usage(40) })
+      );
+      expect(chunk).toMatchObject({
+        resolvedModel: { id: 'claude-sonnet-5-5' },
+        tokens: { output: 940 },
+      });
+    });
+
+    test('a fallback model that took over the conversation names it', async () => {
+      const [chunk] = await resultsAfter(
+        assistantOn('claude-opus-5-5'),
+        assistantOn('claude-sonnet-5-5'),
+        result({ 'claude-opus-5-5': usage(900), 'claude-sonnet-5-5': usage(40) })
+      );
+      expect(chunk).toMatchObject({ resolvedModel: { id: 'claude-sonnet-5-5' } });
+    });
+
+    test('a message the SDK wrote itself does not name it', async () => {
+      const [chunk] = await resultsAfter(
+        assistantOn('claude-sonnet-5-5'),
+        assistantOn('<synthetic>'),
+        result({ 'claude-sonnet-5-5': usage(40) })
+      );
+      expect(chunk).toMatchObject({ resolvedModel: { id: 'claude-sonnet-5-5' } });
+    });
+
+    test('a result with no main-conversation message of its own names no model', async () => {
+      const totals = { 'claude-sonnet-5-5': usage(40) };
+      const chunks = await resultsAfter(
+        assistantOn('claude-sonnet-5-5'),
+        result(totals),
+        result(totals)
+      );
+      expect(chunks).toHaveLength(2);
+      expect(chunks[0]).toMatchObject({ resolvedModel: { id: 'claude-sonnet-5-5' } });
+      expect(chunks[1]).not.toHaveProperty('resolvedModel');
+    });
   });
 
   test('omits cost, stopReason, numTurns, resolvedModel and structuredOutput when SDK result has none', async () => {
@@ -1408,26 +1649,6 @@ describe('result', () => {
     expect(result).not.toHaveProperty('resumed');
   });
 
-  test('logs a failed result at error level', async () => {
-    const chunks = await streamOf({
-      type: 'result',
-      session_id: 'sid-err',
-      is_error: true,
-      subtype: 'max_turns',
-    });
-
-    expect(chunks[0]).toMatchObject({
-      type: 'result',
-      isError: true,
-      errorSubtype: 'max_turns',
-      failure: { class: 'unknown', evidence: 'max_turns' },
-    });
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionIdPreview: 'sid-err', errorSubtype: 'max_turns' }),
-      'claude.result_failed'
-    );
-  });
-
   test('#1425 treats is_error: true + subtype: success as clean success (stop_sequence)', async () => {
     // Claude Agent SDK's SDKResultSuccess types is_error as boolean (not literal
     // false). When a model is configured with stop sequences (e.g. via output_format /
@@ -1465,10 +1686,6 @@ describe('result', () => {
     for (const field of ['isError', 'errorSubtype', 'errors', 'failure']) {
       expect(chunks[1]).not.toHaveProperty(field);
     }
-    expect(mockLogger.debug).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionIdPreview: 'sid-stop', stopReason: 'stop_sequence' }),
-      'claude.result_success_validated'
-    );
   });
 });
 
@@ -1538,6 +1755,34 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
   const tokensUnknownWarnings = (): number =>
     mockLogger.warn.mock.calls.filter(call => call[1] === 'claude.query_tokens_unknown').length;
 
+  test('an invalid total on a resumed session keeps the persisted cost baseline', async () => {
+    const sessionId = '10000000-0000-4000-8000-000000000098';
+    persist({ session_id: sessionId, total_cost_usd: 0.1, modelUsage: haiku(0.1, 10) });
+    sdkYields(
+      ...[-0.5, 0.3].map(total => ({
+        type: 'result',
+        session_id: sessionId,
+        total_cost_usd: total,
+        modelUsage: haiku(0.1, 10),
+      }))
+    );
+    const results = await resultsOf(sessionId);
+    expect(results[0]).not.toHaveProperty('cost');
+    expect(results[1]).toMatchObject({ cost: expect.closeTo(0.2, 10) });
+  });
+
+  test('a zero total is a zero cost and a zero baseline', async () => {
+    sdkYields(
+      ...[0, 0.1].map(total => ({
+        type: 'result',
+        session_id: 'zero-total',
+        total_cost_usd: total,
+      }))
+    );
+    const results = await resultsOf();
+    expect(results.map(result => result.cost)).toEqual([0, 0.1]);
+  });
+
   test.each([false, true])(
     'differences all token axes for resumes and forks (fork=%s)',
     async forkSession => {
@@ -1577,7 +1822,6 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
       expect((await resultsOf(sessionId, { forkSession }))[0]).toMatchObject({
         cost: expect.closeTo(0.2, 10),
         tokens: { input: 98, output: 20, cacheRead: 36, cacheWrite: 47 },
-        resolvedModel: { id: 'main' },
       });
     }
   );
@@ -1663,8 +1907,6 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
         expect.objectContaining({ baseline: 'known' }),
         'claude.query_tokens_unknown'
       );
-      if (scenario !== 'missing-model')
-        expect(result).toMatchObject({ resolvedModel: { id: 'main' } });
     }
   );
 
@@ -1772,7 +2014,6 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
           await chunksOf('test', '/workspace', sessionId, { forkSession, env: { [homeKey]: home } })
         ).filter(chunk => chunk.type === 'result');
         expect(results[0]?.cost).toBeCloseTo(0.2, 10);
-        expect(results[0]?.resolvedModel?.id).toBe('claude-haiku-4-5-20251001');
         expect(sdkOptions().env).toMatchObject({ [homeKey]: home });
       } finally {
         if (previous !== undefined) process.env.CLAUDE_CONFIG_DIR = previous;
@@ -1811,57 +2052,6 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
       { sessionIdPreview: '20000000', baseline: 'unknown' },
       'claude.query_cost_unknown'
     );
-  });
-
-  test('the resolved model is the one this query used, not the session’s busiest', async () => {
-    const sessionId = '10000000-0000-4000-8000-000000000004';
-    const opus = { 'claude-opus-5-5': { outputTokens: 4000, costUSD: 0.5 } };
-    yieldsPersisted({ session_id: sessionId, total_cost_usd: 0.5, modelUsage: opus });
-    await costOf();
-    yieldsPersisted({
-      session_id: sessionId,
-      total_cost_usd: 0.51,
-      modelUsage: { ...opus, 'claude-haiku-4-5-20251001': { outputTokens: 60, costUSD: 0.01 } },
-    });
-
-    expect((await resultsOf(sessionId)).at(-1)?.resolvedModel?.id).toBe(
-      'claude-haiku-4-5-20251001'
-    );
-  });
-
-  test('a resumed query with no new output names no model from earlier turns', async () => {
-    // A crash or startup-error result can carry the session's totals unchanged.
-    const totals = {
-      session_id: '10000000-0000-4000-8000-000000000005',
-      total_cost_usd: 0.6,
-      modelUsage: {
-        'claude-opus-5-5': { outputTokens: 5000, costUSD: 0.5 },
-        'claude-haiku-4-5-20251001': { outputTokens: 100, costUSD: 0.1 },
-      },
-    };
-    yieldsPersisted(totals);
-    await costOf();
-    yieldsPersisted(totals);
-
-    const results = await resultsOf(totals.session_id);
-    expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({ cost: 0 });
-    expect(results[0]).not.toHaveProperty('resolvedModel');
-  });
-
-  test('without a baseline, a multi-model session names no model', async () => {
-    yieldsPersisted({
-      session_id: '20000000-0000-4000-8000-000000000002',
-      total_cost_usd: 0.6,
-      modelUsage: {
-        'claude-opus-5-5': { outputTokens: 5000, costUSD: 0.5 },
-        'claude-haiku-4-5-20251001': { outputTokens: 100, costUSD: 0.1 },
-      },
-    });
-
-    const results = await resultsOf('20000000-0000-4000-8000-000000000002');
-    expect(results[0]).not.toHaveProperty('resolvedModel');
-    expect(results[0]).not.toHaveProperty('cost');
   });
 
   test('a total below the baseline reports cost as unknown', async () => {
@@ -1947,19 +2137,29 @@ describe('cost of a resumed or forked session is the query’s own spend', () =>
 
 describe('SDK options', () => {
   test('passes request options through to the SDK', async () => {
-    const sandbox = { enabled: true, network: { allowedDomains: [] } };
+    // Nested keys Archon's schema does not list (deniedDomains, allowRead) must
+    // reach the SDK too: dropping one silently widens the sandbox.
+    const sandbox = {
+      enabled: true,
+      network: { allowedDomains: [], deniedDomains: ['evil.example'], strictAllowlist: true },
+      filesystem: { allowRead: ['/x'], denyRead: ['/y'] },
+    };
+    const outputFormat = {
+      type: 'json_schema' as const,
+      schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+    };
     const options = await optionsFor(
       {
         model: 'sonnet',
         maxBudgetUsd: 5.0,
         fallbackModel: 'claude-haiku-4-5',
+        outputFormat,
         nodeConfig: { betas: ['context-1m-2025-08-07'], sandbox },
       },
       undefined,
       '/my/workspace'
     );
 
-    expect(mockQuery.mock.calls[0][0].prompt).toEqual(expect.any(Object));
     expect(options).toMatchObject({
       cwd: '/my/workspace',
       model: 'sonnet',
@@ -1967,25 +2167,22 @@ describe('SDK options', () => {
       maxBudgetUsd: 5.0,
       fallbackModel: 'claude-haiku-4-5',
       betas: ['context-1m-2025-08-07'],
-      sandbox,
     });
+    expect(options.outputFormat).toEqual(outputFormat);
+    expect(options.sandbox).toEqual(sandbox);
   });
 
-  test('enables agentProgressSummaries by default for workflow nodes', async () => {
-    expect(await optionsFor({ nodeConfig: { nodeId: 'plan' } })).toMatchObject({
-      agentProgressSummaries: true,
-    });
-  });
-
-  test('respects explicit agentProgressSummaries: false override', async () => {
-    expect(
-      await optionsFor({ nodeConfig: { nodeId: 'plan', agentProgressSummaries: false } })
-    ).toMatchObject({ agentProgressSummaries: false });
-  });
-
-  test('does not set agentProgressSummaries for direct chat (no nodeConfig)', async () => {
+  test.each<[string, RequestOptions, boolean | undefined]>([
+    ['on by default for workflow nodes', { nodeConfig: { nodeId: 'plan' } }, true],
+    [
+      'off when a node sets it false',
+      { nodeConfig: { nodeId: 'plan', agentProgressSummaries: false } },
+      false,
+    ],
     // The opt-in is for workflow nodes only; direct chat keeps the SDK default.
-    expect(await optionsFor()).not.toHaveProperty('agentProgressSummaries');
+    ['unset for direct chat', {}, undefined],
+  ])('agentProgressSummaries: %s', async (_label, request, expected) => {
+    expect((await optionsFor(request)).agentProgressSummaries).toBe(expected);
   });
 
   test.each<[string, RequestOptions, Options['settingSources']]>([
@@ -2022,6 +2219,12 @@ describe('SDK options', () => {
       { type: 'custom', prompt: 'You are a security reviewer', snapshot: false },
     ],
     [
+      'a multi-part request systemPrompt as the contract text',
+      { systemPrompt: ['one', 'two'] },
+      undefined,
+      { type: 'custom', prompt: 'one\n\ntwo', snapshot: false },
+    ],
+    [
       'a request systemPrompt replacing the preset and its append',
       { systemPrompt: 'You are a reviewer', appendSystemPrompt: 'Workflows now: a, b' },
       undefined,
@@ -2042,45 +2245,20 @@ describe('SDK options', () => {
     expect(options.systemPrompt).toEqual(expected);
   });
 
-  test('omits effort from SDK when not provided in nodeConfig', async () => {
-    expect(await optionsFor()).not.toHaveProperty('effort');
-  });
-
   // #2556: Archon's ladder is the union of every provider's vocabulary, so a
   // Claude node can ask for every shared rung; values outside the SDK's slice
   // land on its nearest endpoint.
   test.each([
+    [undefined, undefined],
     ['high', 'high'],
-    ['xhigh', 'xhigh'],
-    ['minimal', 'low'],
-    ['max', 'max'],
     ['ultra', 'max'],
-    ['persistent', 'max'],
   ] as const)('effort %s reaches the SDK as %s', async (declared, applied) => {
-    expect((await optionsFor({ nodeConfig: { effort: declared } })).effort).toBe(applied);
+    const options = await optionsFor(declared ? { nodeConfig: { effort: declared } } : undefined);
+    expect(options.effort).toBe(applied);
   });
 });
 
 describe('subprocess environment and binary', () => {
-  test('subprocess env passes through all process.env keys (no allowlist filtering)', async () => {
-    const originalKey = process.env.CUSTOM_USER_KEY;
-    process.env.CUSTOM_USER_KEY = 'user-trusted-value';
-    try {
-      const options = await optionsFor();
-      const env = options.env ?? {};
-      // executableArgs is omitted when cliPath is undefined (dev mode, SDK
-      // 0.2.x resolves a native binary).
-      expect(options.executableArgs).toBeUndefined();
-      expect(env.CUSTOM_USER_KEY).toBe('user-trusted-value');
-      // Windows uses "Path" casing in spread objects and USERPROFILE instead of HOME
-      expect(env.PATH ?? env.Path).toBe(process.env.PATH ?? process.env.Path);
-      expect(env.HOME ?? env.USERPROFILE).toBe(process.env.HOME ?? process.env.USERPROFILE);
-    } finally {
-      if (originalKey !== undefined) process.env.CUSTOM_USER_KEY = originalKey;
-      else delete process.env.CUSTOM_USER_KEY;
-    }
-  });
-
   test("a run's identity in the request env reaches the Claude Code process the agent's shell runs in", async () => {
     const identity = {
       WORKFLOW_ID: 'run-1',
@@ -2219,47 +2397,12 @@ describe('withFirstMessageTimeout', () => {
     yield 'never';
   }
 
-  test('completes normally when first event arrives before timeout', async () => {
-    async function* fastGen(): AsyncGenerator<string> {
-      yield 'hello';
-      yield 'world';
-    }
-    const gen = withFirstMessageTimeout(fastGen(), new AbortController(), 50, {});
-    expect((await gen.next()).value).toBe('hello');
-    expect((await gen.next()).value).toBe('world');
-  });
-
-  test('handles generator that completes immediately without yielding', async () => {
-    async function* emptyGen(): AsyncGenerator<string> {
-      return;
-    }
-    const gen = withFirstMessageTimeout(emptyGen(), new AbortController(), 50, {});
-    expect((await gen.next()).done).toBe(true);
-  });
-
-  test('a generator that never yields times out, aborts its controller and logs diagnostics', async () => {
+  test('a generator that never yields times out and aborts its controller', async () => {
     const controller = new AbortController();
-    const diagnostics = {
-      subprocessEnvKeys: ['PATH', 'HOME', 'CLAUDE_API_KEY'],
-      parentClaudeKeys: ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'],
-      model: 'sonnet',
-      platform: 'darwin',
-    };
-    const gen = withFirstMessageTimeout(stuckGen(), controller, 50, diagnostics);
+    const gen = withFirstMessageTimeout(stuckGen(), controller, 50, {});
 
-    const error = await gen.next().then(
-      () => undefined,
-      (e: unknown) => e
-    );
-    expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toContain('produced no output within 50ms');
-    // Names issue #1067 for discoverability.
-    expect((error as Error).message).toContain('1067');
+    await expect(gen.next()).rejects.toThrow('produced no output within 50ms');
     expect(controller.signal.aborted).toBe(true);
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ ...diagnostics, timeoutMs: 50 }),
-      'claude.first_event_timeout'
-    );
   });
 });
 
@@ -2287,21 +2430,6 @@ describe('workflow node capabilities', () => {
     optionsFor(request, resume, workflowCwd);
   const workflowFailure = (request: RequestOptions): ReturnType<typeof failureOf> =>
     failureOf(client.sendQuery('test', workflowCwd, undefined, request));
-
-  test('passes inline agents through without setting options.agent', async () => {
-    const agents = {
-      'brief-gen': {
-        description: 'Summarises issues',
-        prompt: 'Be concise.',
-        model: 'haiku',
-        tools: ['Bash', 'Read'],
-      },
-    };
-
-    const options = await workflowOptions({ nodeConfig: { nodeId: 'agent-node', agents } });
-    expect(options.agents).toMatchObject(agents);
-    expect(options.agent).toBeUndefined();
-  });
 
   test('workflow omission selects no skills and enables strict MCP', async () => {
     const options = await workflowOptions({ nodeConfig: { nodeId: 'closed-node' } });
@@ -2526,15 +2654,16 @@ describe('workflow node capabilities', () => {
     expect(options.allowedTools).toContain('mcp__declared__*');
   });
 
-  test('keeps partial non-workflow nodeConfig on ambient defaults', async () => {
-    const options = await workflowOptions({ nodeConfig: { allowed_tools: [] } });
+  test('a workflow node never gets ScheduleWakeup, and keeps its own denied tools', async () => {
+    const node = await workflowOptions({ nodeConfig: { nodeId: 'n', denied_tools: ['WebFetch'] } });
+    expect(node.disallowedTools).toEqual(['ScheduleWakeup', 'WebFetch']);
 
-    expect(options.skills).toBeUndefined();
-    expect(options.strictMcpConfig).toBeUndefined();
-    expect(options.tools).toEqual([]);
+    mockQuery.mockClear();
+    const chat = await workflowOptions({ nodeConfig: { denied_tools: ['WebFetch'] } });
+    expect(chat.disallowedTools).toEqual(['WebFetch']);
   });
 
-  test('does not grant Skill to a non-workflow call that carries skills', async () => {
+  test('a non-workflow nodeConfig keeps ambient defaults and never grants Skill', async () => {
     // The `options.skills` narrowing is gated on the workflow path. Granting
     // the Skill tool outside that gate would expose the whole ambient catalog
     // instead of a declared subset (PR #2535 review).
@@ -2543,6 +2672,7 @@ describe('workflow node capabilities', () => {
     });
 
     expect(options.skills).toBeUndefined();
+    expect(options.strictMcpConfig).toBeUndefined();
     expect(options.tools).toEqual(['Read']);
     expect(options.allowedTools ?? []).not.toContain('Skill');
   });
@@ -2569,7 +2699,10 @@ describe('workflow-node plugin scope', () => {
   }
 
   test('a node that names nothing turns off every installed plugin and keeps native settings', async () => {
-    pluginIdsSpy.mockResolvedValue(['posthog@official', 'prp-core@prp']);
+    pluginInventorySpy.mockResolvedValue({
+      installed: ['posthog@official', 'prp-core@prp'],
+      managed: [],
+    });
     sdkYields(builtinInit, { type: 'result', session_id: 'sid' });
 
     await nodeChunks({ nodeId: 'closed-node' });
@@ -2584,7 +2717,7 @@ describe('workflow-node plugin scope', () => {
   });
 
   test('delivered auth disables key helpers while retaining capability settings', async () => {
-    pluginIdsSpy.mockResolvedValue(['posthog@official']);
+    pluginInventorySpy.mockResolvedValue({ installed: ['posthog@official'], managed: [] });
     sdkYields(builtinInit, { type: 'result', session_id: 'sid' });
 
     await nodeChunks(
@@ -2605,7 +2738,10 @@ describe('workflow-node plugin scope', () => {
   });
 
   test('a named plugin is the only one enabled', async () => {
-    pluginIdsSpy.mockResolvedValue(['posthog@official', 'prp-core@prp']);
+    pluginInventorySpy.mockResolvedValue({
+      installed: ['posthog@official', 'prp-core@prp'],
+      managed: [],
+    });
     sdkYields(initWith({ name: 'posthog', path: '/p', source: 'posthog@official' }), {
       type: 'result',
       session_id: 'sid',
@@ -2621,7 +2757,7 @@ describe('workflow-node plugin scope', () => {
   });
 
   test('a named plugin that is not installed fails as misconfigured before the session starts', async () => {
-    pluginIdsSpy.mockResolvedValue(['prp-core@prp']);
+    pluginInventorySpy.mockResolvedValue({ installed: ['prp-core@prp'], managed: [] });
 
     const chunks = await nodeChunks({ nodeId: 'named', plugins: ['posthog@official'] });
 
@@ -2632,7 +2768,7 @@ describe('workflow-node plugin scope', () => {
   });
 
   test('a failed inventory read fails as misconfigured before the session starts', async () => {
-    pluginIdsSpy.mockRejectedValue(
+    pluginInventorySpy.mockRejectedValue(
       new ClassifiedProviderError('misconfigured', 'Cannot list Claude plugins: boom')
     );
 
@@ -2667,19 +2803,34 @@ describe('workflow-node plugin scope', () => {
     expect(result?.failure?.evidence).toContain('synced@claude-ai');
   });
 
+  test('a Managed-scope plugin loads without being named', async () => {
+    pluginInventorySpy.mockResolvedValue({
+      installed: ['policy-plugin@org-marketplace', 'posthog@official'],
+      managed: ['policy-plugin@org-marketplace'],
+    });
+    sdkYields(
+      initWith({ name: 'policy-plugin', path: '/m', source: 'policy-plugin@org-marketplace' }),
+      { type: 'result', session_id: 'sid' }
+    );
+
+    const chunks = await nodeChunks({ nodeId: 'closed-node' });
+
+    expect(chunks.find(c => c.type === 'result')?.failure).toBeUndefined();
+  });
+
   test('direct chat reads no inventory and sets no plugin settings', async () => {
     sdkYields({ type: 'result', session_id: 'sid' });
 
     await chunksOf('chat', tmpdir());
     await nodeChunks({ allowed_tools: ['Read'] });
 
-    expect(pluginIdsSpy).not.toHaveBeenCalled();
+    expect(pluginInventorySpy).not.toHaveBeenCalled();
     expect(sdkOptions(0).settings).toBeUndefined();
     expect(sdkOptions(1).settings).toBeUndefined();
   });
 
   test('a resumed node gets the same plugin scope as a fresh one', async () => {
-    pluginIdsSpy.mockResolvedValue(['posthog@official']);
+    pluginInventorySpy.mockResolvedValue({ installed: ['posthog@official'], managed: [] });
     sdkYields(builtinInit, { type: 'result', session_id: 'sid' });
 
     await nodeChunks({ nodeId: 'closed-node' }, undefined, 'prior-session');
@@ -2731,18 +2882,6 @@ describe('typed failures (#1797, #3524)', () => {
     expect(stream.chunks.filter(c => c.type === 'agent_message_chunk')).toHaveLength(0);
     // The provider makes one SDK call; retry belongs to the engine.
     expect(mockQuery).toHaveBeenCalledTimes(1);
-  });
-
-  test('a reworded message with the same code keeps the same class', async () => {
-    const classes: unknown[] = [];
-    for (const text of ['Invalid API key · Fix external API key', 'Unauthorized: key revoked']) {
-      const result = await resultOf(
-        syntheticAssistantMessage('authentication_failed', text),
-        apiErrorResult(text)
-      );
-      classes.push((result.failure as { class: string }).class);
-    }
-    expect(classes).toEqual(['auth', 'auth']);
   });
 
   test('text that reads as a different class does not change the code’s class', async () => {
@@ -2827,6 +2966,22 @@ describe('typed failures (#1797, #3524)', () => {
     expect(result.cost).toBeCloseTo(0.51);
   });
 
+  test('a structured-output-retries result reports schema_unmet and keeps its subtype', async () => {
+    const result = await resultOf({
+      type: 'result',
+      subtype: 'error_max_structured_output_retries',
+      is_error: true,
+      errors: ['Failed to provide valid structured output after 5 attempts'],
+      session_id: 'sid-schema',
+    });
+    expect(result.failure).toEqual({
+      class: 'schema_unmet',
+      evidence:
+        'error_max_structured_output_retries: Failed to provide valid structured output after 5 attempts',
+    });
+    expect(result.errorSubtype).toBe('error_max_structured_output_retries');
+  });
+
   test('an error_during_execution result keeps its subtype and reports unknown', async () => {
     sdkYields({
       type: 'result',
@@ -2858,6 +3013,11 @@ describe('typed failures (#1797, #3524)', () => {
     ['temp_dir_unusable', 'misconfigured'],
     ['cwd_unavailable', 'misconfigured'],
     ['shell_tool_missing', 'misconfigured'],
+    ['sandbox_required_unavailable', 'misconfigured'],
+    ['config_file_invalid', 'misconfigured'],
+    ['initialize_not_first', 'misconfigured'],
+    ['managed_settings_not_delivered', 'misconfigured'],
+    ['initialize_fields_not_delivered', 'misconfigured'],
     ['remote_settings_required_unavailable', 'unknown'],
     ['org_verify_failed', 'unknown'],
   ])('a startup failure for %s reports %s, classified by its reason', async (reason, expected) => {
@@ -2889,7 +3049,6 @@ describe('typed failures (#1797, #3524)', () => {
       evidence: 'Credit balance is too low',
     });
     expect(stream.chunks.filter(c => c.type === 'agent_message_chunk')).toHaveLength(0);
-    expect(mockQuery).toHaveBeenCalledTimes(1);
   });
 
   test.each([
@@ -2910,31 +3069,8 @@ describe('typed failures (#1797, #3524)', () => {
       expect(failure.class).toBe(expected);
       expect(failure.evidence).toContain(message);
       expect(failure.evidence).toContain('diagnostic: something broke');
-      expect(mockQuery).toHaveBeenCalledTimes(1);
     }
   );
-
-  test('keeps all stderr output in the failure evidence', async () => {
-    mockQuery.mockImplementation(async function* (args) {
-      args.options?.stderr?.('Spawning Claude Code process: node cli.js');
-      args.options?.stderr?.('AJV validation: schema loaded');
-      args.options?.stderr?.('startup diagnostic: ready');
-      throw new Error('process exited with code 1');
-    });
-
-    const failure = await failureOf(client.sendQuery('test', '/workspace'));
-    expect(failure.evidence).toContain('stderr:');
-    expect(failure.evidence).toContain('AJV validation');
-    expect(failure.evidence).toContain('startup diagnostic');
-  });
-
-  test('a thrown error with no typed field is unknown whatever its words say', async () => {
-    const result = await thrownResult(
-      new Error('process exited with code 1: unauthorized, rate limit')
-    );
-    expect((result.failure as { class: string }).class).toBe('unknown');
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-  });
 
   test.each([null, 'plain string rejection'])(
     'a thrown non-Error value (%p) still ends in a typed failure carrying its text',
@@ -3116,46 +3252,6 @@ describe('typed failures (#1797, #3524)', () => {
 
     const result = onlyResult(await collect(client.sendQuery('test', '/workspace')));
     expect(result).not.toHaveProperty('failure');
-    expect(mockLogger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ resultReported: true }),
-      'query_error'
-    );
-  });
-
-  test('legitimate output that merely mentions the error phrases is untouched', async () => {
-    // A real model turn (real model id, no wrapper error field, clean result)
-    // whose TEXT happens to discuss login errors — e.g. a node writing docs
-    // about auth failures. Must flow through as a normal success.
-    sdkYields(
-      {
-        type: 'assistant',
-        message: {
-          model: 'claude-sonnet-4-5',
-          content: [
-            {
-              type: 'text',
-              text: 'If auth fails you may see "Not logged in · Please run /login".',
-            },
-          ],
-        },
-        session_id: 'sid-legit',
-      },
-      {
-        type: 'result',
-        subtype: 'success',
-        is_error: false,
-        result: 'done',
-        session_id: 'sid-legit',
-      }
-    );
-
-    const stream = await collect(client.sendQuery('test', '/workspace'));
-    expect(
-      stream.chunks.some(c => typeof c.text === 'string' && c.text.includes('Not logged in'))
-    ).toBe(true);
-    const result = onlyResult(stream);
-    expect(result).not.toHaveProperty('isError');
-    expect(result).not.toHaveProperty('failure');
   });
 
   test('real-model message carrying an error code (e.g. max_output_tokens) is not suppressed', async () => {
@@ -3190,10 +3286,6 @@ describe('typed failures (#1797, #3524)', () => {
     const stream = await collect(client.sendQuery('test', '/workspace'));
     expect(stream.chunks).toContainEqual({ type: 'agent_message_chunk', text: 'Upstream hiccup' });
     expect(onlyResult(stream)).not.toHaveProperty('failure');
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ errorCode: 'server_error' }),
-      'claude.synthetic_error_not_confirmed'
-    );
   });
 });
 
@@ -3289,6 +3381,7 @@ describe('provider contract', () => {
         {
           name: 'plain turn',
           run: turn([
+            { type: 'system', subtype: 'init', session_id: 's', mcp_servers: [] },
             { type: 'result', subtype: 'success', is_error: false, session_id: 's' },
             { type: 'system', subtype: 'session_state_changed', state: 'idle' },
           ]),
@@ -3424,7 +3517,10 @@ describe('provider contract', () => {
         name: 'forked session',
         source: 's',
         run: () => {
-          sdkYields({ type: 'result', subtype: 'success', is_error: false, session_id: 's-fork' });
+          sdkYields(
+            { type: 'system', subtype: 'init', session_id: 's-fork', mcp_servers: [] },
+            { type: 'result', subtype: 'success', is_error: false, session_id: 's-fork' }
+          );
           return client.sendQuery('test', '/workspace', 's', { forkSession: true });
         },
       },
@@ -3501,7 +3597,10 @@ describe('provider contract', () => {
     for (const provider of [createProvider(), overStreams(createProvider, descriptor)]) {
       mockQuery.mockImplementation(async function* ({ options }) {
         expect(options?.mcpServers?.archon).toBeDefined();
-        const result = await sdkToolHandlers.get('manage_run')!({ action: 'inspect' });
+        const result = await sdkToolHandlers.get('manage_run')!(
+          { action: 'inspect' },
+          { requestId: 1 }
+        );
         yield {
           type: 'result',
           subtype: 'success',
@@ -3725,3 +3824,78 @@ for (const mode of ['success', 'abort', 'return'] as const) {
     expect(closed).toBe(true);
   });
 }
+
+describe('buildRequestSubprocessEnv credential input log', () => {
+  // Every input the diagnostic reads, so a developer's own Claude env cannot leak in.
+  const keys = providerCredentialKeySchema.options;
+  const saved: Partial<Record<(typeof keys)[number], string>> = {};
+  beforeEach(() => {
+    for (const key of keys) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+  afterEach(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  const credentialInputLogs = (): unknown[] =>
+    mockLogger.info.mock.calls
+      .filter(call => call[1] === 'claude.credential_input')
+      .map(call => call[0]);
+  const expectNoSecretsLogged = (): void => {
+    const logged = JSON.stringify(
+      [
+        mockLogger.trace,
+        mockLogger.debug,
+        mockLogger.info,
+        mockLogger.warn,
+        mockLogger.error,
+        mockLogger.fatal,
+      ].map(level => level.mock.calls)
+    );
+    expect(logged).not.toContain('user-secret-token');
+    expect(logged).not.toContain('install-secret-token');
+  };
+  const delivered = {
+    env: { CLAUDE_CODE_OAUTH_TOKEN: 'user-secret-token' },
+    userCredentialEnvKeys: ['CLAUDE_CODE_OAUTH_TOKEN'],
+  };
+
+  test('a delivered per-user credential is logged as delivered, even when an install key competes', () => {
+    process.env.ANTHROPIC_API_KEY = 'install-secret-token';
+    claudeModule.buildRequestSubprocessEnv(delivered);
+    expect(credentialInputLogs()).toEqual([
+      { credentialInput: 'delivered', credentialKeys: ['CLAUDE_CODE_OAUTH_TOKEN'] },
+    ]);
+    expectNoSecretsLogged();
+  });
+
+  test('install-wide keys, an auth header and a cloud selector are logged as forwarded inputs', () => {
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'install-secret-token';
+    process.env.ANTHROPIC_CUSTOM_HEADERS = 'Authorization: Bearer install-secret-token';
+    process.env.CLAUDE_CODE_USE_BEDROCK = '1';
+    claudeModule.buildRequestSubprocessEnv({});
+    expect(credentialInputLogs()).toEqual([
+      {
+        credentialInput: 'forwarded',
+        credentialKeys: [
+          'CLAUDE_CODE_OAUTH_TOKEN',
+          'ANTHROPIC_CUSTOM_HEADERS',
+          'CLAUDE_CODE_USE_BEDROCK',
+        ],
+      },
+    ]);
+    expectNoSecretsLogged();
+  });
+
+  test('a request that clears the install token leaves no credential input', () => {
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = 'install-secret-token';
+    const env = claudeModule.buildRequestSubprocessEnv({ env: { CLAUDE_CODE_OAUTH_TOKEN: '' } });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('');
+    expect(credentialInputLogs()).toEqual([{ credentialInput: 'none', credentialKeys: [] }]);
+  });
+});

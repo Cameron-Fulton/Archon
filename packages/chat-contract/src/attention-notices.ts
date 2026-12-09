@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { chatApprovalDecisionSchema, chatAuthoredOutcomeSchema } from './run-events';
+import {
+  chatApprovalDecisionSchema,
+  chatAuthoredOutcomeSchema,
+  chatCompletedOutcomeSchema,
+} from './run-events';
 
 const id = z.string().min(1);
 /** An attention option: a decision plus what choosing it does, which a plugin may show. */
@@ -11,7 +15,9 @@ const pausedRun = { runId: id, workflowName: id, nodeId: id, pauseId: id.optiona
 /**
  * A run that needs attention, or the close of one a route was told about. `gate` is
  * answered with approve, reject or respond; `attention` with the `answer` run action,
- * or `resume` when it has no `pauseId` (a wait paused before answers existed).
+ * or `resume` when it has no `pauseId` (a wait paused before answers existed). `stalled` is a
+ * run still running whose open tool calls report no progress. It takes no answer, gets no
+ * follow-up, and is sent only to a plugin that declares `stallNotices`.
  */
 export const chatAttentionNoticeSchema = z.discriminatedUnion('type', [
   z.object({
@@ -41,8 +47,18 @@ export const chatAttentionNoticeSchema = z.discriminatedUnion('type', [
     runId: id,
     workflowName: id,
     status: z.enum(['completed', 'failed', 'cancelled']),
+    completedOutcome: chatCompletedOutcomeSchema.optional(),
     authoredOutcome: chatAuthoredOutcomeSchema.optional(),
     totalCostUsd: z.number().nonnegative().optional(),
+  }),
+  z.object({
+    type: z.literal('stalled'),
+    runId: id,
+    workflowName: id,
+    nodeId: id,
+    quietSince: z.iso.datetime(),
+    /** Names of the open tools; never a call's title, command line or output. */
+    tools: z.array(z.string()),
   }),
 ]);
 export type ChatAttentionNotice = z.infer<typeof chatAttentionNoticeSchema>;

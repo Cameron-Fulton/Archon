@@ -1,41 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test';
-import {
-  buildWorkflowPath,
-  buildSavePath,
-  getWorkflowGraph,
-  listWorkflows,
-  loadWorkflow,
-} from './workflows';
-
-describe('buildWorkflowPath', () => {
-  test('encodes both name and cwd', () => {
-    expect(buildWorkflowPath('my-flow', 'D:/Dynamous/Archon')).toBe(
-      '/api/workflows/my-flow?cwd=D%3A%2FDynamous%2FArchon'
-    );
-  });
-
-  test('encodes special characters in the name', () => {
-    expect(buildWorkflowPath('a b', '/repo')).toBe('/api/workflows/a%20b?cwd=%2Frepo');
-  });
-
-  test('uses encodeURIComponent (not encodeURI) — a literal % is escaped', () => {
-    expect(buildWorkflowPath('50%off', '/repo')).toBe('/api/workflows/50%25off?cwd=%2Frepo');
-  });
-});
-
-describe('buildSavePath', () => {
-  test('appends &source=project to the encoded cwd query', () => {
-    expect(buildSavePath('my-flow', '/repo', 'project')).toBe(
-      '/api/workflows/my-flow?cwd=%2Frepo&source=project'
-    );
-  });
-
-  test('appends &source=global', () => {
-    expect(buildSavePath('my-flow', '/repo', 'global')).toBe(
-      '/api/workflows/my-flow?cwd=%2Frepo&source=global'
-    );
-  });
-});
+import { getWorkflowGraph, listWorkflows, loadWorkflow } from './workflows';
 
 describe('listWorkflows — declared inputs survive the wire mapping (#2554)', () => {
   const originalFetch = globalThis.fetch;
@@ -45,10 +9,6 @@ describe('listWorkflows — declared inputs survive the wire mapping (#2554)', (
   });
 
   test("carries a workflow's declared inputs through to the console primitive", async () => {
-    // The console's run form depends on this field surviving `listWorkflows`, and the
-    // wire shape here is hand-rolled — it once omitted `inputs` entirely and still
-    // compiled, because a missing optional property satisfies the parameter type. This
-    // is the regression guard the compiler cannot be.
     globalThis.fetch = ((_input: RequestInfo | URL, _init?: RequestInit) =>
       Promise.resolve(
         new Response(
@@ -85,7 +45,8 @@ describe('getWorkflowGraph', () => {
     globalThis.fetch = originalFetch;
   });
 
-  test('projects wait nodes as wait rather than prompt', async () => {
+  test('draws each node under the kind the server serves', async () => {
+    // The list route sends normalized engine nodes with their closed kind under `kind`.
     globalThis.fetch = ((_input: RequestInfo | URL, _init?: RequestInit) =>
       Promise.resolve(
         new Response(
@@ -93,9 +54,14 @@ describe('getWorkflowGraph', () => {
             workflows: [
               {
                 workflow: {
-                  name: 'await-checks',
-                  description: 'waits for checks',
-                  nodes: [{ id: 'checks', wait: { event: 'checks.complete', deadline_ms: 1000 } }],
+                  name: 'deliver',
+                  description: 'delivers',
+                  nodes: [
+                    { id: 'sh', kind: 'bash', script: 'true', runtime: 'sh' },
+                    { id: 'child', kind: 'workflow', workflow: 'other', depends_on: ['sh'] },
+                    { id: 'rounds', kind: 'loop_group', depends_on: ['child'] },
+                    { id: 'fan', kind: 'compose_fan_out', include: 'body', depends_on: ['sh'] },
+                  ],
                 },
                 source: 'project',
               },
@@ -105,8 +71,11 @@ describe('getWorkflowGraph', () => {
         )
       )) as typeof fetch;
 
-    await expect(getWorkflowGraph('await-checks')).resolves.toEqual([
-      { id: 'checks', dependsOn: [], kind: 'wait' },
+    await expect(getWorkflowGraph('deliver')).resolves.toEqual([
+      { id: 'sh', dependsOn: [], kind: 'bash' },
+      { id: 'child', dependsOn: ['sh'], kind: 'workflow' },
+      { id: 'rounds', dependsOn: ['child'], kind: 'loop_group' },
+      { id: 'fan', dependsOn: ['sh'], kind: 'compose_fan_out' },
     ]);
   });
 });

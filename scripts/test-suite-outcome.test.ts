@@ -8,26 +8,45 @@ const WORKFLOW = readFileSync(resolve(import.meta.dir, '../.github/workflows/tes
 const GATED = jobGates(WORKFLOW);
 
 /**
- * The needs context of a round: `changes` decided `runTests`, and the workspace decision
- * follows it unless given, every other job as given.
+ * The needs context of a round: `changes` decided `runTests`, and every other decision follows
+ * it unless the workspace or push-only decision is given, every other job as given. The pack
+ * checks follow `runTests`, the scheduled-only files the push-only decision.
  */
 function needs(
   runTests: string,
   results: Record<string, string>,
-  runWorkspaceTests = runTests
+  runWorkspaceTests = runTests,
+  runPushOnly = runTests
 ): Record<string, NeedResult> {
   return {
     changes: {
       result: 'success',
-      outputs: { 'run-tests': runTests, 'run-workspace-tests': runWorkspaceTests },
+      outputs: {
+        'run-tests': runTests,
+        'run-workspace-tests': runWorkspaceTests,
+        'run-pack-tests': runTests,
+        'run-pack-fixtures': runTests,
+        'run-scheduled-tests': runPushOnly,
+        'run-full-matrix': runPushOnly,
+        'run-windows-full-suite': runPushOnly,
+        'run-docker-build': runPushOnly,
+        'run-serve-binary': runPushOnly,
+      },
     },
     ...Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }])),
   };
 }
 
-/** Every gated job skipped, as on a prose-only pull request or a push a pull request run proved. */
+/** Every gated job skipped, as on a prose-only pull request. */
 const decisionSkips = Object.fromEntries([...GATED.keys()].map(job => [job, 'skipped']));
 const ALWAYS = ['static'];
+const PUSH_ONLY_OUTPUTS = [
+  'run-scheduled-tests',
+  'run-full-matrix',
+  'run-windows-full-suite',
+  'run-docker-build',
+  'run-serve-binary',
+];
 const alwaysSuccess = Object.fromEntries(ALWAYS.map(job => [job, 'success']));
 const allSuccess = {
   ...Object.fromEntries([...GATED.keys()].map(job => [job, 'success'])),
@@ -36,8 +55,10 @@ const allSuccess = {
 
 describe('Test Suite aggregate outcome', () => {
   test('reads the gated jobs from test.yml; jobs that run for every event are not gated', () => {
-    expect(GATED.get('test')).toBe('run-workspace-tests');
-    expect(GATED.get('test-scripts')).toBe('run-tests');
+    expect(GATED.get('test')).toEqual(['run-workspace-tests']);
+    expect(GATED.get('test-scripts')).toEqual(['run-tests']);
+    expect(GATED.get('test-pack')).toEqual(['run-pack-tests', 'run-pack-fixtures']);
+    expect(GATED.get('scheduled-tests')).toEqual(['run-scheduled-tests']);
     expect(GATED.has('static')).toBe(false);
     expect(GATED.has('changes')).toBe(false);
   });
@@ -65,6 +86,60 @@ describe('Test Suite aggregate outcome', () => {
   test('passes the workspace shards skipped on their own decision while the suite runs', () => {
     const results = { ...allSuccess, test: 'skipped' };
     expect(testSuiteFailures(needs('true', results, 'false'), GATED)).toEqual([]);
+  });
+
+  test('passes a pull request that leaves the push-only jobs to the push', () => {
+    const pushOnly = [...GATED].flatMap(([job, outputs]) =>
+      outputs.every(output => PUSH_ONLY_OUTPUTS.includes(output)) ? [job] : []
+    );
+    const results = {
+      ...allSuccess,
+      ...Object.fromEntries(pushOnly.map(job => [job, 'skipped'])),
+    };
+    expect(testSuiteFailures(needs('true', results, 'true', 'false'), GATED)).toEqual([]);
+  });
+
+  test('passes a push to dev, which skips the whole Windows suite and the scheduled-only files', () => {
+    const decided = needs('true', allSuccess);
+    decided.changes.outputs = {
+      ...decided.changes.outputs,
+      'run-windows-full-suite': 'false',
+      'run-scheduled-tests': 'false',
+    };
+    const mainOnly = [...GATED].flatMap(([job, outputs]) =>
+      outputs.every(
+        output => output === 'run-windows-full-suite' || output === 'run-scheduled-tests'
+      )
+        ? [job]
+        : []
+    );
+    expect(mainOnly.sort()).toEqual([
+      'scheduled-tests',
+      'test-pack-windows',
+      'test-scripts-windows',
+      'test-windows',
+    ]);
+    for (const job of mainOnly) decided[job] = { result: 'skipped' };
+    expect(testSuiteFailures(decided, GATED)).toEqual([]);
+  });
+
+  test('a job gated on several decisions may skip only when every one of them is false', () => {
+    const decided = (tests: string, fixtures: string): Record<string, NeedResult> => {
+      const round = needs('true', { ...allSuccess, 'test-pack': 'skipped' });
+      round.changes.outputs = {
+        ...round.changes.outputs,
+        'run-pack-tests': tests,
+        'run-pack-fixtures': fixtures,
+      };
+      return round;
+    };
+    expect(testSuiteFailures(decided('false', 'false'), GATED)).toEqual([]);
+    expect(testSuiteFailures(decided('false', 'true'), GATED)).toEqual([
+      'test-pack finished with skipped',
+    ]);
+    expect(testSuiteFailures(decided('true', 'false'), GATED)).toEqual([
+      'test-pack finished with skipped',
+    ]);
   });
 
   test('fails the workspace shards skipped when their decision said to run them', () => {
@@ -96,12 +171,15 @@ describe('Test Suite aggregate outcome', () => {
 
   test('fails when the decision itself did not succeed or wrote no decision', () => {
     const failed = { ...needs('false', decisionSkips), changes: { result: 'failure' } };
-    expect(testSuiteFailures(failed, GATED)).toEqual([
-      'changes finished with failure and run-workspace-tests=undefined',
-      'changes finished with failure and run-tests=undefined',
-    ]);
-    expect(testSuiteFailures(needs('', decisionSkips, 'false'), GATED)).toEqual([
+    expect(testSuiteFailures(failed, GATED).sort()).toEqual(
+      [...new Set([...GATED.values()].flat())]
+        .map(output => `changes finished with failure and ${output}=undefined`)
+        .sort()
+    );
+    expect(testSuiteFailures(needs('', decisionSkips, 'false', 'false'), GATED)).toEqual([
       'changes finished with success and run-tests=',
+      'changes finished with success and run-pack-tests=',
+      'changes finished with success and run-pack-fixtures=',
     ]);
   });
 
@@ -143,19 +221,65 @@ describe('CI wiring', () => {
     expect(record(jobs.test).if).toBe("needs.changes.outputs.run-workspace-tests == 'true'");
     expect(record(jobs['test-scripts']).needs).toBe('changes');
     expect(record(jobs['test-scripts']).if).toBe("needs.changes.outputs.run-tests == 'true'");
+    // A run that selects neither pack check takes no runner for the pack job.
+    expect(record(jobs['test-pack']).if).toBe(
+      "needs.changes.outputs.run-pack-tests == 'true' || needs.changes.outputs.run-pack-fixtures == 'true'"
+    );
   });
 
-  test('publishes the workspace decision from the deciding step', () => {
+  // An undeclared or misspelled output reads as empty, and a step gated on it skips while the
+  // job, and so the aggregate, stays green.
+  // A pull request leaves these to the push unless its change selects them. An ungated job on
+  // another OS would put its queue time back on every pull request.
+  test('every job off Linux, and both builds, run only on a push-only decision', () => {
+    const gate = (id: string): unknown => record(jobs[id]).if;
+    const offLinux = Object.keys(jobs).filter(id => {
+      const job = record(jobs[id]);
+      const os = record(record(job.strategy ?? {}).matrix ?? {}).os ?? job['runs-on'];
+      return JSON.stringify(os) !== '"ubuntu-latest"';
+    });
+    expect(offLinux.sort()).toEqual([
+      'file-store-primitives-macos',
+      'serve-binary',
+      'test-pack-windows',
+      'test-scripts-windows',
+      'test-windows',
+      'windows-set',
+    ]);
+    for (const id of ['file-store-primitives-macos', 'windows-set']) {
+      expect({ id, if: gate(id) }).toEqual({
+        id,
+        if: "needs.changes.outputs.run-full-matrix == 'true'",
+      });
+    }
+    for (const id of ['test-pack-windows', 'test-scripts-windows', 'test-windows']) {
+      expect({ id, if: gate(id) }).toEqual({
+        id,
+        if: "needs.changes.outputs.run-windows-full-suite == 'true'",
+      });
+    }
+    expect(gate('serve-binary')).toBe("needs.changes.outputs.run-serve-binary == 'true'");
+    expect(gate('docker-build')).toBe("needs.changes.outputs.run-docker-build == 'true'");
+  });
+
+  test.each([
+    'workspace-tests',
+    'pack-tests',
+    'pack-fixtures',
+    'full-matrix',
+    'windows-full-suite',
+    'scheduled-tests',
+    'docker-build',
+    'serve-binary',
+  ])('publishes the %s decision from the deciding step', mode => {
+    const output = `run-${mode}`;
+    const variable = output.replaceAll('-', '_');
     const changes = record(jobs.changes);
-    expect(record(changes.outputs)['run-workspace-tests']).toBe(
-      '${{ steps.decision.outputs.run-workspace-tests }}'
-    );
+    expect(record(changes.outputs)[output]).toBe(`\${{ steps.decision.outputs.${output} }}`);
     const decision = jobSteps(changes).find(step => step.id === 'decision');
     expect(decision?.run).toContain(
-      'run_workspace_tests=$(bun scripts/should-run-test-suite.ts --workspace-tests)'
+      `${variable}=$(bun scripts/should-run-test-suite.ts --${mode})`
     );
-    expect(decision?.run).toContain(
-      'echo "run-workspace-tests=$run_workspace_tests" >> "$GITHUB_OUTPUT"'
-    );
+    expect(decision?.run).toContain(`echo "${output}=$${variable}" >> "$GITHUB_OUTPUT"`);
   });
 });

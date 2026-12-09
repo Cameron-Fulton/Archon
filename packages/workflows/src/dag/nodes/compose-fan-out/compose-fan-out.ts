@@ -1,4 +1,4 @@
-import { ParentStatusReadError } from '../../../parent-status-read';
+import { readUnknownOutcomes, type UnknownOutcome } from '../../../unknown-outcome';
 import { finishNodeExecution } from '../../../node-execution';
 import { serializeNodeOutput, type NodeExecutionResult } from '../../../node-record-serialization';
 import { type NodeExecutionRecord, type NodeFailureKind } from '../../../schemas/node-execution';
@@ -18,7 +18,7 @@ import { resolveWorkflowName } from '../../../router';
 import type { WorkflowDeps } from '../../../deps';
 import type { TokenUsage } from '@archon/provider-contract';
 import { type ProviderFailure } from '@archon/provider-contract';
-import type { ComposeFanOutNode, ResolvedWorkflow, WorkflowRunStatus } from '../../../schemas';
+import type { ComposeFanOutNode, ResolvedWorkflow } from '../../../schemas';
 import type { DagResumeSnapshot } from '../../../store';
 import { type IncludeCommandContent, isIncludeCommandReadError } from '../../../compiled-command';
 import { mapWithLimit } from '../../../utils/map-with-limit';
@@ -29,11 +29,9 @@ import { getLog } from '../../log';
 import { sumReportedCost, sumFanOutTokens } from '../../usage';
 import { RunSourceUnreadableError, settledValuesOrThrow } from '../../node-source';
 import { beginExecution, type RunLayersContext } from '../../run-context';
-import {
-  planComposeInstances,
-  resolveComposeItems,
-  type ComposeFanOutFailure,
-} from './compose-fan-out-expansion';
+import { readRunStatusAtBoundary, runAcceptsWork } from '../../run-control';
+import { resolveFanOutItems, unfinishedFanOutNotice } from '../fan-out-shared';
+import { planComposeInstances, type ComposeFanOutFailure } from './compose-fan-out-expansion';
 import { runComposeInstance } from './compose-fan-out-instance';
 import { joinComposeOutcomes } from './compose-fan-out-join';
 
@@ -90,11 +88,14 @@ export async function resolveFanOutChildDefinition(
     // Verified first, so a capture this host cannot read throws a typed error rather
     // than surfacing as a discovery error string.
     verifiedFiles = await assertWorkflowSourceIntegrity(sourceRoots);
+    // The parent run was admitted, so its target is judged as admitted too: a command
+    // emptied since then fails its node in the instance, not the target lookup.
     const { workflows, support, errors } = await discoverWorkflowsWithConfig(
       cwd,
       deps.loadConfig,
       deps.providers,
-      sourceRoots
+      sourceRoots,
+      { admittedRun: true }
     );
     // Discovery qualified a pack's composed targets to that pack, so a support workflow
     // is reachable here only by the composition that names it.
@@ -198,15 +199,12 @@ async function readParentStatus(
   node: ComposeFanOutNode
 ): Promise<'accepting' | 'stopped'> {
   const parentRunId = ctx.workflowRun.id;
-  let runStatus: WorkflowRunStatus | null;
-  try {
-    runStatus = await ctx.deps.store.getWorkflowRunStatus(parentRunId);
-  } catch (err) {
-    throw new ParentStatusReadError(parentRunId, ctx.stepNamePrefix + node.id, err);
-  }
-  const claimedWorkMayFinishPaused =
-    runStatus === 'paused' && ctx.claimedWorkPausePolicy === 'finish_through_parent_pause';
-  if (runStatus === 'running' || claimedWorkMayFinishPaused) return 'accepting';
+  const runStatus = await readRunStatusAtBoundary(
+    ctx.deps.store,
+    parentRunId,
+    ctx.stepNamePrefix + node.id
+  );
+  if (runAcceptsWork(runStatus, ctx.claimedWorkPausePolicy)) return 'accepting';
   getLog().info(
     { parentRunId, nodeId: node.id, runStatus },
     'workflow.compose_fan_out_interrupted'
@@ -305,8 +303,15 @@ export async function executeComposeFanOutNode(
   const fanOutScopeName =
     ctx.stepNamePrefix + composeFanOutScopeSegment(node.id, ctx.loopGroupPath);
   let resumeSnapshot: DagResumeSnapshot;
+  let unknownOutcomes: readonly UnknownOutcome[];
   try {
     resumeSnapshot = await deps.store.getDagResumeSnapshot(parentRun.id);
+    // Read once for every instance, and only when some failure's outcome is unknown.
+    unknownOutcomes = [...resumeSnapshot.failedNodes.values()].some(
+      failure => failure.failureKind === 'outcome_unknown'
+    )
+      ? await readUnknownOutcomes(deps.store, parentRun)
+      : [];
   } catch (err) {
     const msg =
       `composed fan-out node '${node.id}' could not load durable resume state: ` +
@@ -319,7 +324,7 @@ export async function executeComposeFanOutNode(
   }
   const persistedSnapshots = resumeSnapshot.fanOutSnapshots.get(fanOutScopeName);
 
-  const currentItems = resolveComposeItems(node, ctx, fanOut);
+  const currentItems = resolveFanOutItems(node, ctx, fanOut);
   if ('error' in currentItems && persistedSnapshots === undefined) {
     return failWith({
       error: currentItems.error,
@@ -370,7 +375,7 @@ export async function executeComposeFanOutNode(
   }
 
   // Execute incomplete identities through a bounded sliding window.
-  const scope = { ctx, node, fanOutScopeName, resumeSnapshot, ...body };
+  const scope = { ctx, node, fanOutScopeName, resumeSnapshot, unknownOutcomes, ...body };
   const settled = await mapWithLimit(snapshots, fanOut.max_parallel, snapshot =>
     runComposeInstance(scope, snapshot)
   );
@@ -410,12 +415,34 @@ export async function executeComposeFanOutNode(
       joined.providerFailure
     );
   }
-  return writeCompleted(
+  const completed = await writeCompleted(
     JSON.stringify(joined.elements),
     totalCostUsd,
     totalTokens,
     joined.elements
   );
+  // The node completed by its join; the qualification goes out only after that durable
+  // write, through a notifier that never throws, so delivery cannot fail completed work.
+  if (joined.unfinished > 0) {
+    getLog().warn(
+      {
+        parentRunId: parentRun.id,
+        nodeId: node.id,
+        unfinished: joined.unfinished,
+        total: snapshots.length,
+      },
+      'workflow.compose_fan_out_completed_with_unfinished_instances'
+    );
+    await notify(
+      unfinishedFanOutNotice(
+        { title: 'Composed fan-out', nodeId: node.id },
+        'instances',
+        // No pointer: compose stores no per-slot record (`fan_out_outcome`) for a view to show.
+        `${String(joined.unfinished)} of ${String(snapshots.length)} instances did not complete`
+      )
+    );
+  }
+  return completed;
 }
 
 function interruptedFanOutResult(

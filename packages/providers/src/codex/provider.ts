@@ -3,12 +3,15 @@
  * `toolFreeStructuredOutputModels`), driven over the `codex app-server`
  * JSON-RPC protocol so a failed turn reports a typed `codexErrorInfo`.
  */
-import { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { GetAccountResponse } from './protocol/v2/GetAccountResponse';
+import {
+  accountResponseSchema,
+  nativeAccountStatus,
+  type NativeAccount,
+} from './native-account-status';
 import type { JsonValue } from './protocol/serde_json/JsonValue';
 import type {
   CredentialStatus,
@@ -31,7 +34,6 @@ import {
 import { sessionPreview } from '@archon/provider-contract';
 import { failureResult } from '../shared/failure';
 import { diagnoseBinary } from '../shared/binary-diagnostics';
-import { readCodexSetupEnv, formatCodexSetupDeprecation } from './setup-env';
 import { parseCodexConfig, type CodexProviderDefaults } from './config';
 import { buildCodexNativeTools } from './native-tools';
 import { CODEX_CAPABILITIES } from './capabilities';
@@ -39,11 +41,11 @@ import { CODEX_CREDENTIAL_ENV } from './credential-env';
 import { type CodexBinary, resolveCodexBinaryWithSource } from './binary-resolver';
 import { BUNDLED_VERSION, createLogger } from '@archon/paths';
 import { closeOpenToolCalls } from '../shared/tool-calls';
+import { settlesWithin } from '../shared/settles-within';
 import {
   AppServerConnection,
   ConnectionClosedError,
   JsonRpcError,
-  settlesWithin,
   type Spawner,
   type ProcessGroupOwner,
 } from './app-server';
@@ -69,16 +71,6 @@ function getLog(): ReturnType<typeof createLogger> {
   if (!cachedLog) cachedLog = createLogger('provider.codex');
   return cachedLog;
 }
-
-/**
- * The `account/read` fields the login check decides on. The account's own fields (type,
- * plan, email) are left unvalidated, so a Codex that adds an account type, a plan or a
- * field still reads as logged in.
- */
-const accountResponseSchema = z.object({
-  account: z.object({}).nullable(),
-  requiresOpenaiAuth: z.boolean(),
-}) satisfies z.ZodType<Pick<GetAccountResponse, 'requiresOpenaiAuth'>>;
 
 const TOOL_SESSION_MARKER = 'archon-codex-tools';
 const codexSessionId = {
@@ -251,22 +243,12 @@ export class CodexProvider implements IAgentProvider {
     request: Parameters<NonNullable<IAgentProvider['diagnose']>>[0]
   ): Promise<ProviderDiagnostics> {
     const config = parseCodexConfig(request.assistantConfig ?? {});
-    const diagnostics = await diagnoseBinary(
+    return diagnoseBinary(
       'codex-binary',
       'Codex binary',
       () => resolveCodexBinaryWithSource(config.codexBinaryPath),
       request.signal
     );
-    const { deprecated } = readCodexSetupEnv(process.env);
-    diagnostics.checks.push({
-      id: 'codex-setup-env',
-      label: 'Codex setup environment',
-      status: deprecated.length ? 'warn' : 'ok',
-      message: deprecated.length
-        ? formatCodexSetupDeprecation(deprecated)
-        : 'No deprecated Codex setup variables',
-    });
-    return diagnostics;
   }
 
   /**
@@ -290,7 +272,7 @@ export class CodexProvider implements IAgentProvider {
       signal.throwIfAborted();
       if (codexLogin(env)) return { state: 'usable', source: 'native' };
       // Created only once a process is due: every await below races it, so its rejection
-      // is always observed. One subscription spans both processes and their cleanup.
+      // is always observed.
       const aborted = new Promise<never>((_resolve, reject) => {
         onAbort = (): void => {
           const reason: unknown = signal.reason;
@@ -299,12 +281,11 @@ export class CodexProvider implements IAgentProvider {
         signal.addEventListener('abort', onAbort, { once: true });
       });
       const binary = await Promise.race([aborted, resolveBinary()]);
-      const status = await this.readNativeAccount(binary, env, signal, aborted);
+      const status = await this.readNativeAccount(binary, env, false, signal, aborted);
       if (status.state !== 'unusable') return status;
-      // Concurrent Codex processes can refresh the same native login. The losing process
-      // retains its rejected token even after the winner saves a working one. A new process
-      // reloads that login; it must still pass the refresh check within the caller's deadline.
-      const rechecked = await this.readNativeAccount(binary, env, signal, aborted);
+      const refreshed = await this.readNativeAccount(binary, env, true, signal, aborted);
+      if (refreshed.state !== 'unusable') return refreshed;
+      const rechecked = await this.readNativeAccount(binary, env, false, signal, aborted);
       getLog().info({ state: rechecked.state }, 'codex.native_login_rechecked');
       return rechecked;
     } catch (error) {
@@ -330,6 +311,7 @@ export class CodexProvider implements IAgentProvider {
   private async readNativeAccount(
     binary: CodexBinary,
     env: Record<string, string>,
+    refreshToken: boolean,
     signal: AbortSignal,
     aborted: Promise<never>
   ): Promise<CredentialStatus> {
@@ -337,7 +319,8 @@ export class CodexProvider implements IAgentProvider {
     const connection = AppServerConnection.start(binary, [], env, this.spawner, {
       processGroupOwner: this.processGroupOwner,
     });
-    let response: unknown;
+    let account: NativeAccount | undefined;
+    let authStatus: unknown;
     const errors: string[] = [];
     try {
       await Promise.race([
@@ -348,12 +331,19 @@ export class CodexProvider implements IAgentProvider {
         }),
       ]);
       connection.notify('initialized');
-      response = await Promise.race([
-        aborted,
-        // Ask for a refresh so a revoked sign-in reads as no account. A turn never sends
-        // account/read, so this refresh is the check's own.
-        connection.request('account/read', { refreshToken: true }),
-      ]);
+      account = accountResponseSchema.safeParse(
+        await Promise.race([aborted, connection.request('account/read', { refreshToken })])
+      ).data;
+      // account/read answers null both for no login and for a stored login that cannot be
+      // refreshed. Codex's auth manager tells them apart from whichever store
+      // `cli_auth_credentials_store` selects. Asked only here, so a Codex that fails it
+      // cannot turn a usable login into a failed check.
+      if (account?.account === null && account.requiresOpenaiAuth) {
+        authStatus = await Promise.race([
+          aborted,
+          connection.request('getAuthStatus', { includeToken: false, refreshToken: false }),
+        ]);
+      }
     } catch (error) {
       errors.push(
         error instanceof ConnectionClosedError
@@ -371,25 +361,7 @@ export class CodexProvider implements IAgentProvider {
       throw connection.closedError(end, errors);
     }
     if (errors.length) throw new Error(errors.join('\n'));
-    const validated = accountResponseSchema.safeParse(response);
-    if (!validated.success) {
-      return {
-        state: 'check_failed',
-        source: 'native',
-        evidence: 'Codex account/read returned an invalid protocol response.',
-      };
-    }
-    const { account, requiresOpenaiAuth } = validated.data;
-    if (account !== null) return { state: 'usable', source: 'native' };
-    // A model provider configured in Codex that needs no OpenAI login authenticates on its
-    // own terms, which account/read does not report.
-    if (!requiresOpenaiAuth) return { state: 'not_checked', source: 'native' };
-    return {
-      state: 'unusable',
-      source: 'native',
-      evidence:
-        'Codex reports no usable login: it is not signed in, or its sign-in could not be refreshed. Run `codex login`.',
-    };
+    return nativeAccountStatus(account, authStatus);
   }
 
   getCapabilities(): ProviderCapabilities {
@@ -404,8 +376,9 @@ export class CodexProvider implements IAgentProvider {
    * On a model listed in `toolFreeStructuredOutputModels`, a call with an output schema is
    * two turns on one thread: the tool turn without the schema, then, on a second process
    * that resumes the thread with Archon's and the model catalog's tools off, a turn with the
-   * schema. The tool turn's success result is held back; the final turn's result is the
-   * call's only one.
+   * schema. The tool turn's success result is held back and its usage goes on the final turn's
+   * first result. A later result, from subagents still running at that turn's end, carries only
+   * the usage they reported since.
    */
   async *sendQuery(
     prompt: string,
@@ -435,6 +408,13 @@ export class CodexProvider implements IAgentProvider {
       requestOptions?.env,
       requestOptions?.userCredentialEnvKeys
     );
+    const config = {
+      ...launch.config,
+      modelReasoningEffort: resolveModelReasoningEffort(
+        requestOptions?.nodeConfig,
+        launch.config.modelReasoningEffort
+      ),
+    };
     const model = requestOptions?.model ?? launch.config.model;
     const titleRequest = requestOptions?.purpose === 'title-generation';
     const nativeTools = titleRequest ? undefined : requestOptions?.nativeTools;
@@ -462,8 +442,8 @@ export class CodexProvider implements IAgentProvider {
         model,
         titleRequest,
         nodePlugins,
-        threadConfig: buildThreadConfig(launch.config, mcpServers, nodePlugins !== undefined),
-        modelReasoningEffort: launch.config.modelReasoningEffort,
+        threadConfig: buildThreadConfig(config, mcpServers, nodePlugins !== undefined),
+        modelReasoningEffort: config.modelReasoningEffort,
         splitsStructuredOutput: !titleRequest && splitsStructuredOutput(launch.config, model),
         run,
       });
@@ -486,13 +466,19 @@ export class CodexProvider implements IAgentProvider {
       // An abort while the setup above awaited found no process to stop.
       if (abortSignal?.aborted) throw new Error('Query aborted');
 
-      yield* reportedTurn(streamTurn({ ...request, connection: run.connection }), call, {
+      // Engine texts go to the tool turn only: a split call's tool-free final turn is short.
+      const toolTurn = {
+        ...request,
+        connection: run.connection,
+        turnMessages: requestOptions?.turnMessages,
+      };
+      yield* reportedTurn(streamTurn(toolTurn), call, {
         holdsSuccess: finalTurn !== undefined,
         catalogId,
         abortSignal,
       });
       if (call.toolTurnResult && finalTurn) {
-        const finalRequest = finalTurnRequestOf(request, finalTurn.turnParams, launch.config);
+        const finalRequest = finalTurnRequestOf(request, finalTurn.turnParams, config);
         yield* this.finalTurn(
           run,
           finalRequest,
@@ -645,10 +631,14 @@ async function* reportedTurn(
   for await (const chunk of closeOpenToolCalls(stream, { resultEndsTurn: true })) {
     if (chunk.type === 'result') {
       if (turn.holdsSuccess && !chunk.failure) {
-        call.toolTurnResult = chunk;
+        // A turn's later result adds the usage its subagents reported after its first.
+        call.toolTurnResult = withToolTurnOf(chunk, call.toolTurnResult);
         continue;
       }
       withToolTurnOf(chunk, call.toolTurnResult);
+      // The first result carries the tool turn's tokens; a later one, which a final turn whose
+      // subagents outlive its first result reports, carries only the usage reported since.
+      if (call.toolTurnResult) call.toolTurnResult = { ...call.toolTurnResult, tokens: undefined };
       reportResult(chunk, turn.abortSignal, turn.catalogId);
       call.resultReported = true;
     }
@@ -707,10 +697,7 @@ function turnRequestOf(
   finalTurn: { model: string; turnParams: TurnRequest['turnParams'] } | undefined;
 } {
   const { outputSchema, hasOutputFormat } = buildOutputSchema(requestOptions);
-  const effort = resolveModelReasoningEffort(
-    requestOptions?.nodeConfig,
-    inputs.modelReasoningEffort
-  );
+  const effort = inputs.modelReasoningEffort;
   const { model, run } = inputs;
   // `splitsStructuredOutput` implies a model; the check narrows it for the final turn.
   const split = inputs.splitsStructuredOutput && outputSchema !== undefined && model !== undefined;

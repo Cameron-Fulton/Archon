@@ -3,9 +3,8 @@ import { toPersistedMessageMetadata } from '@archon/core/types';
 /**
  * The server as a resource-start host.
  *
- * The server drains only the host ID the operator names in `ARCHON_TRIGGER_HOST`; it
- * never infers one, because bindings choose their execution host and a guessed ID
- * could run another machine's work. Drains run after a webhook receipt commits and on
+ * The server drains one host ID: `ARCHON_TRIGGER_HOST`, or the machine's host name, the
+ * same default `archon pack bindings` writes (`defaultTriggerHost`). Drains run after a webhook receipt commits and on
  * every continuation-scheduler tick, so queued work advances once its blocker ends
  * without an external cron. Admitted runs start in-process through the engine port.
  */
@@ -13,6 +12,7 @@ import {
   drainResourceStartHost,
   startAdmittedResourceStart,
 } from '@archon/core/workflows/resource-start-host';
+import type { StartedExecutor } from '@archon/core/workflows/start-executor';
 import { createLogger } from '@archon/paths';
 import { HeadlessPlatform } from '@archon/core/workflows/headless-platform';
 
@@ -30,7 +30,7 @@ export function createServerResourceStartHost(
   hostId: string,
   host: WorkflowHost
 ): ServerResourceStartHost {
-  const startAdmitted = async (requestId: string): Promise<void> => {
+  const startAdmitted = async (requestId: string): Promise<StartedExecutor> => {
     // Not awaited: a run can take hours and must not hold the drain or a webhook ACK.
     void startAdmittedResourceStart({
       requestId,
@@ -61,9 +61,8 @@ export function createServerResourceStartHost(
         }
       })
       .catch((error: unknown) => {
-        // A failure before the engine claims the run leaves it pending and holding its
-        // slot; nothing retries it. Name the run (a request's ID is its run's ID) and
-        // the command that shows the operator's retry and abandon options.
+        // Preparation errors are recorded under ownership; an unowned failure or an
+        // ambiguous submission may still need operator recovery through inspection.
         log.error(
           {
             err: error as Error,
@@ -74,6 +73,8 @@ export function createServerResourceStartHost(
           'resource_start.start_failed'
         );
       });
+    // The server runs it in-process, so the executor is this process.
+    return { pid: process.pid };
   };
 
   let running: Promise<void> | undefined;

@@ -101,7 +101,7 @@
   /* Typography — Geist, with the SS01/CV11 alternates the brand uses. */
   font-family: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   font-feature-settings: "ss01", "cv11";
-  letter-spacing: -0.005em;
+  letter-spacing: var(--tracking-console-body);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -120,15 +120,7 @@
 /* Heading tightening — brand uses -0.028em for big titles. */
 .console-root h1,
 .console-root h2 {
-  letter-spacing: -0.028em;
-}
-
-/* Override the global `* { @apply border-border ... }` rule's effect inside
-   the console so bare borders pick up our charcoal border color. */
-.console-root *,
-.console-root *::before,
-.console-root *::after {
-  border-color: var(--border);
+  letter-spacing: var(--tracking-console-heading);
 }
 
 .console-root ::selection {
@@ -139,7 +131,15 @@
 .console-root :focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
+}
+
+/* The workflow builder's React Flow canvas draws its handles, control buttons and drag
+   selection in the console's border colour, through the library's own theme variables. */
+.console-root .react-flow {
+  --xy-handle-border-color: var(--border);
+  --xy-controls-button-border-color: var(--border);
+  --xy-selection-border: 1px dotted var(--border);
 }
 
 /* Brand utilities — restricted to console scope.

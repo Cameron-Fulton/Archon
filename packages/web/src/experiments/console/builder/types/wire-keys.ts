@@ -23,6 +23,7 @@ export const WIRE_KEY_ROLES = {
   id: 'id',
 
   description: 'base',
+  display: 'base',
   depends_on: 'base',
   when: 'base',
   trigger_rule: 'base',
@@ -39,6 +40,7 @@ export const WIRE_KEY_ROLES = {
   skills: 'base',
   plugins: 'base',
   agents: 'base',
+  tools: 'base',
   effort: 'base',
   maxBudgetUsd: 'base',
   systemPrompt: 'base',
@@ -51,6 +53,7 @@ export const WIRE_KEY_ROLES = {
   always_run: 'base',
   persist_session: 'base',
   output_type: 'base',
+  asks: 'base',
 
   // `timeout` and `on_timeout` sit top-level on the flattened wire type, but the
   // engine accepts `timeout` only on bash, script, loop and loop_group nodes and `on_timeout`

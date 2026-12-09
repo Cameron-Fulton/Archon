@@ -10,12 +10,13 @@
 import type {
   SDKAssistantMessageError,
   SDKRateLimitInfo,
+  SDKResultMessage,
   SDKStartupFailureReason,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ProviderFailure, ProviderFailureClass } from '@archon/provider-contract';
 import { createLogger } from '@archon/paths';
 import type { MessageChunk, ResultChunk } from '../types';
-import { ClassifiedProviderError } from '../shared/failure';
+import { ClassifiedProviderError, classOfHttpStatus } from '../shared/failure';
 import { pathKind } from './binary-resolver';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
@@ -34,14 +35,6 @@ function sdkErrorClass(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null) return undefined;
   const value = (error as { errorClass?: unknown }).errorClass;
   return typeof value === 'string' ? value : undefined;
-}
-
-/** The class an HTTP status alone can justify. Anything else is `unknown`. */
-function classOfHttpStatus(status: number | null | undefined): ProviderFailureClass {
-  if (status === 429) return 'rate_limited';
-  if (status === 401 || status === 403) return 'auth';
-  if (typeof status === 'number' && status >= 500) return 'transient';
-  return 'unknown';
 }
 
 export function failureOf(failureClass: ProviderFailureClass, evidence: string): ProviderFailure {
@@ -122,6 +115,11 @@ function classOfStartupFailure(reason: SDKStartupFailureReason): ProviderFailure
     case 'shell_tool_missing':
     case 'cli_version_too_old':
     case 'bypass_root':
+    case 'sandbox_required_unavailable':
+    case 'config_file_invalid': // every start is refused until the file is repaired
+    case 'initialize_not_first': // the host or a wrapper script wrote the wrong first line
+    case 'managed_settings_not_delivered':
+    case 'initialize_fields_not_delivered':
       return 'misconfigured';
     case 'worktree_unverified':
     case 'org_config_required_unavailable': // the org's required settings could not be loaded
@@ -142,12 +140,14 @@ function classOfStartupFailure(reason: SDKStartupFailureReason): ProviderFailure
 
 /** Classify an error result the SDK ended the turn with, when no API error preceded it. */
 export function classifyClaudeErrorResult(
-  subtype: string,
+  subtype: SDKResultMessage['subtype'],
   httpStatus: number | null | undefined,
   startupFailureReason: SDKStartupFailureReason | undefined,
   evidence: string
 ): ProviderFailure {
   if (subtype === 'error_max_budget_usd') return failureOf('budget_exceeded', evidence);
+  // The SDK's own structured-output retries ran out; a fresh attempt usually gets past it.
+  if (subtype === 'error_max_structured_output_retries') return failureOf('schema_unmet', evidence);
   if (startupFailureReason !== undefined) {
     return failureOf(classOfStartupFailure(startupFailureReason), evidence);
   }

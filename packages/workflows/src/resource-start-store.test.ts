@@ -1,13 +1,10 @@
 import { setLogSink } from '@archon/paths';
 import { expect, test } from 'bun:test';
-import {
-  heldCheckouts,
-  resourceResumeBlocker,
-  drainableStarts,
-  resourceStartBlocker,
-  type ResourceSlotOccupancy,
-} from './resource-start-store';
+import { heldCheckouts, type ResourceSlotOccupancy } from './resource-start-store';
+import { drainableStarts } from './host-start-decision';
+import { decideStart, storedBlocker, type ResumeFacts } from './start-admission';
 import type { PreparedWorkflowLaunch } from './schemas/resource-start';
+import { itemHoldKey } from './item-hold';
 
 function launch(guard = true, branch?: string): PreparedWorkflowLaunch {
   return {
@@ -26,6 +23,16 @@ function launch(guard = true, branch?: string): PreparedWorkflowLaunch {
     },
   };
 }
+/** The blocker a new start request stores (`decideStart` on its resource alone). */
+const newStartBlocker = (
+  slot: ResourceSlotOccupancy,
+  launch: PreparedWorkflowLaunch,
+  hostId: string,
+  itemId: string | null
+) => storedBlocker(decideStart({ resource: { slot, launch, hostId, itemId } }));
+/** The blocker a failed or paused run's resume is refused for (`decideStart` on its slot). */
+const resumeBlocker = (slot: ResourceSlotOccupancy, run: ResumeFacts['run']) =>
+  storedBlocker(decideStart({ resume: { slot, run } }));
 const slot = (): ResourceSlotOccupancy => ({
   capacity: 3,
   reusableCheckouts: [],
@@ -34,6 +41,8 @@ const slot = (): ResourceSlotOccupancy => ({
   queue: [],
   heldCheckouts: new Map(),
   foreignHeldCheckouts: new Map(),
+  heldItems: new Map(),
+  priorityItems: new Set(),
 });
 test('local checkout occupancy takes precedence, including for read-only starts', () => {
   const guarded = launch(),
@@ -42,12 +51,16 @@ test('local checkout occupancy takes precedence, including for read-only starts'
   const foreign = heldCheckouts([{ id: 'foreign', working_path: '/shared' }], []);
   for (const incoming of [guarded, readonly])
     expect(
-      resourceStartBlocker(
+      newStartBlocker(
         { ...slot(), heldCheckouts: local, foreignHeldCheckouts: foreign },
-        incoming
+        incoming,
+        'host',
+        null
       )
     ).toEqual({ kind: 'run', id: 'local' });
-  expect(resourceStartBlocker({ ...slot(), foreignHeldCheckouts: foreign }, readonly)).toBeNull();
+  expect(
+    newStartBlocker({ ...slot(), foreignHeldCheckouts: foreign }, readonly, 'host', null)
+  ).toBeNull();
 });
 test('foreign observations retain the first holder and match registration workflow identity at its path', () => {
   const foreign = heldCheckouts(
@@ -61,21 +74,29 @@ test('foreign observations retain the first holder and match registration workfl
     ]
   );
   for (const incoming of [launch(), launch(true, 'reusable')])
-    expect(resourceStartBlocker({ ...slot(), foreignHeldCheckouts: foreign }, incoming)).toEqual({
+    expect(
+      newStartBlocker({ ...slot(), foreignHeldCheckouts: foreign }, incoming, 'host', null)
+    ).toEqual({
       kind: 'run',
       id: 'oldest',
     });
   expect(
-    resourceStartBlocker({ ...slot(), foreignHeldCheckouts: foreign }, launch(true, 'elsewhere'))
+    newStartBlocker(
+      { ...slot(), foreignHeldCheckouts: foreign },
+      launch(true, 'elsewhere'),
+      'host',
+      null
+    )
   ).toBeNull();
 });
-test('drains reserve local checkouts even for read-only admissions and respect the foreign-host FIFO fence', () => {
+test('drains reserve local checkouts even for read-only admissions and pass over other hosts', () => {
   const readonly = launch(false),
     guarded = launch();
   const start = (id: string, launch: PreparedWorkflowLaunch, hostId = 'host') => ({
     id,
     launch,
     hostId,
+    itemId: null,
   });
   const occupied = {
     ...slot(),
@@ -83,25 +104,67 @@ test('drains reserve local checkouts even for read-only admissions and respect t
     queue: [start('guarded', guarded), start('readonly', readonly), start('second', readonly)],
   };
   expect(drainableStarts(occupied, 'host').map(start => start.id)).toEqual(['readonly']);
+  // Another host's start waits only for its own drain and blocks this one.
   expect(
     drainableStarts(
       { ...slot(), queue: [start('other-host', guarded, 'other'), start('ours', readonly)] },
       'host'
+    ).map(start => start.id)
+  ).toEqual(['ours']);
+});
+
+test('a free slot goes to a new start before an older start of another host, never of its own', () => {
+  const queue = [{ id: 'older', hostId: 'other', launch: launch(false), itemId: null }];
+  const free = { ...slot(), capacity: 1, queue };
+  // A hand start shares a host with no queued request, so it takes the free slot.
+  expect(newStartBlocker(free, launch(false), 'direct-start', null)).toBeNull();
+  expect(newStartBlocker(free, launch(false), 'other', null)).toEqual({
+    kind: 'request',
+    id: 'older',
+  });
+  // Waiting for a slot, order holds: a full slot blocks the new start whatever the host.
+  const full = { ...free, holders: [{ id: 'holder' }] };
+  expect(newStartBlocker(full, launch(false), 'direct-start', null)).toEqual({
+    kind: 'run',
+    id: 'holder',
+  });
+});
+
+test('a new start on an item with priority passes older ordinary starts of its host, not older priority ones', () => {
+  const ordinary = { id: 'ordinary', hostId: 'host', launch: launch(false), itemId: 'plain' };
+  const urgent = { id: 'urgent', hostId: 'host', launch: launch(false), itemId: 'wo' };
+  const free = { ...slot(), capacity: 1, priorityItems: new Set(['wo', 'member']) };
+  expect(
+    newStartBlocker({ ...free, queue: [ordinary] }, launch(false), 'host', 'member')
+  ).toBeNull();
+  expect(
+    newStartBlocker({ ...free, queue: [urgent, ordinary] }, launch(false), 'host', 'member')
+  ).toEqual({ kind: 'request', id: 'urgent' });
+  // An ordinary start still waits for every older start of its host.
+  expect(
+    newStartBlocker({ ...free, queue: [urgent, ordinary] }, launch(false), 'host', 'plain')
+  ).toEqual({ kind: 'request', id: 'urgent' });
+  // Priority never takes a held slot.
+  expect(
+    newStartBlocker(
+      { ...free, queue: [ordinary], holders: [{ id: 'holder' }] },
+      launch(false),
+      'host',
+      'member'
     )
-  ).toEqual([]);
+  ).toEqual({ kind: 'run', id: 'holder' });
 });
 
 test('failed resume ignores foreign-blocked promises but yields to runnable read-only ones', () => {
   const foreign = heldCheckouts([{ id: 'foreign', working_path: '/shared' }], []);
-  const queue = [{ id: 'queued', hostId: 'host', launch: launch() }];
+  const queue = [{ id: 'queued', hostId: 'host', launch: launch(), itemId: null }];
   const failed = { id: 'failed', metadata: {}, status: 'failed' as const };
-  expect(
-    resourceResumeBlocker({ ...slot(), foreignHeldCheckouts: foreign, queue }, failed)
-  ).toBeNull();
+  expect(resumeBlocker({ ...slot(), foreignHeldCheckouts: foreign, queue }, failed)).toBeNull();
   queue[0]!.launch = launch(false);
-  expect(
-    resourceResumeBlocker({ ...slot(), foreignHeldCheckouts: foreign, queue }, failed)
-  ).toEqual({ kind: 'request', id: 'queued' });
+  expect(resumeBlocker({ ...slot(), foreignHeldCheckouts: foreign, queue }, failed)).toEqual({
+    kind: 'request',
+    id: 'queued',
+  });
 });
 
 for (const guard of ['false', null]) {
@@ -109,7 +172,12 @@ for (const guard of ['false', null]) {
     const malformed = launch();
     malformed.run.metadata.admission_checkout_guard = guard;
     const valid = launch();
-    const queue = [malformed, valid].map(launch => ({ id: launch.run.id, hostId: 'host', launch }));
+    const queue = [malformed, valid].map(launch => ({
+      id: launch.run.id,
+      hostId: 'host',
+      launch,
+      itemId: null,
+    }));
     const logs: string[] = [];
     setLogSink(line => logs.push(line));
     try {
@@ -117,17 +185,16 @@ for (const guard of ['false', null]) {
         slot(),
         { ...slot(), heldCheckouts: heldCheckouts([{ id: 'local', launch: malformed }]) },
       ])
-        expect(() => resourceStartBlocker(occupied, malformed)).toThrow('expected a boolean');
+        expect(() => newStartBlocker(occupied, malformed, 'host', null)).toThrow(
+          'expected a boolean'
+        );
       expect(drainableStarts({ ...slot(), queue }, 'host')).toEqual([queue[1]!]);
-      expect(resourceStartBlocker({ ...slot(), queue }, launch())).toEqual({
+      expect(newStartBlocker({ ...slot(), queue }, launch(), 'host', null)).toEqual({
         kind: 'request',
         id: valid.run.id,
       });
       expect(
-        resourceResumeBlocker(
-          { ...slot(), queue },
-          { id: 'failed', metadata: {}, status: 'failed' }
-        )
+        resumeBlocker({ ...slot(), queue }, { id: 'failed', metadata: {}, status: 'failed' })
       ).toEqual({ kind: 'request', id: valid.run.id });
       expect(logs).toHaveLength(3);
       for (const line of logs) {
@@ -154,7 +221,9 @@ test('local holders project registered path and branch aliases before and after 
       );
       for (const guard of [true, false]) {
         for (const incoming of [launch(guard), launch(guard, 'reusable')])
-          expect(resourceStartBlocker({ ...slot(), heldCheckouts: local }, incoming)).toEqual({
+          expect(
+            newStartBlocker({ ...slot(), heldCheckouts: local }, incoming, 'host', null)
+          ).toEqual({
             kind: 'run',
             id: 'local',
           });
@@ -175,6 +244,7 @@ test('drains reserve registered aliases in both orders, including read-only and 
       const queue = [...ordered, independent, different].map(launch => ({
         id: launch.run.id,
         hostId: 'host',
+        itemId: null,
         launch,
       }));
       expect(
@@ -199,33 +269,83 @@ test('unknown foreign checkout identity only blocks guarded shared checkouts', (
   branchless.execution.isolation = { kind: 'worktree' };
   const occupied = { ...slot(), unknownForeignCheckoutHolder: 'unknown' };
   expect(
-    resourceStartBlocker(
+    newStartBlocker(
       {
         ...occupied,
         foreignHeldCheckouts: heldCheckouts([{ id: 'known', working_path: '/shared' }]),
       },
-      launch()
+      launch(),
+      'host',
+      null
     )
   ).toEqual({ kind: 'run', id: 'known' });
   for (const incoming of [launch(), launch(true, 'explicit')])
-    expect(resourceStartBlocker(occupied, incoming)).toEqual({ kind: 'run', id: 'unknown' });
+    expect(newStartBlocker(occupied, incoming, 'host', null)).toEqual({
+      kind: 'run',
+      id: 'unknown',
+    });
   for (const incoming of [readOnly, branchless])
-    expect(resourceStartBlocker(occupied, incoming)).toBeNull();
+    expect(newStartBlocker(occupied, incoming, 'host', null)).toBeNull();
   const guarded = launch();
   const queue = [guarded, readOnly, branchless].map(launch => ({
     id: launch.run.id,
     hostId: 'host',
+    itemId: null,
     launch,
   }));
   expect(drainableStarts({ ...occupied, queue }, 'host')).toEqual(queue.slice(1));
   const failed = { id: 'failed', metadata: {}, status: 'failed' as const };
-  expect(resourceResumeBlocker({ ...occupied, queue: queue.slice(0, 1) }, failed)).toBeNull();
-  expect(resourceResumeBlocker({ ...occupied, queue }, failed)).toEqual({
+  expect(resumeBlocker({ ...occupied, queue: queue.slice(0, 1) }, failed)).toBeNull();
+  expect(resumeBlocker({ ...occupied, queue }, failed)).toEqual({
     kind: 'request',
     id: readOnly.run.id,
   });
-  expect(resourceStartBlocker({ ...occupied, queue }, branchless)).toEqual({
+  expect(newStartBlocker({ ...occupied, queue }, branchless, 'host', null)).toEqual({
     kind: 'request',
     id: readOnly.run.id,
   });
+});
+
+test('an item held for a workflow blocks its starts whatever the capacity, and a drain admits one per item', () => {
+  const onItem = (id: string, itemId: string | null, workflow = 'test') => {
+    const start = launch(false);
+    start.run.workflow_name = workflow;
+    // A worktree lane without a branch has a checkout of its own, so only the item rule applies.
+    start.execution.isolation = { kind: 'worktree' };
+    return { id, hostId: 'host', launch: { ...start, run: { ...start.run, id } }, itemId };
+  };
+  const held = new Map([[itemHoldKey('test', 'k1'), 'holder']]);
+  // A new start on a held item is blocked by the holding run even with free slots.
+  expect(
+    newStartBlocker({ ...slot(), heldItems: held }, onItem('new', 'k1').launch, 'host', 'k1')
+  ).toEqual({ kind: 'run', id: 'holder' });
+  expect(
+    newStartBlocker({ ...slot(), heldItems: held }, onItem('new', 'k2').launch, 'host', 'k2')
+  ).toBeNull();
+  // The held start keeps its place and does not stall the queue behind it; two queued
+  // starts on one free item admit only the first.
+  const queue = [
+    onItem('held', 'k1'),
+    onItem('first-k3', 'k3'),
+    onItem('second-k3', 'k3'),
+    onItem('other-workflow', 'k1', 'review'),
+    onItem('no-item', null),
+  ];
+  expect(
+    drainableStarts({ ...slot(), capacity: 10, heldItems: held, queue }, 'host').map(
+      start => start.id
+    )
+  ).toEqual(['first-k3', 'other-workflow', 'no-item']);
+});
+
+test('two read-only copies of one handed-off commit hold no checkout of each other', () => {
+  const copy = (): PreparedWorkflowLaunch => {
+    const base = launch(false);
+    return {
+      ...base,
+      execution: { ...base.execution, isolation: { kind: 'worktree', fromBranch: 'c'.repeat(40) } },
+    };
+  };
+  const held = heldCheckouts([{ id: 'first-check', launch: copy() }]);
+  expect(newStartBlocker({ ...slot(), heldCheckouts: held }, copy(), 'host', null)).toBeNull();
 });

@@ -25,7 +25,8 @@ export const SHORTCUTS: readonly KeymapGroup[] = [
       { keys: ['2'], label: 'Filter: paused' },
       { keys: ['3'], label: 'Filter: failed' },
       { keys: ['4'], label: 'Filter: completed' },
-      { keys: ['5'], label: 'Filter: all' },
+      { keys: ['5'], label: 'Filter: cancelled' },
+      { keys: ['6'], label: 'Filter: all' },
     ],
   },
   {
@@ -34,7 +35,7 @@ export const SHORTCUTS: readonly KeymapGroup[] = [
       { keys: ['1'], label: 'Log tab' },
       { keys: ['2'], label: 'Graph tab' },
       { keys: ['3'], label: 'Artifacts tab' },
-      { keys: ['t'], label: 'Toggle tool calls' },
+      { keys: ['t'], label: 'Cycle log filter' },
       { keys: ['s'], label: 'Toggle system events' },
       { keys: ['a'], label: 'Approve (paused only)' },
       { keys: ['r'], label: 'Reject (paused only)' },

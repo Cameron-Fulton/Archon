@@ -4,10 +4,7 @@ import type {
   ProviderDiagnostics,
   ProviderModelList,
 } from '@archon/provider-contract';
-import {
-  collectCredentialValues,
-  redactCredentialValues,
-} from '@archon/paths/credential-redaction';
+import { redactCredentialValues } from '@archon/paths/credential-redaction';
 
 import { createLogger } from '@archon/paths';
 
@@ -30,7 +27,7 @@ import {
   resolvePiModel,
   resolvePiTurnAuth,
 } from './auth';
-import { ensurePiPackageDirShim } from './sdk-setup';
+import { ensurePiOAuthFlowsRegistered, ensurePiPackageDirShim } from './sdk-setup';
 import { streamPiTurn } from './turn';
 
 // IMPORTANT: Do NOT add static `import { ... } from '@earendil-works/*'` here,
@@ -99,7 +96,7 @@ export class PiProvider implements IAgentProvider {
             id: 'pi-sdk',
             label: 'Pi SDK',
             status: 'fail',
-            message: `Pi SDK could not load: ${redactCredentialValues(error instanceof Error ? error.message : String(error), collectCredentialValues(process.env))}`,
+            message: `Pi SDK could not load: ${redactCredentialValues(error instanceof Error ? error.message : String(error))}`,
             remedy: 'Reinstall the Pi provider',
           },
         ],
@@ -118,14 +115,10 @@ export class PiProvider implements IAgentProvider {
     checks.push({
       id: 'pi-credentials',
       label: 'Pi backend credentials',
+      // Fails where run preflight refuses (`not_connected`, `unusable`) and where no model or
+      // runtime resolves (`check_failed`). Only a backend that cannot be checked is skipped.
       status:
-        credential.state === 'usable'
-          ? 'ok'
-          : credential.state === 'not_checked'
-            ? 'skip'
-            : credential.state === 'check_failed'
-              ? 'fail'
-              : 'warn',
+        credential.state === 'usable' ? 'ok' : credential.state === 'not_checked' ? 'skip' : 'fail',
       message: `Backend credential status: ${credential.state}${'evidence' in credential ? `: ${credential.evidence}` : ''}`,
       ...(credential.state === 'usable'
         ? {}
@@ -155,7 +148,13 @@ export class PiProvider implements IAgentProvider {
       credentialValues = authEnv.credentialValues;
       signal.throwIfAborted();
       ensurePiPackageDirShim();
+      // A compiled binary cannot follow pi-ai's computed OAuth import, so the
+      // loaders have to be registered before a stored grant is resolved. Turns
+      // already do this in loadPiTurnModules; doctor and preflight come through
+      // here and never reach that path.
+      const oauthFlowsReady = ensurePiOAuthFlowsRegistered();
       const piCodingAgent = await import('@earendil-works/pi-coding-agent');
+      await oauthFlowsReady;
       const parsed = resolvePiModel(request.model ?? piConfig.model, process.cwd(), piCodingAgent);
       const requestModelRuntime = await createPiModelRuntime(
         piCodingAgent,

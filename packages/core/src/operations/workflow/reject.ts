@@ -16,6 +16,7 @@ import { releaseRunResources, type OperationContext } from './context';
 import {
   answerText,
   assertAnswerAdmissible,
+  assertGateTakesNoAnswerer,
   ChildRunRedirectError,
   lostGateError,
   unreadableGateMessage,
@@ -50,7 +51,7 @@ export interface RejectionOperationResult {
   /** true when cancelled specifically because max rejection attempts were reached (legacy on_reject only) */
   maxAttemptsReached: boolean;
   /**
-   * true when this was the engine-level container write-back gate (Phase C). The
+   * true when this was the engine-level container write-back gate. The
    * run stays resumable (never cancelled) so the resume DISCARDS the overlay and
    * completes with a note; lets the CLI/chat print "discarding" instead of the
    * on_reject-rework message.
@@ -188,6 +189,7 @@ export async function rejectWorkflow(
   await ctx.assertMayAct(run, actor, 'reject');
   assertAnswerAdmissible(run, origin);
   const approval = assertRejectable(run);
+  assertGateTakesNoAnswerer(run, actor);
   if (approval === undefined) return rejectGate(ctx, run, undefined, reason, origin);
 
   // Exhaustively switched on the suspend reason (#2489) so a future reason value
@@ -220,7 +222,7 @@ export async function rejectWorkflow(
 }
 
 /**
- * Engine-level container write-back gate (Phase C): reject means DISCARD the
+ * Engine-level container write-back gate: reject means DISCARD the
  * overlay, but the RUN itself succeeded — keep it resumable (never cancel) so
  * the resumed executor discards + completes with a note. Distinct from a DAG
  * approval reject (which cancels or stages an on_reject rework).

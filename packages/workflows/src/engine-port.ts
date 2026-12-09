@@ -1,10 +1,10 @@
 import type { IWorkflowPlatform } from './deps';
 import type { ExecuteWorkflowOptions } from './executor';
-import type { WorkflowEventCursor, WorkflowResumeCursor } from './store';
+import type { ResumeClaimCursor, WorkflowEventCursor } from './store';
 import type { WorkflowEventRow } from './schemas/workflow-event';
 import type { ResolvedWorkflow, WorkflowRun, WorkflowExecutionResult } from './schemas';
 import type { AttentionLabels } from './schemas/wait-node';
-import type { AttentionQueueScope } from './attention-queue';
+import type { AttentionQueueScope } from './attention-query';
 import type { AttentionStreamLine } from './attention-watch';
 
 /** Publication relinquishes execution ownership even if subsequent work rejects. */
@@ -23,6 +23,7 @@ export const FRESH_RUN_FORBIDDEN_OPTIONS = [
   'priorCompletedNodes',
   'priorFailedNodes',
   'resumeCause',
+  'claimedByHand',
   'priorUsage',
   'priorNodeSessions',
 ] as const satisfies readonly (keyof ExecuteWorkflowOptions)[];
@@ -37,6 +38,7 @@ export const RESUME_FORBIDDEN_OPTIONS = [
   'preparedSource',
   'capturedSourceOwner',
   'adoptedFromRunId',
+  'item',
   'continuationMode',
   'cutFromCommit',
 ] as const satisfies readonly (keyof ExecuteWorkflowOptions)[];
@@ -61,15 +63,26 @@ export interface WorkflowEngineSubmitInput extends WorkflowEngineCallBase {
   options?: WorkflowSubmitOptions;
 }
 
+/**
+ * `cwd` is the checkout the run recorded; any other directory is refused. A run that recorded
+ * none, because it failed before it started, takes `cwd` as its checkout: the resume records
+ * it, or throws `ResumeCheckoutHeldError` and leaves the run as it was while another run holds it.
+ */
 export interface WorkflowResumeInput extends WorkflowEngineCallBase {
   run: WorkflowRun;
   /** Used only for runs created before frozen workflow-source captures existed. */
   legacyWorkflow?: ResolvedWorkflow;
-  cursor?: WorkflowResumeCursor;
+  /**
+   * The continuation occurrence a host claims, or the `ownerless` cursor of a running run
+   * `resumeWorkflow` checked (`checkedResumeCursor`), carrying the live-owner lease the
+   * caller opened for it (`leasedResumeCursor`).
+   */
+  cursor?: ResumeClaimCursor;
   options?: WorkflowResumeOptions;
   /**
    * Runs after committed admission; rejection fails the admitted run.
-   * Returns the full execution context, replacing the caller's cwd and options.
+   * Returns the full execution context, replacing the caller's options. Its cwd must be the
+   * admitted run's `working_path`: admission decided that one, and a resume never moves a run.
    * The returned options and isolation context are validated before execution.
    */
   prepareExecution?: (run: WorkflowRun) => Promise<{
@@ -78,14 +91,11 @@ export interface WorkflowResumeInput extends WorkflowEngineCallBase {
   }>;
 }
 
-export type WorkflowResumeAdmission =
-  | { accepted: false; reason: 'nothing-to-resume' }
-  | {
-      accepted: true;
-      runId: string;
-      /** Settles this execution segment, which may pause rather than finish the run. */
-      settled: Promise<WorkflowExecutionResult>;
-    };
+export interface WorkflowResumeAdmission {
+  runId: string;
+  /** Settles this execution segment, which may pause rather than finish the run. */
+  settled: Promise<WorkflowExecutionResult>;
+}
 
 /** One committed event of the subscribed run tree. Resubscribing `after` its cursor continues the feed. */
 export interface WorkflowRunDelivery {

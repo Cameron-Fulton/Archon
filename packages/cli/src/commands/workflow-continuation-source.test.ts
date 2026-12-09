@@ -20,16 +20,18 @@ mock.module('@archon/paths', () => ({
 }));
 const stdout = mock(async (_text: string) => undefined);
 mock.module('../utils/stdout', () => ({ writeStdout: stdout }));
-const { workflowContinuationCommand, workflowWakeScheduleConfig } = await import(
-  './workflow-continuations'
-);
+const { workflowContinuationCommand } = await import('./workflow-continuations');
+const { workflowWakeScheduleConfig } = await import('./wake-schedule');
 const trackTempRoot = trackTempRoots();
 
 async function wakeScheduled(host: WorkflowHost) {
   const config = workflowWakeScheduleConfig();
   expect(config.programArguments).toContain('--watch');
-  stdout.mockImplementation(async () => {
-    if (stdout.mock.calls.length === 8) process.emit('SIGTERM');
+  // A watch also runs the retention loop, which writes its own lines as fast as the
+  // zeroed timers allow. Stop after eight wake passes, not eight lines of either loop.
+  let passes = 0;
+  stdout.mockImplementation(async text => {
+    if (JSON.parse(text).action === 'wake' && ++passes === 8) process.emit('SIGTERM');
   });
   const originalTimeout = globalThis.setTimeout;
   const timers: {
@@ -114,11 +116,13 @@ for (const source of [
       workflow_name: 'deliver',
       status: 'paused',
       outcome: null,
+      completed_outcome: null,
       origin: null,
       conversation_id: source.endsWith('-origin') ? 'origin' : null,
       parent_conversation_id: source.endsWith('-origin') ? 'origin' : null,
       codebase_id: null,
       user_message: '',
+      active_phase_started_at: null,
       started_at: new Date(),
       completed_at: null,
       last_activity_at: null,
@@ -128,6 +132,8 @@ for (const source of [
       adopted_from_run_id: null,
       output_root: null,
       checkout_baseline: null,
+      files_retired_at: null,
+      item_id: null,
       metadata: {
         workflow_source: {
           version: 1,
@@ -157,6 +163,7 @@ for (const source of [
       deps: {
         store: {
           getWorkflowRun: getRun,
+          readCheckoutRefusal: async () => undefined,
           listDueWorkflowContinuations: async () => [run],
           deferWorkflowContinuation: defer,
         },

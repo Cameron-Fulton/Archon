@@ -18,10 +18,8 @@ describe('validate check selection', () => {
       'cli-import-boundary',
       'package-edges',
       'generated-files',
-      'merge-sweep-contract',
       'type-check',
       'lint',
-      'mock-modules',
       'ratchet',
       'format',
       'installer',
@@ -43,20 +41,9 @@ describe('validate check selection', () => {
       ['bun', 'run', 'check:provider-contract-schema'],
       ['bun', 'run', 'check:chat-contract-schema'],
       ['bun', 'run', 'check:api-types'],
+      ['bun', 'run', 'check:workflow-output-types'],
+      ['bun', 'run', 'check:script-api-types'],
     ]);
-  });
-
-  test('the sweep conformance test runs in defaults and the unconditional static CI step', () => {
-    const check = selectChecks([]).find(check => check.id === 'merge-sweep-contract');
-    expect(check?.commands).toEqual([
-      ['bun', 'run', 'test', '.archon/scripts/__tests__/merge-sweep-contract.test.ts'],
-    ]);
-    const job = readWorkflow().jobs.static;
-    expect(
-      (job.steps ?? [])
-        .filter(step => step.if === undefined)
-        .flatMap(step => stepChecks(job, step.run ?? ''))
-    ).toContain('merge-sweep-contract');
   });
 
   test('a selection runs in declaration order, not argument order', () => {
@@ -71,13 +58,18 @@ describe('validate check selection', () => {
   });
 
   interface MatrixLeg {
-    os: string;
     check: string;
     part: string;
   }
   interface WorkflowJob {
-    strategy?: { matrix: { os?: string[]; include?: MatrixLeg[] } };
-    steps?: { if?: string; run?: string; env?: Record<string, string> }[];
+    'runs-on'?: string;
+    strategy?: { matrix: { include?: MatrixLeg[] } };
+    steps?: {
+      if?: string;
+      run?: string;
+      env?: Record<string, string>;
+      'timeout-minutes'?: number;
+    }[];
   }
   const readWorkflow = (): { jobs: Record<string, WorkflowJob> } =>
     Bun.YAML.parse(
@@ -103,18 +95,23 @@ describe('validate check selection', () => {
   test('on each OS the test legs run every part of every workspace shard', () => {
     // A missing leg, or a part list such as 1/3 and 2/3 without 3/3, would leave some test
     // groups unrun on that OS while every leg reports green.
-    const { test: testJob } = readWorkflow().jobs;
-    const legs = testJob.strategy?.matrix.include ?? [];
+    // Each OS has its own job: `test` on Linux, `test-windows` on Windows.
     const workspaceChecks = ['cli-tests', 'core-tests', 'package-tests'];
-    const oses = ['ubuntu-latest', 'windows-latest'];
-    for (const os of oses) {
+    const { jobs } = readWorkflow();
+    for (const [id, runsOn] of [
+      ['test', 'ubuntu-latest'],
+      ['test-windows', 'windows-latest'],
+    ]) {
+      const job = jobs[id];
+      expect({ id, runsOn: job['runs-on'] }).toEqual({ id, runsOn });
+      const legs = job.strategy?.matrix.include ?? [];
       for (const check of workspaceChecks) {
-        const parts = legs.filter(leg => leg.os === os && leg.check === check).map(leg => leg.part);
+        const parts = legs.filter(leg => leg.check === check).map(leg => leg.part);
         // One part count per shard, so an empty list (the shard dropped from this OS) fails too.
         const counts = [...new Set(parts.map(part => Number(part.split('/')[1])))];
         const count = counts[0] ?? 0;
-        expect({ os, check, counts, parts: parts.sort() }).toEqual({
-          os,
+        expect({ id, check, counts, parts: parts.sort() }).toEqual({
+          id,
           check,
           counts: [Math.max(count, 1)],
           parts: Array.from(
@@ -123,60 +120,72 @@ describe('validate check selection', () => {
           ),
         });
       }
-    }
-    expect(
-      legs.filter(leg => !oses.includes(leg.os) || !workspaceChecks.includes(leg.check))
-    ).toEqual([]);
+      expect(legs.filter(leg => !workspaceChecks.includes(leg.check))).toEqual([]);
 
-    // One validate step per OS, each running the leg's own check and part.
-    const validateSteps = (testJob.steps ?? []).filter(step =>
-      (step.run ?? '').includes('bun run validate')
-    );
-    expect(validateSteps.map(step => step.if).sort()).toEqual([
-      "runner.os == 'Linux'",
-      "runner.os == 'Windows'",
-    ]);
-    for (const step of validateSteps) {
-      expect(step.run).toContain('bun run validate --only ${{ matrix.check }}');
-      expect(step.env?.ARCHON_TEST_PART).toBe('${{ matrix.part }}');
+      // One validate step, running the leg's own check and part.
+      const validateSteps = (job.steps ?? []).filter(step =>
+        (step.run ?? '').includes('bun run validate')
+      );
+      expect(validateSteps).toHaveLength(1);
+      expect(validateSteps[0].run).toContain('bun run validate --only ${{ matrix.check }}');
+      expect(validateSteps[0].env?.ARCHON_TEST_PART).toBe('${{ matrix.part }}');
+      // A hang Bun's per-test timeout cannot break fails the leg in minutes, not at the job
+      // limit (#6283).
+      const deadline = validateSteps[0]['timeout-minutes'] ?? 0;
+      expect({
+        id,
+        deadlineInMinutes: Number.isInteger(deadline) && deadline > 0 && deadline <= 25,
+      }).toEqual({
+        id,
+        deadlineInMinutes: true,
+      });
     }
   });
 
   test('the scripts shard runs on every OS', () => {
-    const job = readWorkflow().jobs['test-scripts'];
-    for (const os of ['Linux', 'Windows']) {
-      const checks = (job.steps ?? [])
-        .filter(step => step.if === `runner.os == '${os}'`)
-        .flatMap(step => stepChecks(job, step.run ?? ''));
-      expect({ os, runsScripts: checks.includes('script-tests') }).toEqual({
-        os,
+    const { jobs } = readWorkflow();
+    for (const [id, runsOn] of [
+      ['test-scripts', 'ubuntu-latest'],
+      ['test-scripts-windows', 'windows-latest'],
+    ]) {
+      const job = jobs[id];
+      const checks = (job.steps ?? []).flatMap(step => stepChecks(job, step.run ?? ''));
+      expect({ id, runsOn: job['runs-on'], runsScripts: checks.includes('script-tests') }).toEqual({
+        id,
+        runsOn,
         runsScripts: true,
       });
     }
-    expect(job.strategy?.matrix.os).toEqual(['ubuntu-latest', 'windows-latest']);
   });
 
-  test('pack tests run in CI only on a dispatch that asks for them', () => {
-    // An unconditional `--only pack-tests` would put the slow pack tests back on every PR.
+  test('the Windows set runs on Windows', () => {
+    const job = readWorkflow().jobs['windows-set'];
+    const checks = (job.steps ?? []).flatMap(step => stepChecks(job, step.run ?? ''));
+    expect({ runsOn: job['runs-on'], runsSet: checks.includes('windows-tests') }).toEqual({
+      runsOn: 'windows-latest',
+      runsSet: true,
+    });
+  });
+
+  test.each([
+    ['pack-tests', 'run-pack-tests'],
+    ['workflow-fixtures', 'run-pack-fixtures'],
+  ])('%s runs in CI only when the %s decision selects it', (check, output) => {
+    // An unconditional `--only <check>` would put the slow pack checks back on every PR.
     const workflow = Bun.YAML.parse(
       readFileSync(resolve(import.meta.dir, '../.github/workflows/test.yml'), 'utf8')
-    ) as {
-      on: { workflow_dispatch: { inputs: Record<string, { type: string; default: unknown }> } };
-      jobs: Record<string, { steps?: { if?: string; run?: string }[] }>;
-    };
-    expect(workflow.on.workflow_dispatch.inputs['pack-tests']).toMatchObject({
-      type: 'boolean',
-      default: false,
-    });
-    const packSteps = Object.values(workflow.jobs)
+    ) as { jobs: Record<string, { steps?: { if?: string; run?: string }[] }> };
+    const steps = Object.values(workflow.jobs)
       .flatMap(job => job.steps ?? [])
       .filter(step =>
         [...(step.run ?? '').matchAll(/bun run validate --only (\S+)/g)].some(match =>
-          match[1].split(',').includes('pack-tests')
+          match[1].split(',').includes(check)
         )
       );
-    expect(packSteps.length).toBeGreaterThan(0);
-    for (const step of packSteps) expect(step.if ?? '').toContain('inputs.pack-tests');
+    expect(steps.length).toBeGreaterThan(0);
+    for (const step of steps) {
+      expect(step.if ?? '').toContain(`needs.changes.outputs.${output} == 'true'`);
+    }
   });
 
   test('the checks run every shard of the test plan and name no other', () => {

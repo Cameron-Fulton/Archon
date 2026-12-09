@@ -1,15 +1,9 @@
 import { isAbsolute, join } from 'node:path';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
-import type { WorkflowConfig, WorkflowDeps } from '@archon/workflows/deps';
-import {
-  applyResolvedRunModelOverrides,
-  buildAiProfile,
-  resolveRunModelOverrides,
-  type BuildAiProfileOptions,
-  type ResolvedAiProfile,
-  type RunModelOverrides,
-} from '@archon/workflows/model-validation';
-import { applyRunEnvironment } from '@archon/workflows/run-preflight';
+import type { WorkflowConfig } from '@archon/workflows/deps';
+import type { ResolvedAiProfile, RunModelOverrides } from '@archon/workflows/model-validation';
+import { buildBaseAiProfile } from '@archon/workflows/base-ai-profile';
+import { applyRunEnvironment, resolveDryRunAiProfile } from '@archon/workflows/run-preflight';
 import { applyWorkflowRunConfigLayer } from '@archon/workflows/run-config';
 import { resolveCodebaseForPath } from '@archon/core/services/codebase-checkout-resolver';
 import type {
@@ -18,16 +12,17 @@ import type {
 } from '@archon/workflows/schemas/run-config';
 import type { ResolvedWorkflow } from '@archon/workflows/schemas/workflow';
 import { resolveTopLevelInputs } from '@archon/workflows/utils/workflow-requirements';
-import { parseInputAssignments } from '@archon/workflows/workflow-inputs';
+import { liveSourceRoots, workflowSourceConfigFrom } from '@archon/workflows/workflow-source';
 import {
   dryRunWorkflow,
   formatDryRunTrace,
   loadDryRunStubs,
   writeDryRunStubScaffold,
 } from '@archon/workflows/dry-run';
-import { resolveCliUserId } from '../utils/cli-user';
+import { readCliUserAiPrefs } from '../utils/cli-user-ai-prefs';
 import { writeJsonLine, writeStdout } from '../utils/stdout';
-import { getLog, type WorkflowRunOptions } from './workflow-shared';
+import type { WorkflowRunOptions } from './workflow-shared';
+import { readSuppliedInputs } from './workflow-run-admission';
 
 export async function resolveDryRunEnvironment(
   host: WorkflowHost,
@@ -38,24 +33,6 @@ export async function resolveDryRunEnvironment(
   const { codebase } = await resolveCodebaseForPath(cwd, host.records.codebases);
   const dbEnvVars = codebase ? await host.deps.store.getCodebaseEnvVars(codebase.id) : {};
   return applyRunEnvironment(fileConfig, dbEnvVars, layer);
-}
-
-async function resolveCliDryRunAiPrefs(
-  host: WorkflowHost
-): Promise<Awaited<ReturnType<NonNullable<WorkflowDeps['getUserAiPrefs']>>>> {
-  const cliId = resolveCliUserId();
-  if (!cliId) return {};
-  try {
-    const cliUser = await host.records.users.findOrCreateUserByPlatformIdentity(
-      'cli',
-      cliId,
-      cliId
-    );
-    return cliUser ? ((await host.deps.getUserAiPrefs?.(cliUser.id)) ?? {}) : {};
-  } catch (error) {
-    getLog().warn({ err: error as Error, cliId }, 'cli.dry_run_user_ai_prefs_resolve_failed');
-    return {};
-  }
 }
 
 function resolveStubPath(cwd: string, path: string | undefined): string | undefined {
@@ -71,7 +48,6 @@ function assertDryRunFlags(options: WorkflowRunOptions): void {
     ['--no-worktree', options.noWorktree === true],
     ['--folder', options.folder === true],
     ['--container', options.container === true],
-    ['--resume', options.resume === true],
     ['--detach', options.detach === true],
   ] as const;
   const incompatibleFlag = incompatible.find(([, present]) => present)?.[0];
@@ -86,41 +62,16 @@ function assertDryRunFlags(options: WorkflowRunOptions): void {
   }
 }
 
-/**
- * The AI profile a real run would build for this install. User preferences that do not
- * build a profile are logged and dropped, leaving the repo and run layers.
- */
-async function buildDryRunBaseProfile(
+/** The AI profile a real run would build, refused where that run's preparation refuses it. */
+async function buildDryRunAiProfile(
   host: WorkflowHost,
-  dryRunFileConfig: Awaited<ReturnType<WorkflowDeps['loadConfig']>>,
-  runConfig: WorkflowRunConfigInput | undefined
+  workflow: ResolvedWorkflow,
+  { fileConfig, config }: { fileConfig: WorkflowConfig; config: WorkflowConfig },
+  runConfig: WorkflowRunConfigInput | undefined,
+  modelOverrides: RunModelOverrides | undefined
 ): Promise<ResolvedAiProfile> {
-  const dryRunUserPrefs = await resolveCliDryRunAiPrefs(host);
-  let dryRunDefaultProvider =
-    runConfig?.layer.assistant ?? dryRunUserPrefs.defaultProvider ?? dryRunFileConfig.assistant;
-  let dryRunProfileOptions: BuildAiProfileOptions = {
-    repoTiers: dryRunFileConfig.tiers,
-    repoAliases: dryRunFileConfig.aliases,
-    userTiers: dryRunUserPrefs.tiers,
-    userAliases: dryRunUserPrefs.aliases,
-    runTiers: runConfig?.layer.tiers,
-    runAliases: runConfig?.layer.aliases,
-  };
-  let dryRunBaseProfile: ResolvedAiProfile;
-  try {
-    dryRunBaseProfile = buildAiProfile(dryRunDefaultProvider, dryRunProfileOptions);
-  } catch (error) {
-    getLog().error({ err: error as Error }, 'cli.dry_run_user_ai_prefs_profile_invalid');
-    dryRunDefaultProvider = runConfig?.layer.assistant ?? dryRunFileConfig.assistant;
-    dryRunProfileOptions = {
-      repoTiers: dryRunFileConfig.tiers,
-      repoAliases: dryRunFileConfig.aliases,
-      runTiers: runConfig?.layer.tiers,
-      runAliases: runConfig?.layer.aliases,
-    };
-    dryRunBaseProfile = buildAiProfile(dryRunDefaultProvider, dryRunProfileOptions);
-  }
-  return dryRunBaseProfile;
+  const base = buildBaseAiProfile(await readCliUserAiPrefs(host), fileConfig, runConfig?.layer);
+  return resolveDryRunAiProfile(host.deps.providers, workflow, config, base, modelOverrides);
 }
 
 /** `workflow run --dry-run`: trace the workflow through the simulator. No run is created. */
@@ -131,7 +82,9 @@ export async function runDryRun(
   userMessage: string,
   options: WorkflowRunOptions,
   runConfig: WorkflowRunConfigInput | undefined,
-  modelOverrides: RunModelOverrides | undefined
+  modelOverrides: RunModelOverrides | undefined,
+  /** The composed definitions a real run would capture, when they are base plus local. */
+  definitionsRoot?: string
 ): Promise<void> {
   assertDryRunFlags(options);
 
@@ -140,10 +93,7 @@ export async function runDryRun(
   // with the same errors (undeclared key, missing required) before any trace output.
   // Only the supplied entries travel; the simulator layers pack settings and declared
   // defaults under them through `resolveRunStartInputs`, the merge a real run starts with.
-  const dryRunInputs = resolveTopLevelInputs(
-    workflow,
-    options.inputs ? parseInputAssignments(options.inputs) : undefined
-  );
+  const dryRunInputs = resolveTopLevelInputs(workflow, await readSuppliedInputs(options));
 
   // Relative stub paths resolve from `--cwd`, as the CLI reference states. They are the
   // operator's dry-run inputs, not part of the workflow's source, so `--workflow-source`
@@ -174,27 +124,40 @@ export async function runDryRun(
   // The target workspace, never the authoring root: `--exec-code` runs real bash and
   // script nodes, and running them in the checkout the workflow was merely READ from
   // would mutate the author's tree instead of the one they aimed the dry run at.
-  const dryRunFileConfig = await host.deps.loadConfig(cwd);
+  // Read where a real run reads it: its definitions when they are base plus local.
+  const dryRunFileConfig = await host.deps.loadConfig(definitionsRoot ?? cwd);
   const dryRunConfig = options.execCode
     ? await resolveDryRunEnvironment(host, cwd, dryRunFileConfig, runConfig?.layer)
     : applyWorkflowRunConfigLayer(dryRunFileConfig, runConfig?.layer);
-  const dryRunBaseProfile = await buildDryRunBaseProfile(host, dryRunFileConfig, runConfig);
-  const dryRunModelOverrides = resolveRunModelOverrides(
-    host.deps.providers,
-    dryRunBaseProfile,
+  // Source text (commands, named scripts, `$PACK_DIR`) and the source's own settings
+  // (`commands.folder`, `defaults.loadDefaultCommands`) come from where the workflow was
+  // discovered, as a real run's capture reads them (`prepareWorkflowSource`). Not caught:
+  // a malformed source config fails here for the same reason as above.
+  const sourceRoot = options.discoveryCwd ?? definitionsRoot ?? cwd;
+  const sourceFileConfig =
+    sourceRoot === (definitionsRoot ?? cwd)
+      ? dryRunFileConfig
+      : await host.deps.loadConfig(sourceRoot);
+  const sourceRoots = liveSourceRoots(sourceRoot, workflowSourceConfigFrom(sourceFileConfig));
+  const aiProfile = await buildDryRunAiProfile(
+    host,
+    workflow,
+    { fileConfig: dryRunFileConfig, config: dryRunConfig },
+    runConfig,
     modelOverrides
   );
   const result = await dryRunWorkflow({
     workflow,
     userMessage,
     cwd,
+    sourceRoots,
     stubs,
     ...(dryRunInputs ? { inputs: dryRunInputs } : {}),
     execCode: options.execCode,
     defaultStubs: options.defaultStubs,
     pauseAtGates: options.pauseAtGates,
     config: dryRunConfig,
-    aiProfile: applyResolvedRunModelOverrides(dryRunBaseProfile, dryRunModelOverrides),
+    aiProfile,
   });
   if (options.json) {
     await writeJsonLine(result);

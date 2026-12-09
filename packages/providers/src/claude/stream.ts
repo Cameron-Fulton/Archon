@@ -7,10 +7,13 @@
 import type {
   McpServerStatus,
   SDKAPIRetryMessage,
+  SDKAssistantMessage,
   SDKAssistantMessageError,
   SDKBackgroundTasksChangedMessage,
+  SDKPermissionDeniedMessage,
   SDKRateLimitInfo,
   SDKResultMessage,
+  SDKSystemMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { sessionPreview, toolCallSchema, truncateToolOutput } from '@archon/provider-contract';
 import { createLogger } from '@archon/paths';
@@ -48,8 +51,12 @@ interface ContentBlock {
   id?: string;
 }
 
+/** The model the SDK names on an assistant message it wrote itself. */
+const SYNTHETIC_MODEL = '<synthetic>';
+
 interface AssistantMessage {
   message: { content: ContentBlock[]; model?: string };
+  parent_tool_use_id: SDKAssistantMessage['parent_tool_use_id'];
   error?: SDKAssistantMessageError;
 }
 
@@ -63,6 +70,8 @@ interface ToolResultBlock {
 
 interface SystemMessage {
   subtype?: string;
+  // Every SDK message names its session; `init` is the first that does.
+  session_id?: SDKSystemMessage['session_id'];
   mcp_servers?: Pick<McpServerStatus, 'name' | 'status' | 'error'>[];
   // Subagent task lifecycle (Claude SDK v0.2.89+)
   task_id?: string;
@@ -104,12 +113,19 @@ interface StreamState extends ResultSpendState {
   // field on a '<synthetic>' assistant message, then `is_error: true` on the
   // result.
   pendingSdkError: SyntheticError | undefined;
+  // The model of the main conversation's last message since the previous result. The
+  // result's own per-model totals cannot name it: they mix in subagents and the CLI's
+  // helper calls, which can write more than a short answer.
+  answeringModel: string | undefined;
   // The last subscription-window report; a failure reads it to tell an exhausted
   // window (`status: 'rejected'`) from load shedding.
   lastRateLimit: SDKRateLimitInfo | undefined;
   // A wake turn must report its own result before idle can settle it.
   resultSeen: boolean;
   resultReported: boolean;
+  // The CLI sends `init` at the start of every turn of a long-lived query (wake turns,
+  // queued turn messages); the contract's `session` chunk goes out once per query.
+  sessionAnnounced: boolean;
   backgroundObserved: boolean;
   idleReached: boolean;
   // Progress frames carry no visibility marker, so retain the start decision
@@ -119,11 +135,8 @@ interface StreamState extends ResultSpendState {
   // ambient, so a subtask the reader saw start never stays open.
   readonly visibleTaskIds: Set<string>;
   liveBackgroundIds: Set<string>;
-  // Tool calls yielded and not yet closed. The PostToolUse hooks close most of them with
-  // their output; a call no hook reports (a permission denial) closes from the
-  // `tool_result` block the CLI sends back to the model. Whichever arrives first closes
-  // the call, and a hook result for a call that is not open is dropped, so a call is
-  // never closed twice or closed without a start.
+  // First terminal source wins: later hook, tool-result and denial frames cannot
+  // close a call twice or invent a start.
   readonly openToolIds: Set<string>;
 }
 
@@ -142,8 +155,10 @@ export async function* streamClaudeMessages(
     closeInput,
     spendBaseline,
     pendingSdkError: undefined,
+    answeringModel: undefined,
     lastRateLimit: undefined,
     resultSeen: false,
+    sessionAnnounced: false,
     queryTokensUnknown: false,
     resultReported: false,
     backgroundObserved: false,
@@ -203,7 +218,10 @@ function* streamEvent(state: StreamState, msg: unknown): Generator<MessageChunk,
 // ─── Assistant and user messages ─────────────────────────────────────────
 
 function* streamAssistant(state: StreamState, message: AssistantMessage): Generator<MessageChunk> {
-  const content = message.message.content;
+  const { content, model } = message.message;
+  if (message.parent_tool_use_id === null && model !== SYNTHETIC_MODEL) {
+    state.answeringModel = model;
+  }
 
   // API-level failure surfaced as text (#1797): the SDK writes the error
   // prose into a synthesized assistant message instead of throwing. Both
@@ -211,7 +229,7 @@ function* streamAssistant(state: StreamState, message: AssistantMessage): Genera
   // too (e.g. 'max_output_tokens' on truncated output) and its content
   // must flow through untouched; only '<synthetic>' content is
   // SDK-generated error prose, never model output.
-  if (message.error !== undefined && message.message.model === '<synthetic>') {
+  if (message.error !== undefined && model === SYNTHETIC_MODEL) {
     const text = content
       .filter(b => b.type === 'text' && b.text)
       .map(b => b.text)
@@ -297,12 +315,31 @@ function* streamSystemSubtype(
   msg: SystemMessage
 ): Generator<MessageChunk, SystemStep> {
   switch (msg.subtype) {
+    case 'permission_denied': {
+      const denial = msg as SDKPermissionDeniedMessage;
+      if (state.openToolIds.delete(denial.tool_use_id)) {
+        yield {
+          type: 'tool_call_update',
+          toolCallId: denial.tool_use_id,
+          status: 'failed',
+          refused: true,
+          ...truncateToolOutput(
+            denial.decision_reason?.trim() ? denial.decision_reason : denial.message
+          ),
+        };
+      }
+      return 'next';
+    }
     case 'session_state_changed':
       return yield* streamSessionState(state, msg);
     case 'background_tasks_changed':
       yield* streamBackgroundTasks(state, msg as unknown as SDKBackgroundTasksChangedMessage);
       return 'next';
     case 'init':
+      if (msg.session_id && !state.sessionAnnounced) {
+        state.sessionAnnounced = true;
+        yield { type: 'session', sessionId: msg.session_id };
+      }
       return yield* streamMcpServerStatus(msg);
     case 'status':
       if (msg.status !== 'compacting') return 'unhandled';
@@ -540,6 +577,16 @@ function* streamResult(
   state: StreamState,
   resultMsg: SDKResultMessage
 ): Generator<MessageChunk, StreamStep> {
+  for (const denial of resultMsg.permission_denials ?? []) {
+    if (state.openToolIds.delete(denial.tool_use_id)) {
+      yield {
+        type: 'tool_call_update',
+        toolCallId: denial.tool_use_id,
+        status: 'failed',
+        refused: true,
+      };
+    }
+  }
   const usage = resultUsage(state, resultMsg);
   // The terminal result resolves any recorded synthetic error message.
   const syntheticError = state.pendingSdkError;
@@ -563,7 +610,8 @@ function* streamResult(
   logResultVerdict(resultMsg, syntheticError, verdict);
   state.resultSeen = true;
   state.resultReported = true;
-  yield resultChunk(resultMsg, usage, verdict, state.queryTokensUnknown);
+  yield resultChunk(resultMsg, usage, verdict, state.queryTokensUnknown, state.answeringModel);
+  state.answeringModel = undefined;
   // A failed turn is over: nothing after it belongs to this query.
   return verdict.failure === undefined ? 'next' : 'stop';
 }

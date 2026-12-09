@@ -1,6 +1,10 @@
 /** Walks a graph plan node by node: the reach checks every node shares, then its kind's simulator. */
 import { peerAdmissions } from '../interaction-admission';
-import { checkComposedBlockBoundaries, checkTriggerRule } from '../dag/trigger-rule';
+import {
+  checkComposedBlockBoundaries,
+  checkTriggerRule,
+  skipReasonForCause,
+} from '../dag/trigger-rule';
 import { evaluateCondition } from '../condition-evaluator';
 import { observeCheckout } from '../checkout-observation';
 import { executionMetadata, newNodeInvocation, startNodeExecution } from '../node-execution';
@@ -14,7 +18,13 @@ import {
   type GraphPlan,
   type NodeOutput,
 } from '../schemas';
-import { recordFailed, recordSkipped, type DryRunContext } from './context';
+import {
+  firstOperationalFailure,
+  hasAuthoredStub,
+  recordFailed,
+  recordSkipped,
+  type DryRunContext,
+} from './context';
 import { simulateAgentOrExec } from './nodes/agent-exec';
 import { simulateGate } from './nodes/gate';
 import { simulateHalt } from './nodes/halt';
@@ -23,7 +33,12 @@ import { simulateLoopGroup } from './nodes/loop-group';
 import { simulateWait } from './nodes/wait';
 import { simulateChildRunNode } from './nodes/workflow';
 import { nodePackDir } from '../pack-dir';
-import { runWithPackDir } from '../workflow-variables';
+import { runWithNodeScratch, runWithPackDir } from '../workflow-variables';
+import { getNodeScratchDir } from '@archon/paths/archon-paths';
+import { randomUUID } from 'node:crypto';
+import { releaseNodeScratch } from '../run-scratch';
+import { writeNodeArtifact } from '../artifacts-index';
+import { DryRunProbeOperationalError } from './until-bash';
 
 /** Whether the node runs at all; a node the trigger rule or its `when:` turns away is recorded here. */
 function isReached(
@@ -32,20 +47,28 @@ function isReached(
   ctx: DryRunContext,
   iteration?: number
 ): boolean {
-  const boundaryDecision = checkComposedBlockBoundaries(node, outputs, ctx.inputs, {
-    loopBodyScopes: ctx.loopBodyScopes,
-  });
-  if (boundaryDecision.decision === 'skip') {
-    recordSkipped(node, outputs, ctx, 'trigger_rule', boundaryDecision.cause, iteration);
-    return false;
-  }
-  const triggerDecision = checkTriggerRule(node, outputs);
-  if (triggerDecision.decision === 'skip') {
-    recordSkipped(node, outputs, ctx, 'trigger_rule', triggerDecision.cause, iteration);
-    return false;
-  }
-  if (node.when) {
-    try {
+  try {
+    const boundaryDecision = checkComposedBlockBoundaries(node, outputs, ctx.inputs, {
+      loopBodyScopes: ctx.loopBodyScopes,
+    });
+    if (boundaryDecision.decision === 'skip') {
+      recordSkipped(
+        node,
+        outputs,
+        ctx,
+        skipReasonForCause(boundaryDecision.cause),
+        boundaryDecision.cause,
+        iteration,
+        boundaryDecision.error instanceof Error ? boundaryDecision.error.message : undefined
+      );
+      return false;
+    }
+    const triggerDecision = checkTriggerRule(node, outputs);
+    if (triggerDecision.decision === 'skip') {
+      recordSkipped(node, outputs, ctx, 'trigger_rule', triggerDecision.cause, iteration);
+      return false;
+    }
+    if (node.when) {
       // `ctx.inputs` mirrors the executor's `resolveRunInputs` (#2610): a `when:`
       // referencing `$INPUTS.<name>` branches on the same effective map a real run reads.
       const condition = evaluateCondition(node.when, outputs, ctx.inputs, {
@@ -67,16 +90,16 @@ function isReached(
           node,
           outputs,
           ctx,
-          'when_condition_false',
+          'when_condition',
           { kind: 'condition', expr: node.when },
           iteration
         );
         return false;
       }
-    } catch (error) {
-      recordFailed(node, outputs, ctx, (error as Error).message, undefined, iteration);
-      return false;
     }
+  } catch (error) {
+    recordFailed(node, outputs, ctx, (error as Error).message, undefined, iteration);
+    return false;
   }
   return true;
 }
@@ -132,11 +155,36 @@ async function simulateNode(
     return;
   }
   try {
-    await runWithPackDir(await nodePackDir(ctx.sourceRoots, ctx.workflow.pack, node), async () =>
-      simulateNodeKind(node, outputs, ctx, iteration, execution)
-    );
+    const packDir = await nodePackDir(ctx.sourceRoots, ctx.workflow.pack, node);
+    // Released when the simulated node ends, as in a live run, so a dependent that adds a
+    // worktree on the same branch behaves as it would live.
+    const invocationId = randomUUID();
+    try {
+      await runWithNodeScratch(getNodeScratchDir(ctx.artifactsDir, invocationId), () =>
+        runWithPackDir(packDir, async () =>
+          simulateNodeKind(node, outputs, ctx, iteration, execution)
+        )
+      );
+    } finally {
+      if (!ctx.survivingProbeTree)
+        await releaseNodeScratch({
+          artifactsDir: ctx.artifactsDir,
+          invocationId,
+          repoPath: ctx.execWorkspace,
+          execContext: { kind: 'host' },
+          logContext: { workflowRunId: 'dry-run', nodeId: node.id, invocationId },
+        });
+    }
   } catch (error) {
-    recordFailed(node, outputs, ctx, (error as Error).message, undefined, iteration);
+    recordFailed(
+      node,
+      outputs,
+      ctx,
+      (error as Error).message,
+      undefined,
+      iteration,
+      error instanceof DryRunProbeOperationalError ? 'operational' : undefined
+    );
   }
 }
 
@@ -151,7 +199,7 @@ export async function simulateNodes(
       ? [layer.filter(node => !canSuspend(node)), layer.filter(canSuspend)]
       : [layer];
     for (const phase of phases) {
-      if (ctx.halted) return;
+      if (ctx.halted || firstOperationalFailure(ctx.trace)) return;
       await simulatePhase(phase, outputs, ctx, iteration);
     }
   }
@@ -171,6 +219,7 @@ async function simulatePhase(
         try {
           await simulateLayerNode(node, outputs, nodeCtx, iteration);
           if (nodeCtx.halted) ctx.halted = nodeCtx.halted;
+          if (nodeCtx.survivingProbeTree) ctx.survivingProbeTree = true;
         } finally {
           peers[index].finished();
         }
@@ -178,7 +227,7 @@ async function simulatePhase(
     );
   } else {
     for (const node of phase) {
-      if (ctx.halted) return;
+      if (ctx.halted || firstOperationalFailure(ctx.trace)) return;
       await simulateLayerNode(node, outputs, ctx, iteration);
     }
   }
@@ -192,11 +241,57 @@ async function simulateLayerNode(
 ): Promise<void> {
   const execution = await simulatedExecution(node, ctx);
   await simulateNode(node, outputs, ctx, iteration, execution);
-  const result = outputs.get(node.id);
+  let result = outputs.get(node.id);
+  try {
+    await publishTypedOutput(node, result, ctx);
+  } catch (error) {
+    recordFailed(node, outputs, ctx, (error as Error).message, undefined, iteration);
+    result = outputs.get(node.id);
+  }
+  if (ctx.execCode && result !== undefined && !ctx.generatedOutputs.has(result))
+    recordNodeOutcome(node, result, ctx);
   if (result?.state === 'failed') ctx.interactionAdmission?.failed(node.id);
   if (execution !== undefined && result !== undefined && result.state !== 'skipped') {
-    outputs.set(node.id, { ...result, execution });
+    const observed = { ...result, execution };
+    if (ctx.generatedOutputs.has(result)) ctx.generatedOutputs.add(observed);
+    outputs.set(node.id, observed);
   }
+}
+
+async function publishTypedOutput(
+  node: DagNode,
+  result: NodeOutput | undefined,
+  ctx: DryRunContext
+): Promise<void> {
+  if (result?.state !== 'completed' || !node.output_type) return;
+  const recorded = {
+    nodeId: node.id,
+    outputType: node.output_type,
+    ...(ctx.loopGroupPath.length > 0 ? { loopGroupPath: [...ctx.loopGroupPath] } : {}),
+    producedAt: new Date().toISOString(),
+    source: `the simulated output of node '${node.id}'`,
+    text: result.output,
+  };
+  if (ctx.execCode && !ctx.generatedOutputs.has(result)) {
+    const { source: _source, text, ...artifact } = recorded;
+    await writeNodeArtifact(ctx.artifactsDir, { ...artifact, runId: 'dry-run' }, text);
+  }
+  ctx.typedOutputs.push({ recorded, output: result });
+}
+
+function recordNodeOutcome(node: DagNode, result: NodeOutput, ctx: DryRunContext): void {
+  ctx.nodeOutcomes.push({
+    node_id: [...ctx.loopGroupPath.map(frame => frame.groupId), node.id].join('.'),
+    state: result.state,
+    ...(ctx.loopGroupPath.length > 0 ? { loop_group_path: [...ctx.loopGroupPath] } : {}),
+    ...(result.state === 'failed' ? { error: result.error } : {}),
+    ...(result.state === 'skipped' ? { cause: result.cause } : {}),
+    ...(result.state === 'completed' &&
+    node.output_format !== undefined &&
+    'structuredOutput' in result
+      ? { output: result.structuredOutput }
+      : {}),
+  });
 }
 
 /**
@@ -210,7 +305,7 @@ async function simulatedExecution(
   node: DagNode,
   ctx: DryRunContext
 ): Promise<NodeExecutionMetadata | undefined> {
-  const executes = isExecNode(node) && ctx.execCode && !Object.hasOwn(ctx.stubs, node.id);
+  const executes = isExecNode(node) && ctx.execCode && !hasAuthoredStub(node, ctx);
   if (!executes && !ctx.checkoutProducers.has(node.id)) return undefined;
   if (!isExecNode(node) && !isAgentNode(node) && !isLoopNode(node)) return undefined;
   const checkoutStart = await observeCheckout(

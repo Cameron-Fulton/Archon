@@ -1,7 +1,14 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { FAN_OUT_CANCEL_REASONS, executionClaim, type IWorkflowStore } from '../store';
+import {
+  FAN_OUT_CANCEL_REASONS,
+  executionClaim,
+  type IWorkflowStore,
+  type NodeStateEventInput,
+} from '../store';
 import { TERMINAL_WORKFLOW_STATUSES, isTerminalRunStatus } from '../schemas/workflow-run';
 import { terminalRecordSchema } from '../schemas/terminal-record';
+import { subrunSummaryMetadata } from '../schemas/run-metadata';
+import { childOutcomeFromRun } from '../dag/child-run';
 import type { WorkflowStoreHarness } from '../store-conformance';
 import {
   CONFORMANCE_CONVERSATION_ID,
@@ -25,6 +32,50 @@ export function describeGatesAndTerminalsConformance(getHarness: () => WorkflowS
       store = harness.store;
     });
 
+    test.each([
+      ['a boolean', { kind: 'boolean', value: 'failed' }, undefined, 'failed', 'failed'],
+      ['an enum', { kind: 'enum', value: 'built' }, { node_counts: { total: 1 } }, null, 'built'],
+      ['no', undefined, { node_counts: { total: 1 } }, null, null],
+    ] as const)(
+      'completion writes %s outcome in the write that completes the run, and its terminal record (#5660)',
+      async (_label, outcome, metadata, legacy, completed) => {
+        const run = await running(store);
+        await store.completeWorkflowRun(
+          run.id,
+          { duration_ms: 1 },
+          metadata,
+          outcome === undefined ? undefined : { outcome }
+        );
+        expect(await store.getWorkflowRun(run.id)).toMatchObject({
+          status: 'completed',
+          outcome: legacy,
+          completed_outcome: completed,
+        });
+        const [event] = await store.listWorkflowEvents(run.id);
+        expect(terminalRecordSchema.parse(event?.data.terminal_record)).toMatchObject({
+          outcome: legacy,
+          completed_outcome: completed,
+        });
+      }
+    );
+    test.each([
+      ['null', null],
+      ['false', false],
+      ['0', 0],
+      ['an object with a null field', { a: null }],
+      ['a string', 'x'],
+    ] as const)("a child's %s result reads back as the same typed value", async (_label, value) => {
+      const parent = await running(store);
+      const child = await running(store, { parent_run_id: parent.id });
+      await store.completeWorkflowRun(
+        child.id,
+        { duration_ms: 1 },
+        { summary: JSON.stringify(value), ...subrunSummaryMetadata(value) }
+      );
+      const read = await store.getWorkflowRun(child.id);
+      if (!read) throw new Error('child run not found');
+      expect(childOutcomeFromRun(read).structuredOutput).toStrictEqual(value);
+    });
     test('gate resolution has one winner and no loser events', async () => {
       await assertWorkflowGateRace(store);
     });
@@ -101,8 +152,9 @@ export function describeGatesAndTerminalsConformance(getHarness: () => WorkflowS
           const won = results.filter(
             result =>
               result.status === 'fulfilled' &&
-              result.value !== undefined &&
-              ('failed' in result.value ? result.value.failed : result.value.cancelled)
+              ('failed' in result.value
+                ? result.value.failed
+                : 'cancelled' in result.value && result.value.cancelled)
           );
           expect(won).toHaveLength(1);
         }
@@ -235,6 +287,90 @@ export function describeGatesAndTerminalsConformance(getHarness: () => WorkflowS
       });
       expect(harness.terminalReports()).toEqual([pending.id, pending.id, paused.id, completed.id]);
     });
+    const haltNode = { step_name: 'review.stop', reason: 'rejected on purpose' } as const;
+    const cancelledByNode = async (id: string) =>
+      (await store.getWorkflowRun(id))?.metadata.cancelled_by_node;
+    const stopCompleted = (id: string): NodeStateEventInput => ({
+      workflow_run_id: id,
+      event_type: 'node_completed',
+      step_name: 'review.stop',
+      data: { node_output: '' },
+    });
+    test('a winning cancel node records which node ended the run and why, and keeps the rest of its metadata', async () => {
+      const run = await running(store, { metadata: { seeded: 'kept' } });
+      await store.cancelWorkflowRun(run.id, { ...haltNode, cancel_reason: 'halt_node' });
+      expect(await cancelledByNode(run.id)).toEqual({
+        node_id: 'review.stop',
+        reason: 'rejected on purpose',
+      });
+      expect((await store.getWorkflowRun(run.id))?.metadata.seeded).toBe('kept');
+    });
+    test('a winning cancel node commits its completion before the terminal event, and the terminal record shows it finished', async () => {
+      const run = await running(store);
+      const nodeEvent = stopCompleted(run.id);
+      expect(
+        await store.cancelWorkflowRun(
+          run.id,
+          { ...haltNode, cancel_reason: 'halt_node' },
+          { nodeEvent }
+        )
+      ).toEqual({ cancelled: true, nodeEvent });
+      const events = await store.listWorkflowEvents(run.id);
+      expect(events.map(event => event.event_type)).toEqual([
+        'node_completed',
+        'workflow_cancelled',
+      ]);
+      expect(events[1]).toMatchObject({
+        step_name: 'review.stop',
+        data: { reason: 'rejected on purpose', cancel_reason: 'halt_node' },
+      });
+      const { nodes } = terminalRecordSchema.parse(events[1]?.data.terminal_record);
+      expect(nodes.find(node => node.node_id === 'review.stop')?.state).toBe('completed');
+    });
+    test('an operator cancel records no cancelling node', async () => {
+      const run = await running(store);
+      await store.cancelWorkflowRun(run.id, {
+        reason: 'stopped by hand',
+        cancel_reason: 'operator',
+      });
+      expect(await cancelledByNode(run.id)).toBeUndefined();
+    });
+    test('an exhausted approval gate, which names its node, records no cancelling node', async () => {
+      const run = await running(store);
+      await store.cancelWorkflowRun(run.id, {
+        step_name: 'review',
+        reason: 'max_attempts (3) exhausted',
+        cancel_reason: 'approval_rejected',
+      });
+      expect(await cancelledByNode(run.id)).toBeUndefined();
+    });
+    test('a cancel node on a run another writer failed records no cancelling node and no completion', async () => {
+      const run = await running(store);
+      await store.failWorkflowRun(run.id, 'outcome unknown', { exitReason: 'outcome_unknown' });
+      expect(
+        await store.cancelWorkflowRun(
+          run.id,
+          { ...haltNode, cancel_reason: 'halt_node' },
+          { nodeEvent: stopCompleted(run.id) }
+        )
+      ).toEqual({ cancelled: true });
+      expect((await store.getWorkflowRun(run.id))?.status).toBe('cancelled');
+      expect(await cancelledByNode(run.id)).toBeUndefined();
+      expect(await types(store, run.id)).not.toContain('node_completed');
+    });
+    test('a cancel node on a run already cancelled records nothing', async () => {
+      const run = await running(store);
+      await store.cancelWorkflowRun(run.id);
+      expect(
+        await store.cancelWorkflowRun(
+          run.id,
+          { ...haltNode, cancel_reason: 'halt_node' },
+          { nodeEvent: stopCompleted(run.id) }
+        )
+      ).toEqual({ cancelled: false });
+      expect(await cancelledByNode(run.id)).toBeUndefined();
+      expect(await types(store, run.id)).toEqual(['workflow_cancelled']);
+    });
     test.each(['operator', 'fan_out'] as const)(
       '%s cancellation preserves settled runs and cancels eligible runs',
       async mode => {
@@ -285,6 +421,8 @@ export function describeGatesAndTerminalsConformance(getHarness: () => WorkflowS
           error: 'EACCES',
           retryAt: new Date().toISOString(),
         };
+        const creation = new Date('2020-01-01');
+        await harness.backdate(recovered.id, { started_at: creation });
         await store.cancelFanOutRun(recovered.id, reason);
         const results = await Promise.allSettled(
           Array.from({ length: 8 }, () => store.recoverCancelledFanOutRun(recovered.id))
@@ -295,6 +433,8 @@ export function describeGatesAndTerminalsConformance(getHarness: () => WorkflowS
         });
         const resumed = await store.getWorkflowRun(recovered.id);
         expect(resumed?.status).toBe('running');
+        expect(resumed?.started_at).toEqual(creation);
+        expect(resumed?.active_phase_started_at?.getTime()).toBeGreaterThan(creation.getTime());
         expect(await types(store, recovered.id)).toEqual(['workflow_resumed']);
         expect(
           await store.releaseRunForUnreadableSource(recovered.id, {

@@ -1,3 +1,6 @@
+import { skippedFireNotice } from '../skipped-fire-notice';
+import { WORKFLOW_NOTICE_LIMITS } from '../workflow-notice';
+import type { WorkflowEventRow } from '../schemas/workflow-event';
 import {
   slotMembershipSchema,
   hasReadableSlotMembership,
@@ -12,7 +15,8 @@ import {
   type Receipt,
   type Binding,
 } from './admission-documents';
-import { holdsWorkflowPath } from '../workflow-path-lock';
+import { onePath } from '../checkout-keys';
+import { holdsCheckout, sharesCheckout } from '../checkout-rule';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -26,19 +30,20 @@ import {
   type ResourceStartDisposition,
 } from '../schemas/resource-start';
 import {
-  ResourceSlotCapacityConflictError,
+  DIRECT_START_HOST_ID,
   capacityWaiters,
+  recordedResourceCapacity,
+  type ResourceCapacityOverride,
   heldCheckouts,
   type ReusableCheckout,
-  resourceResumeBlocker,
-  resourceStartBlocker,
   type QueuedStart,
-  type ResourceBlocker,
+  type StartBlocker,
   type ResourceSlotOccupancy,
   compareCodeUnits,
 } from '../resource-start-store';
+import { decideStart, storedBlocker } from '../start-admission';
 import { WorkflowNotResumableError } from '../store';
-import { isRunArchived, listRunSnapshots, readJson, readSnapshot } from './commit';
+import { isRunArchived, listRunSnapshots, readJson, readSnapshot, readRunState } from './commit';
 import { createTransactionView } from './transaction-view';
 
 const log = createLogger('file-store.admission');
@@ -67,32 +72,44 @@ interface BindingIdentity {
 }
 type PreparationOwner = BindingIdentity & { ownerId: string };
 export interface AdmissionTransaction {
+  events: WorkflowEventRow[];
   documents: Record<string, unknown>;
   changedDocuments(): Promise<Record<string, unknown>>;
   read<S extends z.ZodType>(path: string, schema: S): Promise<z.output<S> | null>;
   request(id: string): Promise<Request | null>;
   receipt(id: string): Promise<Receipt | null>;
-  slot(resource: string, capacity?: number): Promise<Slot>;
+  /** The slot document; a `declaredCapacity` replaces its recorded capacity. */
+  slot(resource: string, declaredCapacity?: number): Promise<Slot>;
   occupancy(resource: string, launch?: Request['launch']): Promise<ResourceSlotOccupancy>;
   admit(
     intent: ResourceStartIntent,
     runs: Map<string, WorkflowRun>
   ): Promise<ResourceStartDisposition>;
   admitExisting(row: Request, runs: Map<string, WorkflowRun>): Promise<ResourceStartDisposition>;
+  admitPending(
+    resource: string,
+    capacity: number,
+    launch: Request['launch']
+  ): Promise<StartBlocker | null>;
   binding(input: BindingIdentity): Promise<Binding | undefined>;
   owned(input: PreparationOwner): Promise<Binding | undefined>;
   canClaim(id: string): Promise<boolean>;
-  /** Take a slot for an admitted failed or paused run's resume, or say what blocks it. */
-  resume(run: WorkflowRun): Promise<ResourceBlocker | null>;
+  /**
+   * Decide a resume (`decideStart`) on its checkout's holder, if any, and an admitted failed or
+   * paused run's slot, taking the slot when nothing holds it. A running run keeps its own.
+   */
+  resume(run: WorkflowRun, checkoutHolder: string | undefined): Promise<StartBlocker | null>;
   /** Remove the run holder of an admitted run; whether one was removed. */
   release(id: string): Promise<boolean>;
 }
 
 export function createAdmissionTransaction(
   root: string,
-  listReusableCheckouts: () => Promise<readonly ReusableCheckout[]> = async () => []
+  listReusableCheckouts: () => Promise<readonly ReusableCheckout[]> = async () => [],
+  resourceCapacity: ResourceCapacityOverride = async () => undefined
 ): AdmissionTransaction {
   const documents: Record<string, unknown> = {};
+  const events: WorkflowEventRow[] = [];
   const slots = new Map<string, Slot>();
   const receipts = new Map<string, z.infer<typeof receiptSchema>>();
   async function read<S extends z.ZodType>(path: string, schema: S): Promise<z.output<S> | null> {
@@ -106,15 +123,18 @@ export function createAdmissionTransaction(
     if (row) receipts.set(id, row);
     return row;
   }
-  async function slot(resource: string, capacity?: number): Promise<Slot> {
+  async function slot(resource: string, declaredCapacity?: number): Promise<Slot> {
     const path = pathFor('slots', resource);
     const schema = slotSchema(join(root, path));
     const row =
       slots.get(resource) ??
       (await read(path, schema)) ??
-      schema.parse({ capacity: capacity ?? 1, holders: [], queue: [] });
-    if (capacity !== undefined && row.capacity !== capacity)
-      throw new ResourceSlotCapacityConflictError(resource, row.capacity, capacity);
+      schema.parse({
+        capacity: recordedResourceCapacity(undefined, declaredCapacity),
+        holders: [],
+        queue: [],
+      });
+    row.capacity = recordedResourceCapacity(row.capacity, declaredCapacity);
     documents[path] = row;
     slots.set(resource, row);
     return row;
@@ -226,7 +246,8 @@ export function createAdmissionTransaction(
         kind: 'unknown' as const,
         run: { ...run, launch: preparedWorkflowLaunchSchema.parse(envelope.launch) },
       };
-    if (!holdsWorkflowPath(run)) return null;
+    if (!holdsCheckout({ status: run.status, admitted: knownForeign || envelope !== null }))
+      return null;
     const launch = envelope ? preparedWorkflowLaunchSchema.parse(envelope.launch) : undefined;
     return {
       kind: 'foreign' as const,
@@ -239,7 +260,7 @@ export function createAdmissionTransaction(
     knownForeign: boolean,
     error: z.ZodError | SyntaxError
   ) {
-    if (!holdsWorkflowPath(run)) return null;
+    if (!holdsCheckout({ status: run.status, admitted: knownForeign })) return null;
     // A released paused run may still be local. Only proven foreign membership
     // permits the corruption fallback, which allows read-only concurrency.
     if (!knownForeign) throw error;
@@ -258,7 +279,9 @@ export function createAdmissionTransaction(
     const queue: QueuedStart[] = [];
     for (const id of ids) {
       try {
-        queue.push(queuedRequestSchema(id, pathFor('slots', resource)).parse(await request(id)));
+        const start = queuedRequestSchema(id, pathFor('slots', resource)).parse(await request(id));
+        // The file store carries no items (`FileStoreUnsupportedError('items')`).
+        queue.push({ ...start, itemId: null });
       } catch (error) {
         if (!(error instanceof z.ZodError || error instanceof SyntaxError)) throw error;
         const queueError = new Error(`Queued resource request '${id}' is invalid`, {
@@ -272,9 +295,11 @@ export function createAdmissionTransaction(
   }
   // Paused runs, and so waiters, live only on run rows: finding them scans every run, as
   // the due scan does.
+  // With `besideSharers` the checkouts of the runs `launch` works beside are left out.
   async function occupancy(
     resource: string,
-    launch?: Request['launch']
+    launch?: Request['launch'],
+    besideSharers = false
   ): Promise<ResourceSlotOccupancy> {
     const row = await live(resource);
     const queued = await queuedStarts(resource, row.queue);
@@ -310,17 +335,24 @@ export function createAdmissionTransaction(
         if (holder.unknown) unknownForeignCheckoutHolder ??= run.id;
       }
     }
+    const byId = new Map(runs.map(run => [run.id, run]));
+    const keepsOut = (run: WorkflowRun): boolean =>
+      !(besideSharers && launch) ||
+      !sharesCheckout(launch.run.id, run.id, onePath(launch.execution.cwd), byId);
     return {
-      capacity: row.capacity,
+      capacity: (await resourceCapacity(resource)) ?? row.capacity,
       reusableCheckouts: reusable,
       holders: row.holders,
       waiters: capacityWaiters(
         admittedRuns.filter(run => !row.holders.some(h => h.kind === 'run' && h.id === run.id))
       ),
       ...queued,
-      heldCheckouts: heldCheckouts(possiblyLocal, reusable),
-      foreignHeldCheckouts: heldCheckouts(foreign, reusable),
+      heldCheckouts: heldCheckouts(possiblyLocal.filter(keepsOut), reusable),
+      foreignHeldCheckouts: heldCheckouts(foreign.filter(keepsOut), reusable),
       unknownForeignCheckoutHolder,
+      heldItems: new Map(),
+      // This store holds no items, so no start has priority.
+      priorityItems: new Set(),
     };
   }
   async function admitExisting(
@@ -354,7 +386,16 @@ export function createAdmissionTransaction(
     const previous = await request(intent.launch.run.id);
     if (previous) return disposition(previous);
     const launch = preparedWorkflowLaunchSchema.parse(intent.launch);
-    const blocker = resourceStartBlocker(await occupancy(intent.resource, launch), launch);
+    const blocker = storedBlocker(
+      decideStart({
+        resource: {
+          slot: await occupancy(intent.resource, launch),
+          launch,
+          hostId: intent.hostId,
+          itemId: null,
+        },
+      })
+    );
     const head = z.object({ seq: z.number() }).parse(await readJson(join(root, 'head.json')));
     const row: Request = {
       id: intent.launch.run.id,
@@ -374,7 +415,84 @@ export function createAdmissionTransaction(
     }
     if (!blocker) return admitExisting(row, runs);
     if (row.status === 'queued') resource.queue.push(row.id);
+    await recordSkippedFireNotice(intent, row, runs);
     return disposition(row);
+  }
+  async function admitPending(
+    resourceName: string,
+    declaredCapacity: number,
+    launch: Request['launch']
+  ): Promise<StartBlocker | null> {
+    const id = launch.run.id;
+    const resource = await slot(resourceName);
+    const previous = await request(id);
+    if (previous?.status === 'admitted') return null;
+    if (previous) throw new Error(`Run '${id}' already has a ${previous.status} resource request`);
+    const run = await readSnapshot(root, id);
+    if (run?.status !== 'pending')
+      throw new Error(`Run '${id}' is ${run?.status ?? 'missing'}, not pending`);
+    // This store has no install hold, items or run limit: only the resource decides.
+    const blocker = decideStart({
+      resource: {
+        slot: {
+          ...(await occupancy(resourceName, launch, true)),
+          capacity: (await resourceCapacity(resourceName)) ?? declaredCapacity,
+        },
+        launch,
+        hostId: DIRECT_START_HOST_ID,
+        itemId: null,
+      },
+    });
+    if (blocker) return blocker;
+    const head = z.object({ seq: z.number() }).parse(await readJson(join(root, 'head.json')));
+    documents[pathFor('requests', id)] = {
+      id,
+      resource: resourceName,
+      hostId: DIRECT_START_HOST_ID,
+      overlap: 'queue',
+      status: 'admitted',
+      blocker: null,
+      launch,
+      position: head.seq + 1,
+    } satisfies Request;
+    resource.holders.push({ kind: 'run', id });
+    resource.admitted.push(id);
+    return null;
+  }
+  async function recordSkippedFireNotice(
+    intent: ResourceStartIntent,
+    row: Request,
+    runs: Map<string, WorkflowRun>
+  ): Promise<void> {
+    if (row.status !== 'skipped' || !intent.receipt) return;
+    const owner = await receipt(intent.receipt.receiptId);
+    if (!owner) throw new Error('Resource start receipt missing');
+    const notice = skippedFireNotice(
+      owner,
+      { ...intent, bindingId: intent.receipt.bindingId },
+      disposition(row)
+    );
+    if (notice) {
+      const state = await readRunState(root, notice.runId);
+      if (!state) throw new Error(`Run missing: ${notice.runId}`);
+      const history = [
+        ...state.events,
+        ...events.filter(event => event.workflow_run_id === notice.runId),
+      ];
+      if (
+        history.filter(event => event.event_type === 'workflow_notice').length >=
+        WORKFLOW_NOTICE_LIMITS.perRun
+      )
+        return;
+      runs.set(notice.runId, state.run);
+      const view = createTransactionView(runs, history, async () => null, new Map());
+      await view.persistWorkflowEvent({
+        workflow_run_id: notice.runId,
+        event_type: 'workflow_notice',
+        data: notice.data,
+      });
+      events.push(...history.slice(-1));
+    }
   }
   async function binding(input: BindingIdentity): Promise<Binding | undefined> {
     const row = await receipt(input.receiptId);
@@ -394,26 +512,39 @@ export function createAdmissionTransaction(
       (await slot(row.resource)).holders.some(h => h.kind === 'run' && h.id === id)
     );
   }
-  async function resume(run: WorkflowRun): Promise<ResourceBlocker | null> {
+  async function resume(
+    run: WorkflowRun,
+    checkoutHolder: string | undefined
+  ): Promise<StartBlocker | null> {
     const row = await request(run.id);
     if (row?.status !== 'admitted') {
       if (await hasSlotMembership(run.id))
         throw new Error(`Run '${run.id}' has slot membership but no matching admitted request`);
-      return null;
+      return decideStart({ checkoutHolder });
     }
     if (row.id !== run.id || row.launch.run.id !== run.id)
       throw new Error(`Admitted resource request '${run.id}' does not identify the resumed run`);
     const resource = await slot(row.resource);
     if (await hasSlotMembership(run.id, row.resource, true))
       throw new Error(`Admitted resource request '${run.id}' disagrees with its slot membership`);
+    // A `running` run resumed with an `ownerless` cursor still holds the slot it was
+    // admitted to; it keeps that slot and takes no other. Without it, the run is refused.
+    if (run.status === 'running') {
+      if (resource.holders.some(h => h.kind === 'run' && h.id === run.id))
+        return decideStart({ checkoutHolder });
+      throw new WorkflowNotResumableError(run.id, run.status);
+    }
     if (run.status !== 'failed' && run.status !== 'paused')
       throw new WorkflowNotResumableError(run.id, run.status);
     if (!resource.admitted.includes(run.id)) resource.admitted.push(run.id);
-    const blocker = resourceResumeBlocker(await occupancy(row.resource, row.launch), {
-      ...run,
-      status: run.status,
+    const held = decideStart({
+      checkoutHolder,
+      resume: {
+        slot: await occupancy(row.resource, row.launch),
+        run: { ...run, status: run.status },
+      },
     });
-    if (blocker) return blocker;
+    if (held) return held;
     if (!resource.holders.some(h => h.kind === 'run' && h.id === run.id))
       resource.holders.push({ kind: 'run', id: run.id });
     return null;
@@ -437,6 +568,7 @@ export function createAdmissionTransaction(
     return changed;
   }
   return {
+    events,
     documents,
     changedDocuments,
     read,
@@ -446,6 +578,7 @@ export function createAdmissionTransaction(
     occupancy,
     admit,
     admitExisting,
+    admitPending,
     binding,
     owned,
     canClaim,

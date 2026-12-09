@@ -27,18 +27,33 @@ export const mockResolveFolderBackend = mock(() => ({
   releaseVerificationImages: mockFolderBackendReleaseImages,
 }));
 
+export const mockRefuseUnappliedStartPoint = mock(
+  async (_worktreePath: string, _branch: string, _fromBranch: string) => undefined
+);
+
 // Mock @archon/isolation (getIsolationProvider moved here from @archon/core)
 const {
   worktreeRegistrationMetadata,
+  generatedTaskBranch,
+  validateWorktreeConfig,
   VerificationImageInventoryError,
   VERIFICATION_IMAGE_RUN_LABEL,
   releaseRunVerificationImages: realReleaseRunVerificationImages,
 } = await import('@archon/isolation');
 export { realReleaseRunVerificationImages };
 mock.module('@archon/isolation', () => ({
+  checkWorktreeStartable: mock(async () => undefined),
+  readWorktreeBaseBranch: () => undefined,
+  generatedTaskBranch,
+  validateWorktreeConfig,
+  resolveWorktreeBase: mock(async () => {
+    throw new Error('resolveWorktreeBase is not mocked here');
+  }),
+  getPrsForCommit: mock<typeof import('@archon/isolation').getPrsForCommit>(async () => ({
+    state: 'NONE',
+  })),
   VerificationImageInventoryError,
   VERIFICATION_IMAGE_RUN_LABEL,
-  dockerCli: mock(async () => ({ stdout: '', stderr: '' })),
   releaseRunVerificationImages: mock(async () => undefined),
   ISOLATION_PROVIDER_TYPES,
   ISOLATION_WORKFLOW_TYPES,
@@ -47,9 +62,8 @@ mock.module('@archon/isolation', () => ({
   WorktreeRemovalInProgressError,
   worktreeRegistrationMetadata,
   configureIsolation: mock(() => undefined),
-  // Marked rather than reimplemented: these tests prove a failure path routes
-  // through the classifier, while what the real one produces is the isolation
-  // package's own test.
+  // Marked rather than reimplemented: what the real classifier produces is the
+  // isolation package's own test.
   classifyIsolationError: (error: Error) => `classified: ${error.message}`,
   getIsolationProvider: mock(() => ({
     create: mock(() =>
@@ -71,6 +85,7 @@ mock.module('@archon/isolation', () => ({
     healthCheck: mock(() => Promise.resolve(true)),
   })),
   resolveFolderBackend: mockResolveFolderBackend,
+  refuseUnappliedStartPoint: mockRefuseUnappliedStartPoint,
 }));
 
 class MockCanonicalRepoPathUnavailableError extends Error {
@@ -87,9 +102,11 @@ export const mockGetCurrentBranchStrict = mock(
   async (): Promise<string | null> => 'feature/adopted'
 );
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   getCurrentBranchStrict: mockGetCurrentBranchStrict,
   verifyWorktreeOwnership: mock(async () => undefined),
   findRepoRoot: mock(() => Promise.resolve(null)),
+  trustRegisteredPath: mock(async () => undefined),
   getCanonicalRepoPath: mock((path: string) => Promise.resolve(path)),
   getGitCheckoutIdentity: mock((path: string) =>
     Promise.resolve({
@@ -99,8 +116,6 @@ mock.module('@archon/git', () => ({
     })
   ),
   CanonicalRepoPathUnavailableError: MockCanonicalRepoPathUnavailableError,
-  getRemoteUrl: mock(() => Promise.resolve(null)),
-  checkout: mock(() => Promise.resolve()),
   toRepoPath: mock((path: string) => path),
   toWorktreePath: mock((path: string) => path),
   toBranchName: mock((branch: string) => branch),

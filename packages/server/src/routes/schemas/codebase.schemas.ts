@@ -18,7 +18,16 @@ export const codebaseSchema = codebaseRowSchema
   .openapi('Codebase');
 
 /** GET /api/codebases response. */
-export const codebaseListResponseSchema = z.array(codebaseSchema).openapi('CodebaseListResponse');
+export const codebaseListResponseSchema = z
+  .array(
+    codebaseSchema.extend({
+      item_packs: z.array(z.string()).nullable().openapi({
+        description:
+          'The keys of the workflow packs with a run on an item of this project, as GET /api/packs/{pack}/graph takes them. Empty when the project has no item on a pack stage; null when the item runs could not be scanned.',
+      }),
+    })
+  )
+  .openapi('CodebaseListResponse');
 
 /** Path params for routes with :id (codebase ID). */
 export const codebaseIdParamsSchema = z.object({ id: z.string() });
@@ -43,6 +52,14 @@ export const renameCodebaseBodySchema = z
   .object({ name: z.string().trim().min(1).max(255) })
   .strict()
   .openapi('RenameCodebaseBody');
+
+/** DELETE /api/codebases/:id query. */
+export const deleteCodebaseQuerySchema = z.object({
+  force: z.enum(['true', 'false']).optional().openapi({
+    description:
+      '`true` removes the project and its checkouts even while a run, a waiting start, or open asks or waits hold a worktree, a run works in the managed clone, or the clone holds another registered project or worktree (removed with it). It skips only those checks: active containers and a worktree Git will not remove still keep the project. Without it such a request is refused with 409 and nothing is removed.',
+  }),
+});
 
 /** DELETE /api/codebases/:id response. */
 export const deleteCodebaseResponseSchema = z
@@ -75,8 +92,10 @@ export const envVarMutationResponseSchema = z
   .object({ success: z.boolean() })
   .openapi('EnvVarMutationResponse');
 
-export const inspectBaseBranchBodySchema = codebaseSourceSchema.openapi('InspectBaseBranchBody');
+export const inspectBaseBranchBodySchema = codebaseSourceSchema.meta({
+  id: 'InspectBaseBranchBody',
+});
 
-export const inspectBaseBranchResponseSchema = projectBaseBranchInspectionSchema.openapi(
-  'InspectBaseBranchResponse'
-);
+export const inspectBaseBranchResponseSchema = projectBaseBranchInspectionSchema.meta({
+  id: 'InspectBaseBranchResponse',
+});

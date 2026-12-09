@@ -1,4 +1,4 @@
-import { access, lstat } from 'fs/promises';
+import { lstat } from 'fs/promises';
 
 import { createLogger } from '@archon/paths';
 import {
@@ -8,6 +8,12 @@ import {
   CanonicalRepoPathUnavailableError,
 } from '@archon/git';
 import type { BranchName, RepoPath } from '@archon/git';
+
+/**
+ * The remote a new worktree fetches its base from, or none: a local repository with no
+ * remote cuts its worktree from a local branch and fetches nothing.
+ */
+export type WorktreeRemote = { kind: 'remote'; name: string } | { kind: 'none' };
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -33,11 +39,29 @@ export function getLog(): ReturnType<typeof createLogger> {
  */
 export const SETUP_LOCK_PREFIX = 'archon: worktree setup in progress';
 
+/** The lock reason one setup attempt holds. */
+export function setupLockReasonFor(attemptId: string): string {
+  return `${SETUP_LOCK_PREFIX}: ${attemptId}`;
+}
+
+/** The attempt id in a setup lock reason, or null for the bare prefix and any other lock. */
+export function setupAttemptOf(lockReason: string | null | undefined): string | null {
+  const prefix = setupLockReasonFor('');
+  return lockReason?.startsWith(prefix) ? lockReason.slice(prefix.length) : null;
+}
+
 /** Lock reason held while an abandoned run's checkout is being removed. */
 export const RELEASE_LOCK_REASON = 'archon: worktree release in progress';
 
 /** File in a created worktree's Git directory holding its creation ID. */
 export const CREATION_MARKER = 'archon-creation-id';
+
+/**
+ * File in a created worktree's Git directory, present when Archon added the
+ * worktree's global safe.directory entry. Destroying the worktree removes that
+ * entry, and only that one: an entry the operator or another tool added stays.
+ */
+export const SAFE_DIRECTORY_MARKER = 'archon-safe-directory';
 
 /**
  * Ceiling for a single git subprocess in worktree operations (create/fetch/checkout/remove/branch-delete).
@@ -79,6 +103,10 @@ export function getForkReviewBranch(prNumber: string): BranchName {
   return toBranchName(`pr-${prNumber}-review`);
 }
 
+/**
+ * Whether anything sits at `path`, a dangling link included (`lstat` does not follow it).
+ * The one rule for whether a worktree path is free or gone.
+ */
 export async function pathExists(path: string): Promise<boolean> {
   try {
     await lstat(path);
@@ -86,26 +114,5 @@ export async function pathExists(path: string): Promise<boolean> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
-  }
-}
-
-/**
- * Check if a directory exists.
- * Returns true if directory exists, false if it doesn't exist (ENOENT).
- * Throws for other errors (permission denied, I/O errors, etc.)
- */
-export async function directoryExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === 'ENOENT') {
-      return false;
-    }
-    throw new Error(
-      `Failed to check directory at ${path}: ${err.message} (code: ${err.code ?? 'unknown'})`,
-      { cause: err }
-    );
   }
 }

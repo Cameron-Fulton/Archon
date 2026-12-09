@@ -14,6 +14,10 @@
  * Directory ownership (`.archon/`) is the security boundary, not the filename.
  *
  * Logging rules:
+ *   - Once both archon-owned files load, `env.cwd_keys_stripped` is logged at debug with
+ *     the target repo's env files and key names that stripCwdEnv() removed (names only),
+ *     when there is at least one. A failed load exits before it. Nothing prints on stderr
+ *     for it; `archon doctor` is where an operator reads it.
  *   - Each `[archon] loaded N keys from …` line prints only when N > 0 AND
  *     the operator has opted into verbose boot output via `ARCHON_VERBOSE_BOOT=1`
  *     or `LOG_LEVEL=debug`/`trace`. Silent by default — these run before
@@ -28,8 +32,14 @@ import { config, parse } from 'dotenv';
 import { existsSync, readFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
-import { getArchonEnvPath, getArchonHome, getRepoArchonEnvPath } from './home-paths';
-import { applyEnvLogLevel } from './logger';
+import {
+  ARCHON_HOME_INPUT_KEYS,
+  getArchonEnvPath,
+  getArchonHome,
+  getRepoArchonEnvPath,
+} from './home-paths';
+import { applyEnvLogLevel, createLogger } from './logger';
+import { readCwdEnvKeys } from './strip-cwd-env';
 
 /**
  * Shorten a path with `~` when it lives under the current user's home directory.
@@ -61,22 +71,14 @@ export function getPluginsPath(archonHome: string = getArchonHome()): string {
 }
 
 /**
- * Keys a repository's `.archon/.env` may not set. Each can move the Archon home or the
- * executables Archon runs, so letting the repo scope set them would let a repository
- * choose which plugins run: ARCHON_HOME directly, HOME and USERPROFILE (Windows)
- * through the default `~/.archon`, ARCHON_DOCKER and WORKSPACE_PATH through the
- * Docker home `/.archon` (see `isDocker`), and PATH through executable lookup. A
- * deployment sets the Docker markers in its image or process environment. The process
- * environment and the user-scope `~/.archon/.env` may still set all of them.
+ * Keys a repository's `.archon/.env` may not set: every key in
+ * {@link ARCHON_HOME_INPUT_KEYS} (see there for how each one moves the Archon home), and
+ * PATH, which redirects executable lookup. Letting the repo scope set them would let a
+ * repository choose which plugins run. A deployment sets the Docker markers in its image
+ * or process environment. The process environment and the user-scope `~/.archon/.env`
+ * may still set all of them.
  */
-const REPO_SCOPE_REFUSED_KEYS = [
-  'ARCHON_HOME',
-  'HOME',
-  'USERPROFILE',
-  'ARCHON_DOCKER',
-  'WORKSPACE_PATH',
-  'PATH',
-];
+const REPO_SCOPE_REFUSED_KEYS: readonly string[] = [...ARCHON_HOME_INPUT_KEYS, 'PATH'];
 
 /**
  * Load archon-owned env files. Call once, immediately after
@@ -89,8 +91,8 @@ const REPO_SCOPE_REFUSED_KEYS = [
  * A repo-scope file that sets any of {@link REPO_SCOPE_REFUSED_KEYS} is refused before
  * any of its keys apply.
  *
- * A malformed env file is fatal — matches the pre-existing CLI behavior at
- * packages/cli/src/cli.ts:24-30.
+ * An archon env file that exists but cannot be read (a directory, a permission error) stops the
+ * command. A malformed line is not an error: dotenv skips it and loads the rest of the file.
  */
 export function loadArchonEnv(
   cwd: string = process.cwd(),
@@ -118,6 +120,11 @@ export function loadArchonEnv(
 
   // The logger fixed its level before these files loaded; hand it a LOG_LEVEL they set.
   if (process.env.LOG_LEVEL !== logLevelBefore) applyEnvLogLevel();
+
+  // What stripCwdEnv() removed, on every boot that gets this far. Logged here, after the level is final,
+  // because the strip runs before the logger may load (LOG_LEVEL can be a stripped key).
+  const { files, keys } = readCwdEnvKeys(cwd);
+  if (keys.length > 0) createLogger('env').debug({ cwd, files, keys }, 'env.cwd_keys_stripped');
 }
 
 function loadRepoEnv(cwd: string, homePath: string, env: NodeJS.ProcessEnv): void {

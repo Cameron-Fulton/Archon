@@ -6,6 +6,7 @@ import { getCodebase } from '@archon/core/db/codebases';
 import * as isolationDb from '@archon/core/db/isolation-environments';
 import { loadRepoConfig } from '@archon/core';
 import { createLogger } from '@archon/paths';
+import { maskRemoteCredentials } from '@archon/paths/git-remote';
 import {
   toRepoPath,
   toBranchName,
@@ -17,29 +18,36 @@ import {
   getUniqueCommitCount,
   isPatchEquivalent,
 } from '@archon/git';
-import {
-  getIsolationProvider,
-  readWorktreeBranchCreated,
-  readWorktreeCreationId,
-} from '@archon/isolation';
+import { readCheckoutHolders } from '@archon/core/db/isolation-env-users';
 import { cleanupContainerEnvironments } from '@archon/core/services/cleanup-service';
 import { listContainerEnvironments } from '@archon/core/services/cleanup/containers';
 import {
   removeEnvironment,
   type RemoveEnvironmentResult,
 } from '@archon/core/services/cleanup/remove-environment';
-import { getCleanupRunLock, getLiveRunBlocker } from '@archon/core/services/cleanup/run-lock';
+import { readBranchPrEvidence, readLocalTips } from '@archon/core/services/cleanup/merge-verdict';
+import {
+  checkRemoval,
+  sweepRemoteTips,
+  type RemoteTipsReader,
+} from '@archon/core/services/cleanup/run-lock';
 import {
   listEnvironments,
-  cleanupMergedEnvironments,
-  type MergedCleanupResult,
+  cleanupMergedWorktrees,
+  type CleanupOperationResult,
+  type MergedCleanupOutcome,
 } from '@archon/core/operations/isolation-operations';
+import { writeJsonLine } from '../utils/stdout';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
   if (!cachedLog) cachedLog = createLogger('cli.isolation');
   return cachedLog;
+}
+
+function shownRemote({ repositoryUrl }: { repositoryUrl: string | null }): string | null {
+  return repositoryUrl === null ? null : maskRemoteCredentials(repositoryUrl);
 }
 
 /**
@@ -55,7 +63,7 @@ export async function isolationListCommand(): Promise<void> {
   }
 
   for (const codebase of codebases) {
-    console.log(`\n${codebase.repositoryUrl ?? codebase.defaultCwd}:`);
+    console.log(`\n${shownRemote(codebase) ?? codebase.defaultCwd}:`);
     printWorktreeEnvironments(codebase.environments);
   }
 
@@ -130,67 +138,59 @@ async function reportCleanupReconciliation(): Promise<void> {
 
 type StaleEnvironment = Awaited<ReturnType<typeof isolationDb.findStaleEnvironments>>[number];
 
+/**
+ * Decides and removes one stale worktree through the owners the server's stale sweep
+ * uses (checkRemoval, removeEnvironment and its typed outcome), so the two sweeps
+ * cannot disagree on what may be removed or how a result counts.
+ */
 async function cleanupStaleWorktree(
   env: StaleEnvironment,
   daysStale: number,
-  provider: ReturnType<typeof getIsolationProvider>
+  remoteTips: RemoteTipsReader
 ): Promise<'cleaned' | 'skipped' | 'failed'> {
   console.log(`\nCleaning: ${env.branch_name ?? env.workflow_id}`);
   console.log(`  Path: ${env.working_path}`);
 
   try {
-    // Same lock the cleanup-service sweeps use: a run that can still claim the
-    // environment blocks removal, even when the conversation recency filter
-    // marks the env stale. A failed run past the window no longer does.
-    const lock = await getCleanupRunLock(env, toRepoPath(env.codebase_default_cwd), {
+    const check = await checkRemoval(env, toRepoPath(env.codebase_default_cwd), {
       kind: 'stale',
       staleDays: daysStale,
+      remoteTips,
     });
-    if (lock.kind === 'locked') {
-      const { runId, runStatus, display } = lock.blocker;
-      getLog().info({ envId: env.id, runId, runStatus }, 'skip_stale_live_run');
-      console.log(`  Status: Skipped — ${display}`);
-      return 'skipped';
-    }
-    if (lock.kind === 'unpushed') {
-      getLog().warn(
-        { envId: env.id, ...(lock.runId ? { runId: lock.runId } : {}) },
-        'skip_stale_unpushed_commits'
-      );
-      console.log(`  Status: Skipped — ${lock.display}`);
+    if (check.blocker) {
+      getLog().info({ envId: env.id, reason: check.blocker.reason }, 'skip_stale_blocked');
+      console.log(`  Status: Skipped — ${check.blocker.display}`);
       return 'skipped';
     }
 
-    const result = await isolationDb.withWorktreeRegistration(env, async markDestroyed => {
-      const result = await provider.destroy(env.working_path, {
-        // A stale environment's branch is deleted only when the environment created it;
-        // an existing branch it checked out may hold commits that exist nowhere else.
-        branchName:
-          env.branch_name && readWorktreeBranchCreated(env.metadata)
-            ? toBranchName(env.branch_name)
-            : undefined,
-        canonicalRepoPath: toRepoPath(env.codebase_default_cwd),
-        creationId: readWorktreeCreationId(env.metadata) ?? undefined,
-      });
-
-      if (!result.worktreeRemoved || !result.directoryClean) {
-        throw new Error(
-          `Worktree removal incomplete; environment retained. ${result.warnings.join('; ')}`
+    const removal = await removeEnvironment(env, { release: check.release });
+    for (const warning of removal.warnings) console.log(`  Warning: ${warning}`);
+    const { outcome } = removal;
+    switch (outcome.kind) {
+      case 'removed': {
+        const { released } = check;
+        console.log(
+          released
+            ? `  Status: Cleaned (failed run ${released.runId.slice(0, 8)} released: ${released.reason})`
+            : '  Status: Cleaned'
         );
+        return 'cleaned';
       }
-      await markDestroyed();
-      return result;
-    });
-    for (const warning of result.warnings) console.log(`  Warning: ${warning}`);
-    console.log(
-      lock.kind === 'released'
-        ? `  Status: Cleaned (failed run ${lock.runId.slice(0, 8)} released: ${lock.reason})`
-        : '  Status: Cleaned'
-    );
-    return 'cleaned';
+      case 'refused':
+      case 'held':
+        console.log(`  Status: Skipped — ${outcome.reason}`);
+        return 'skipped';
+      case 'incomplete':
+        console.error(`  Status: Failed - ${outcome.reason}`);
+        return 'failed';
+      default: {
+        const unhandled: never = outcome;
+        throw new Error(`unhandled removal outcome ${JSON.stringify(unhandled)}`);
+      }
+    }
   } catch (error) {
     const err = error as Error;
-    getLog().warn({ err, envId: env.id, path: env.working_path }, 'worktree_destroy_failed');
+    getLog().warn({ err, envId: env.id, path: env.working_path }, 'stale_cleanup_failed');
     console.error(`  Status: Failed - ${err.message}`);
     return 'failed';
   }
@@ -221,11 +221,9 @@ function printContainerCleanupReport(
 }
 
 /**
- * Cleanup stale isolation environments.
- * Note: This command has its own stale-finding logic (per-env worktree destroy)
- * distinct from the cleanup-service's cleanupStaleWorktrees (which uses different
- * criteria). Kept here because the display-heavy flow doesn't map cleanly to
- * the operations layer's batch-oriented API.
+ * Cleanup stale isolation environments. Candidates come from findStaleEnvironments(days),
+ * which differs from the server sweep's selection; each candidate is then decided and
+ * removed by the same owners as the server sweep (see cleanupStaleWorktree).
  */
 export async function isolationCleanupCommand(daysStale = 7): Promise<0 | 1> {
   await reportCleanupReconciliation();
@@ -244,10 +242,10 @@ export async function isolationCleanupCommand(daysStale = 7): Promise<0 | 1> {
     console.log(`Found ${String(staleEnvs.length)} stale worktree environment(s):`);
   }
 
-  const provider = getIsolationProvider();
+  const remoteTips = sweepRemoteTips();
   const counts = { cleaned: 0, skipped: 0, failed: 0 };
   for (const env of staleEnvs) {
-    counts[await cleanupStaleWorktree(env, daysStale, provider)]++;
+    counts[await cleanupStaleWorktree(env, daysStale, remoteTips)]++;
   }
 
   console.log(
@@ -261,9 +259,7 @@ export async function isolationCleanupCommand(daysStale = 7): Promise<0 | 1> {
   return counts.failed > 0 || containerReport.errors.length > 0 ? 1 : 0;
 }
 
-function printMergedCleanupResult(result: MergedCleanupResult): void {
-  console.log(`  Base: ${result.baseRef}`);
-
+function printCleanupOperationResult(result: CleanupOperationResult): void {
   for (const branch of result.removed) {
     console.log(`  Cleaned: ${branch}`);
   }
@@ -282,57 +278,122 @@ function printMergedCleanupResult(result: MergedCleanupResult): void {
   }
 }
 
+type MergedCleanupReport = { codebaseId: string; repositoryUrl: string | null; path: string } & (
+  | MergedCleanupOutcome
+  | { kind: 'failed'; error: string }
+);
+
+async function cleanupMergedCodebase(
+  codebase: Awaited<ReturnType<typeof listEnvironments>>['codebases'][number],
+  options: { includeClosed?: boolean }
+): Promise<MergedCleanupReport> {
+  const identity = {
+    codebaseId: codebase.codebaseId,
+    repositoryUrl: shownRemote(codebase),
+    path: codebase.defaultCwd,
+  };
+  try {
+    const outcome = await cleanupMergedWorktrees(codebase.codebaseId, codebase.defaultCwd, options);
+    return { ...identity, ...outcome };
+  } catch (error) {
+    const err = error as Error;
+    getLog().warn({ err, codebaseId: codebase.codebaseId }, 'merged_cleanup_failed');
+    return { ...identity, kind: 'failed', error: err.message };
+  }
+}
+
+function printMergedCleanupReport(report: MergedCleanupReport): void {
+  switch (report.kind) {
+    case 'swept':
+      printCleanupOperationResult(report.result);
+      return;
+    case 'repository-gone':
+      console.log(
+        `  Repository gone: ${report.path} does not exist; its environments were not checked.`
+      );
+      for (const { branchName, workingPath } of report.environments) {
+        console.log(`    ${branchName}: ${workingPath}`);
+      }
+      console.log(
+        '  To release a record, delete its worktree directory once nothing in it is needed, ' +
+          'then run `archon isolation list`.'
+      );
+      return;
+    case 'failed':
+      console.error(`  Error processing codebase: ${report.error}`);
+  }
+}
+
+function mergedCleanupFailures(report: MergedCleanupReport): number {
+  if (report.kind === 'failed') return 1;
+  return report.kind === 'swept' ? report.result.errors.length : 0;
+}
+
+function printMergedCleanupSummary(reports: readonly MergedCleanupReport[]): void {
+  const totals = { cleaned: 0, skipped: 0, failed: 0, repositoryGone: 0 };
+  for (const report of reports) {
+    totals.failed += mergedCleanupFailures(report);
+    if (report.kind === 'repository-gone') totals.repositoryGone += report.environments.length;
+    if (report.kind === 'swept') {
+      totals.cleaned += report.result.removed.length;
+      totals.skipped += report.result.skipped.length;
+    }
+  }
+  const notChecked =
+    totals.repositoryGone > 0
+      ? `, ${String(totals.repositoryGone)} not checked (repository gone)`
+      : '';
+  console.log(
+    `\nMerged cleanup complete: ${String(totals.cleaned)} cleaned, ${String(totals.skipped)} skipped, ${String(totals.failed)} failed${notChecked}`
+  );
+}
+
+/** Sweep every codebase in turn, printing each report as it lands unless `quiet`. */
+async function sweepMergedCodebases(
+  codebases: Awaited<ReturnType<typeof listEnvironments>>['codebases'],
+  options: { includeClosed?: boolean },
+  quiet: boolean
+): Promise<MergedCleanupReport[]> {
+  const reports: MergedCleanupReport[] = [];
+  for (const codebase of codebases) {
+    if (!quiet) console.log(`\nChecking ${shownRemote(codebase) ?? codebase.defaultCwd}...`);
+    const report = await cleanupMergedCodebase(codebase, options);
+    if (!quiet) printMergedCleanupReport(report);
+    reports.push(report);
+  }
+  return reports;
+}
+
 /**
- * Cleanup merged isolation environments (branches merged into each repo's base branch)
+ * Cleanup worktrees covered by Git integration or an eligible PR
  * Retains remote branches for operator inspection
  */
 export async function isolationCleanupMergedCommand(
-  options: { includeClosed?: boolean } = {}
+  options: { includeClosed?: boolean; json?: boolean } = {}
 ): Promise<0 | 1> {
-  console.log('Finding environments with branches merged into their base branch...');
+  const { json = false, ...sweepOptions } = options;
+  if (!json)
+    console.log(
+      "Finding worktrees covered by Git integration or eligible pull requests, and ended runs' worktrees whose commits are all on the remote..."
+    );
 
   const { codebases } = await listEnvironments();
 
-  if (codebases.length === 0) {
+  if (codebases.length === 0 && !json) {
     console.log('No codebases with active environments found.');
     return 0;
   }
 
-  let totalCleaned = 0;
-  let totalSkipped = 0;
-  let totalFailed = 0;
-
-  for (const codebase of codebases) {
-    try {
-      console.log(`\nChecking ${codebase.repositoryUrl ?? codebase.defaultCwd}...`);
-
-      const result = await cleanupMergedEnvironments(
-        codebase.codebaseId,
-        codebase.defaultCwd,
-        options
-      );
-
-      printMergedCleanupResult(result);
-      totalFailed += result.errors.length;
-      totalCleaned += result.removed.length;
-      totalSkipped += result.skipped.length;
-    } catch (error) {
-      const err = error as Error;
-      getLog().warn({ err, codebaseId: codebase.codebaseId }, 'merged_cleanup_failed');
-      console.error(`  Error processing codebase: ${err.message}`);
-      totalFailed++;
-    }
-  }
-
-  console.log(
-    `\nMerged cleanup complete: ${String(totalCleaned)} cleaned, ${String(totalSkipped)} skipped, ${String(totalFailed)} failed`
-  );
-  return totalFailed > 0 ? 1 : 0;
+  const reports = await sweepMergedCodebases(codebases, sweepOptions, json);
+  if (json) await writeJsonLine({ codebases: reports });
+  else printMergedCleanupSummary(reports);
+  return reports.some(report => mergedCleanupFailures(report) > 0) ? 1 : 0;
 }
 
 type CompletionEnvironment = IsolationEnvironmentRow & { codebase_default_cwd: string };
 type CompletionOptions = Parameters<typeof isolationCompleteCommand>[1];
 type CompletionOutcome = 'completed' | 'failed' | 'notFound';
+type RepoConfig = Awaited<ReturnType<typeof loadRepoConfig>>;
 
 async function checkCompletionWorktree(
   env: CompletionEnvironment,
@@ -356,8 +417,8 @@ async function checkCompletionLiveRun(
   blockers: string[]
 ): Promise<void> {
   try {
-    const liveRun = await getLiveRunBlocker(env.id);
-    if (liveRun) blockers.push(liveRun.display);
+    const { holder } = await readCheckoutHolders(env.id);
+    if (holder) blockers.push(holder.display);
   } catch (error) {
     const err = error as Error;
     getLog().warn({ err, branch }, 'isolation.complete_live_run_check_failed');
@@ -368,22 +429,30 @@ async function checkCompletionLiveRun(
 async function checkCompletionPullRequests(
   env: CompletionEnvironment,
   branch: string,
+  remote: string,
   blockers: string[]
 ): Promise<void> {
   try {
-    const ghResult = await execFileAsync(
-      'gh',
-      ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,title'],
-      { timeout: 15000, cwd: env.codebase_default_cwd }
+    const repoPath = toRepoPath(env.codebase_default_cwd);
+    const branchName = toBranchName(branch);
+    const worktreePath = toWorktreePath(env.working_path);
+    const evidence = await readBranchPrEvidence(
+      { repoPath, branchName, remote, worktreePath },
+      await readLocalTips(repoPath, branchName, worktreePath)
     );
-    const prs = JSON.parse(ghResult.stdout) as { number: number; title: string }[];
-    for (const pr of prs) {
-      blockers.push(`open PR #${pr.number} — "${pr.title}"`);
+    // NO_OPEN's hasUnknownCommit is not a blocker here: the unique-commit and unpushed
+    // checks already refuse local-only work.
+    if (evidence.state === 'OPEN') {
+      blockers.push(`open PR on ${remote} for ${branch} or containing its commits`);
+    } else if (evidence.state === 'UNAVAILABLE') {
+      blockers.push(`could not check for open PRs on ${remote} — refusing to delete unverified`);
     }
   } catch (error) {
     const err = error as Error;
-    console.warn(`  Warning: gh error: ${err.message} — skipping open PR check`);
     getLog().warn({ err, branch }, 'isolation.complete_pr_check_failed');
+    blockers.push(
+      `could not check for open PRs on ${remote} (${err.message}) — refusing to delete unverified`
+    );
   }
 }
 
@@ -391,11 +460,11 @@ async function checkMissingRemoteBranch(
   env: CompletionEnvironment,
   branch: string,
   remote: string,
-  repoConfig: Awaited<ReturnType<typeof loadRepoConfig>> | undefined,
+  repoConfig: RepoConfig | undefined,
   blockers: string[]
 ): Promise<void> {
   try {
-    const configuredBase = repoConfig?.worktree?.baseBranch?.trim();
+    const configuredBase = repoConfig?.worktree?.baseBranch;
     const baseBranch = configuredBase
       ? toBranchName(configuredBase)
       : await getDefaultBranch(toRepoPath(env.codebase_default_cwd), remote);
@@ -462,7 +531,7 @@ async function checkCompletionUnpushedCommits(
   branch: string,
   remote: string,
   uniqueCommitCount: number | undefined,
-  repoConfig: Awaited<ReturnType<typeof loadRepoConfig>> | undefined,
+  repoConfig: RepoConfig | undefined,
   blockers: string[]
 ): Promise<void> {
   try {
@@ -504,20 +573,21 @@ async function checkCompletionUnpushedCommits(
 async function checkCompletionCommits(
   env: CompletionEnvironment,
   branch: string,
+  remote: string,
+  repoConfig: RepoConfig | undefined,
+  configError: Error | undefined,
   blockers: string[]
 ): Promise<void> {
-  let remote = 'origin';
   let uniqueCommitCount: number | undefined;
-  let repoConfig: Awaited<ReturnType<typeof loadRepoConfig>> | undefined;
   try {
-    repoConfig = await loadRepoConfig(env.codebase_default_cwd);
-    remote = repoConfig.worktree?.remote?.trim() || remote;
+    if (configError) throw configError;
     uniqueCommitCount = await getUniqueCommitCount(
       toRepoPath(env.codebase_default_cwd),
       toBranchName(branch),
       remote
     );
   } catch (error) {
+    // A config load failure is reported here, as a commit check it could not run.
     const err = error as Error;
     getLog().warn({ err, branch }, 'isolation.complete_unique_commit_check_failed');
     blockers.push(
@@ -540,11 +610,20 @@ async function getCompletionBlockers(
   branch: string
 ): Promise<string[]> {
   const blockers: string[] = [];
+  // A config that fails to load is reported by the commit check; the other checks use origin.
+  let repoConfig: RepoConfig | undefined;
+  let configError: Error | undefined;
+  try {
+    repoConfig = await loadRepoConfig(env.codebase_default_cwd);
+  } catch (error) {
+    configError = error as Error;
+  }
+  const remote = repoConfig?.worktree?.remote ?? 'origin';
   // Collect every blocker in safety-check order before attempting removal.
   await checkCompletionWorktree(env, branch, blockers);
   await checkCompletionLiveRun(env, branch, blockers);
-  await checkCompletionPullRequests(env, branch, blockers);
-  await checkCompletionCommits(env, branch, blockers);
+  await checkCompletionPullRequests(env, branch, remote, blockers);
+  await checkCompletionCommits(env, branch, remote, repoConfig, configError, blockers);
   return blockers;
 }
 
@@ -556,22 +635,11 @@ function reportCompletionResult(
     console.warn(`  Warning: ${warning}`);
   }
 
-  if (result.skippedReason) {
-    console.error(`  Blocked: ${branch} — ${result.skippedReason}`);
-    if (result.skippedReason === 'has uncommitted changes') {
+  const { outcome } = result;
+  if (outcome.kind !== 'removed') {
+    console.error(`  Blocked: ${branch} — ${outcome.reason}`);
+    if (outcome.reason === 'has uncommitted changes') {
       console.error('    Use --force to override.');
-    }
-    return 'failed';
-  }
-  if (!result.worktreeRemoved) {
-    const parts: string[] = [];
-    if (result.branchDeleted) parts.push('branch deleted');
-    parts.push('DB updated');
-    console.error(
-      `  Partial: ${branch} — worktree was not removed from disk (${parts.join(', ')})`
-    );
-    for (const warning of result.warnings) {
-      console.error(`    ⚠ ${warning}`);
     }
     return 'failed';
   }
@@ -636,8 +704,10 @@ async function completeBranch(
   }
 
   try {
+    // `complete --force` overrides both refusals: uncommitted work and a holder.
     const result: RemoveEnvironmentResult = await removeEnvironment(env, {
-      force: options.force,
+      discardUncommittedWork: options.force,
+      overrideHolders: options.force,
       deleteRemoteBranch: options.deleteRemote ?? true,
     });
     return reportCompletionResult(branch, result);

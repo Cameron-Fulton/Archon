@@ -7,7 +7,9 @@ type CliArgOptions = NonNullable<ParseArgsConfig['options']>;
 // so tests can import it without executing cli.ts (whose import runs main).
 export const cliArgOptions: CliArgOptions = {
   [CHAT_PROJECT_ID_ARG]: { type: 'string' },
-  cwd: { type: 'string', default: process.cwd() },
+  // No parser default: main() falls back to the process directory, and `pack bindings`
+  // tells an omitted --cwd from one that names the current directory.
+  cwd: { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   branch: { type: 'string', short: 'b' },
   from: { type: 'string' },
@@ -18,7 +20,6 @@ export const cliArgOptions: CliArgOptions = {
   'no-worktree': { type: 'boolean' },
   folder: { type: 'boolean' },
   container: { type: 'boolean' },
-  resume: { type: 'boolean' },
   // Between-run continuation (#2747). Run-id only — no name-based newest-wins.
   adopt: { type: 'string' },
   supersedes: { type: 'string' },
@@ -28,8 +29,11 @@ export const cliArgOptions: CliArgOptions = {
   quiet: { type: 'boolean', short: 'q' },
   verbose: { type: 'boolean', short: 'v' },
   json: { type: 'boolean' },
+  throughput: { type: 'boolean' },
   events: { type: 'boolean' },
   watch: { type: 'boolean' },
+  // `workflow wake --sources <file>`: the sources file for this process; the wake job passes it.
+  sources: { type: 'string' },
   event: { type: 'string' },
   'resume-at': { type: 'string' },
   interval: { type: 'string' },
@@ -43,12 +47,20 @@ export const cliArgOptions: CliArgOptions = {
   occurrence: { type: 'string' },
   // Repeatable: `--choose a --choose b` answers a multi_select attention wait with both.
   choose: { type: 'string', multiple: true },
+  // `workflow respond|answer --recommended`: answer with the option the wait recommends.
+  recommended: { type: 'boolean' },
+  // `workflow approve|reject|respond|answer --as <name>`: the name the answerer declares.
+  as: { type: 'string' },
   // Repeatable attention-queue filters and label writes: `--label k=v`, `--set k=v`, `--unset k`.
   label: { type: 'string', multiple: true },
   set: { type: 'string', multiple: true },
   unset: { type: 'string', multiple: true },
   sort: { type: 'string' },
   'count-by': { type: 'string' },
+  // `workflow attention --watch --protocol`: the full sync protocol, for programs.
+  protocol: { type: 'boolean' },
+  // `workflow attention --watch --notices`: also what happened to work nobody has to act on.
+  notices: { type: 'boolean' },
   // `workflow attention --watch --after <cursor>`: replay the stream after an earlier line.
   after: { type: 'string' },
   port: { type: 'string' },
@@ -56,35 +68,55 @@ export const cliArgOptions: CliArgOptions = {
   scope: { type: 'string' },
   node: { type: 'string' },
   yes: { type: 'boolean' },
+  // `workflow cleanup --orphans`: list, or with --yes remove, files of runs with no row.
+  orphans: { type: 'boolean' },
+  // `workflow cleanup --retention`: list, or with --yes remove, files and streamed provider
+  // events of ended runs past retention.days, keeping their rows and other events.
+  retention: { type: 'boolean' },
   force: { type: 'boolean' },
   merged: { type: 'boolean' },
   move: { type: 'boolean' },
   'include-closed': { type: 'boolean' },
   'conversation-id': { type: 'string' },
   detach: { type: 'boolean' },
+  'no-wait': { type: 'boolean' },
+  'no-item': { type: 'boolean' },
+  // `trigger fire --priority`, and `workflow priority --clear`.
+  priority: { type: 'boolean' },
+  clear: { type: 'boolean' },
   all: { type: 'boolean' },
+  // `workflow status --lost`: only the runs whose recorded owner does not answer.
+  lost: { type: 'boolean' },
   status: { type: 'string' },
   limit: { type: 'string' },
   'if-revision': { type: 'string' },
   prefix: { type: 'string' },
   project: { type: 'string' },
-  // `archon metrics` window, subject filter, cohort cut and model split.
+  // `archon metrics` window, subject filter, cohort cut, model and dimension split.
   since: { type: 'string' },
   until: { type: 'string' },
   subject: { type: 'string' },
   compare: { type: 'string' },
   'by-model': { type: 'string' },
+  'by-dimension': { type: 'string' },
   install: { type: 'boolean' },
+  // `archon skill add --pack <id>`: install the skill an installed workflow pack ships.
+  pack: { type: 'string' },
   raw: { type: 'boolean' },
   values: { type: 'boolean' },
   lease: { type: 'boolean' },
   'release-lease': { type: 'boolean' },
+  held: { type: 'boolean' },
   timeout: { type: 'string' },
   follow: { type: 'boolean' },
   format: { type: 'string' },
   effort: { type: 'string' },
   full: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
+  // `archon workflow types`: compare instead of writing. `--out` is the file it writes,
+  // and the directory `archon pack bindings` writes into.
+  check: { type: 'boolean' },
+  out: { type: 'string' },
   stubs: { type: 'string' },
   'stubs-init': { type: 'string' },
   'default-stubs': { type: 'boolean' },
@@ -92,16 +124,54 @@ export const cliArgOptions: CliArgOptions = {
   'pause-at-gates': { type: 'boolean' },
   // Repeatable: `--input a=1 --input b=2` yields ['a=1', 'b=2'] (#2554).
   input: { type: 'string', multiple: true },
+  // Repeatable `name=path`: the input's value is the file's contents, read once at the
+  // invocation gate.
+  'input-file': { type: 'string', multiple: true },
   // Repeatable sparse tier/@alias rebinding for one workflow invocation (#2481).
   model: { type: 'string', multiple: true },
+  binding: { type: 'string' },
   config: { type: 'string' },
   'config-from-run': { type: 'string' },
   host: { type: 'string' },
   'delivery-id': { type: 'string' },
+  item: { type: 'string' },
+  // `workflow cancel|abandon --item <key> --all-runs`: act on every matching run of the item.
+  'all-runs': { type: 'boolean' },
+  // `workflow runs --item-of <run-id>`: read the item a run belongs to; `workflow link`,
+  // `merged`, `landing` and `change` write on it.
+  'item-of': { type: 'string' },
+  // `workflow result <run-id> --project-of <run-id>`: read a run only in the project of this run.
+  'project-of': { type: 'string' },
+  // `workflow rule --withdraw <ruling-id>` and `workflow answer --withdraw <ref>`.
+  withdraw: { type: 'string' },
+  // `workflow merged --change <ref> --at <ISO> --commit <sha>`: the merge the forge reported;
+  // `workflow change --change <ref>`: the change proposed for the item.
+  change: { type: 'string' },
+  at: { type: 'string' },
+  commit: { type: 'string' },
+  // `workflow link --item <key> --kind <kind> --to <key>`, or `workflow link --end <link-id>`.
+  kind: { type: 'string' },
+  to: { type: 'string' },
+  end: { type: 'string' },
+  // `workflow answer --ref <ref>`: answer an attention item by the ref the queue gives it.
+  ref: { type: 'string' },
   inputs: { type: 'string' },
   owner: { type: 'string' },
+  // `trigger check --require-bindings`: fail when no `on` binding is registered.
+  'require-bindings': { type: 'boolean' },
+  // `archon pack bindings`: the operator's choices a pack's binding declaration lacks, and
+  // `--labellers`, who on this install may start its label bindings. It also reads `--out`,
+  // `--config` and `--workflow-source`, declared above.
+  repo: { type: 'string' },
+  'run-as': { type: 'string' },
+  only: { type: 'string' },
+  labellers: { type: 'string' },
+  // `archon pack bindings --apply`: make the triggers directory hold the pack's set for the
+  // repository. With `--dry-run` it prints the plan only.
+  apply: { type: 'boolean' },
   // Private sealed handoff appended by the parent of a detached workflow run.
   'internal-detached-run-config': { type: 'string' },
   // Private handoff: the run row the detached parent created before forking (#2872).
   'internal-detached-run-id': { type: 'string' },
+  'internal-detached-worktree-identifier': { type: 'string' },
 };

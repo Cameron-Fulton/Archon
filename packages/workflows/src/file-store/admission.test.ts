@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { expect, spyOn, test } from 'bun:test';
 import { ZodError } from 'zod';
 import { mkdtemp, readdir, readFile, writeFile, mkdir, unlink } from 'node:fs/promises';
@@ -8,9 +8,16 @@ import { tmpdir } from 'node:os';
 import { currentProcessOwner, ProcessOwnerRecordError } from '@archon/paths/process-owner';
 import { trackTempRoots } from '@archon/paths/test-utils';
 import { WorkflowResourceBusyError, WorkflowNotResumableError } from '../store';
-import type { ResourceStartIntent } from '../schemas/resource-start';
+import {
+  resourceStartBindingIntentSchema,
+  type ResourceStartIntent,
+} from '../schemas/resource-start';
+import { FileStoreUnsupportedError } from './errors';
 import { createFileWorkflowStore } from './store';
 import * as commitModule from './commit';
+import { skipFsyncInThisFile } from './test-utils';
+
+skipFsyncInThisFile();
 const roots = trackTempRoots();
 const intent = (): ResourceStartIntent => ({
   resource: 'resource',
@@ -72,7 +79,9 @@ test('failed resume cannot bypass queued promises or a new holder; paused contin
   });
   // A delayed starter cannot reclaim a run after admission has pruned its holder.
   await store.updateWorkflowRun(first.launch.run.id, { status: 'pending' });
-  expect(await store.claimPendingWorkflowRun(first.launch.run.id)).toBeNull();
+  await expect(store.claimPendingWorkflowRun(first.launch.run.id)).rejects.toMatchObject({
+    reason: 'admission_revoked',
+  });
   await store.cancelWorkflowRun(next.launch.run.id);
   await commitModule.commit(root, [first.launch.run.id], async runs => {
     const run = runs.get(first.launch.run.id)!;
@@ -237,6 +246,131 @@ test('receipt-linked requests validate their binding and inspection follows ever
   expect(await store.getResourceStartRequest(first.launch.run.id)).not.toHaveProperty('position');
 });
 
+test('the pull request a binding starts on is kept when its intent is rebuilt', async () => {
+  const { store } = await fixture();
+  const receiptId = randomUUID();
+  const checkoutPr = { repo: { host: 'github.com', path: 'acme/widgets' }, number: 7 };
+  const intent = {
+    bindingId: 'binding',
+    bindingRevision: '1',
+    hostId: 'host',
+    runAsUserId: 'operator',
+    resource: 'resource',
+    overlap: 'queue' as const,
+    launch: {
+      cwd: '/test',
+      workflowName: 'test',
+      inputs: {},
+      isolation: { kind: 'default' as const },
+    },
+  };
+  await store.acceptStartReceipt({
+    receipt: {
+      id: receiptId,
+      sourceInstanceId: 'source',
+      deliveryId: null,
+      contentDigest: 'digest',
+      receivedAt: new Date().toISOString(),
+      occurredAt: null,
+      sourceActor: null,
+    },
+    outcome: 'matched',
+    bindings: [{ ...intent, checkoutPr }],
+  });
+  const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
+  expect(await store.claimStartBindingPreparation(identity)).toBe(true);
+  expect(
+    await store.replaceStartBindingIntent({
+      ...identity,
+      intent: { ...intent, bindingRevision: '2' },
+    })
+  ).toBe(true);
+  expect((await store.getStartReceipt(receiptId))?.bindings[0]?.intent).toMatchObject({
+    bindingRevision: '2',
+    checkoutPr,
+  });
+});
+
+test("a fire's overrides sit beside the stored intent, not inside it", async () => {
+  const { root, store } = await fixture();
+  const receiptId = randomUUID();
+  const overrides = {
+    config: { path: '/srv/archon/one-off.yaml' },
+    models: { tiers: { large: 'codex/gpt-6.1-sol' } },
+  };
+  await store.acceptStartReceipt({
+    receipt: {
+      id: receiptId,
+      sourceInstanceId: 'source',
+      deliveryId: null,
+      contentDigest: 'digest',
+      receivedAt: new Date().toISOString(),
+      occurredAt: null,
+      sourceActor: null,
+    },
+    outcome: 'matched',
+    bindings: [
+      {
+        bindingId: 'binding',
+        bindingRevision: null,
+        hostId: 'host',
+        runAsUserId: 'operator',
+        resource: 'resource',
+        overlap: 'queue',
+        launch: { cwd: '/test', workflowName: 'test', inputs: {}, isolation: { kind: 'in-place' } },
+        startOverrides: overrides,
+      },
+    ],
+  });
+  // The document on disk: the overrides on the binding, the intent as an older binary reads it.
+  const [path] = (await readdir(join(root, 'resource/receipts'))).filter(name =>
+    name.endsWith('.json')
+  );
+  const document = JSON.parse(await readFile(join(root, 'resource/receipts', path!), 'utf8'));
+  expect(document.bindings[0].startOverrides).toEqual(overrides);
+  // A binary that predates the field parses the intent strictly, so it must not carry it.
+  expect(document.bindings[0].intent).not.toHaveProperty('startOverrides');
+  expect(resourceStartBindingIntentSchema.safeParse(document.bindings[0].intent).success).toBe(
+    true
+  );
+  // And the store hands them back with the intent, so preparation runs on the operator's config.
+  const [binding] = (await store.getStartReceipt(receiptId))!.bindings;
+  expect(binding?.intent?.startOverrides).toEqual(overrides);
+
+  // A binding rebuilt from its trigger file is stored the same way. The rebuild reads the
+  // intent back with the overrides on it (`inspectBinding` joins them), so writing that
+  // intent as given would put them inside the document an older binary parses.
+  const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
+  expect(await store.claimStartBindingPreparation(identity)).toBe(true);
+  if (!binding?.intent) throw new Error('no intent');
+  expect(
+    await store.replaceStartBindingIntent({
+      ...identity,
+      intent: {
+        ...binding.intent,
+        bindingRevision: '2',
+        launch: { ...binding.intent.launch, workflowName: 'rebuilt' },
+      },
+    })
+  ).toBe(true);
+  const replaced = JSON.parse(
+    await readFile(
+      join(
+        root,
+        'resource/receipts',
+        (await readdir(join(root, 'resource/receipts'))).filter(name => name.endsWith('.json'))[0]!
+      ),
+      'utf8'
+    )
+  );
+  expect(replaced.bindings[0].intent).not.toHaveProperty('startOverrides');
+  expect(replaced.bindings[0].intent.launch.workflowName).toBe('rebuilt');
+  expect(replaced.bindings[0].startOverrides).toEqual(overrides);
+  expect((await store.getStartReceipt(receiptId))!.bindings[0]?.intent?.startOverrides).toEqual(
+    overrides
+  );
+});
+
 test('admission cannot reuse a deleted run ID', async () => {
   const { store } = await fixture();
   const deleted = await store.createWorkflowRun({ workflow_name: 'test', user_message: '' });
@@ -248,6 +382,44 @@ test('admission cannot reuse a deleted run ID', async () => {
     `Run already exists: ${deleted.id}`
   );
   expect(await store.getWorkflowRun(deleted.id)).toBeNull();
+});
+
+test('a start on an item is refused before anything is recorded, by receipt or by binding', async () => {
+  const { store } = await fixture();
+  const binding = {
+    bindingId: 'binding',
+    bindingRevision: null,
+    hostId: 'host',
+    runAsUserId: 'operator',
+    resource: 'resource',
+    overlap: 'queue' as const,
+    launch: {
+      cwd: '/test',
+      workflowName: 'test',
+      inputs: {},
+      isolation: { kind: 'in-place' as const },
+    },
+  };
+  const accept = (itemKeys: { receipt?: string; binding?: string }) =>
+    store.acceptStartReceipt({
+      receipt: {
+        id: randomUUID(),
+        sourceInstanceId: 'source',
+        deliveryId: null,
+        contentDigest: 'digest',
+        receivedAt: '2026-01-01T00:00:00.000Z',
+        occurredAt: null,
+        sourceActor: null,
+        ...(itemKeys.receipt === undefined ? {} : { itemKey: itemKeys.receipt }),
+      },
+      outcome: 'matched',
+      bindings: [
+        { ...binding, ...(itemKeys.binding === undefined ? {} : { itemKey: itemKeys.binding }) },
+      ],
+    });
+  await expect(accept({ receipt: 'issue-7' })).rejects.toBeInstanceOf(FileStoreUnsupportedError);
+  await expect(accept({ binding: 'issue-7' })).rejects.toBeInstanceOf(FileStoreUnsupportedError);
+  expect(await store.listStartReceipts()).toEqual([]);
 });
 
 // SQLite sorts text by code unit; localeCompare would put 'a' before 'B'.
@@ -461,7 +633,7 @@ test('a persisted malformed guard stays inspectable without stalling independent
     launch: { run: { metadata: { admission_checkout_guard: 'false' } } },
   });
   expect(await store.getWorkflowRun(id)).toBeNull();
-  expect(await store.withdrawQueuedResourceStart(id)).toMatchObject({ run: { id } });
+  expect(await store.withdrawQueuedResourceStart(id)).toMatchObject({ launch: { run: { id } } });
 });
 
 async function finishRun(root: string, id: string): Promise<void> {
@@ -497,7 +669,6 @@ async function corruptRequest(
 for (const corruption of ['launch', 'json', 'missing'] as const) {
   for (const status of [
     'pending',
-    'expired-pending',
     'running',
     'paused',
     'completed',
@@ -514,8 +685,9 @@ for (const corruption of ['launch', 'json', 'missing'] as const) {
       const active = status === 'pending' || status === 'running' || status === 'paused';
       await commitModule.commit(root, [id], async runs => {
         const run = runs.get(id)!;
-        run.status = status === 'expired-pending' ? 'pending' : status;
-        run.started_at = new Date(Date.now() - (status === 'expired-pending' ? 600_000 : 0));
+        run.status = status;
+        // Age never releases a hold.
+        run.started_at = new Date(Date.now() - 600_000);
         run.working_path = '/test';
         return { result: undefined, changes: { runs: [{ run }] } };
       });
@@ -1699,3 +1871,86 @@ test.each(['paused', 'failed'] as const)(
     });
   }
 );
+
+test('keys a newer binary added survive when the store writes a request, receipt or run back', async () => {
+  const { root, store } = await fixture();
+  const later = { later: 1 };
+  const doc = (kind: string, id: string) =>
+    join(root, 'resource', kind, `${createHash('sha256').update(id).digest('hex')}.json`);
+  const read = async (path: string) =>
+    JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+  const edit = async (path: string, change: (row: Record<string, unknown>) => unknown) =>
+    writeFile(path, JSON.stringify(change(await read(path))));
+
+  const [holder, queued] = [intent(), intent()];
+  await store.admitResourceStart(holder);
+  await store.admitResourceStart(queued);
+  const request = doc('requests', queued.launch.run.id);
+  const { launch } = queued;
+  await edit(request, row => ({
+    ...row,
+    ...later,
+    launch: {
+      ...launch,
+      ...later,
+      run: { ...launch.run, ...later, origin: later },
+      execution: {
+        ...launch.execution,
+        ...later,
+        isolation: { ...launch.execution.isolation, ...later },
+      },
+    },
+  }));
+  await finishRun(root, holder.launch.run.id);
+  expect(await store.drainResourceStarts({ resource: 'resource', hostId: 'host' })).toMatchObject([
+    { status: 'admitted', runId: launch.run.id },
+  ]);
+  expect(await read(request)).toMatchObject({
+    status: 'admitted',
+    ...later,
+    launch: {
+      ...later,
+      run: { ...later, origin: later },
+      execution: { ...later, isolation: later },
+    },
+  });
+
+  const run = join(root, 'runs', launch.run.id, 'run.json');
+  await edit(run, row => ({ ...row, run: { ...(row.run as object), origin: later } }));
+  await store.claimPendingWorkflowRun(launch.run.id);
+  expect(await read(run)).toMatchObject({ run: { status: 'running', origin: later } });
+
+  const receiptId = randomUUID();
+  const sourceActor = { source: 'test', id: 'actor' };
+  await store.acceptStartReceipt({
+    receipt: {
+      id: receiptId,
+      sourceInstanceId: 'source',
+      deliveryId: null,
+      contentDigest: 'digest',
+      receivedAt: new Date().toISOString(),
+      occurredAt: null,
+      sourceActor,
+    },
+    outcome: 'matched',
+    bindings: [
+      {
+        bindingId: 'binding',
+        bindingRevision: null,
+        hostId: 'host',
+        runAsUserId: 'operator',
+        resource: 'other',
+        overlap: 'queue',
+        launch: { cwd: '/test', workflowName: 'test', inputs: {}, isolation: { kind: 'in-place' } },
+      },
+    ],
+  });
+  const receipt = doc('receipts', receiptId);
+  await edit(receipt, row => ({ ...row, ...later, sourceActor: { ...sourceActor, ...later } }));
+  await store.claimStartBindingPreparation({ receiptId, bindingId: 'binding', ownerId: 'owner' });
+  expect(await read(receipt)).toMatchObject({
+    ...later,
+    sourceActor: later,
+    bindings: [{ status: 'preparing', ownerId: 'owner' }],
+  });
+});

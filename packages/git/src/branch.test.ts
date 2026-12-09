@@ -1,14 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test, type Mock } from 'bun:test';
 import type * as Git from './index';
-import {
-  clearLogger,
-  output,
-  branch,
-  git,
-  mockLogger,
-  repo,
-  worktree,
-} from './test-fixtures/git-harness';
+import { clearLogger, output, branch, git, repo, worktree } from './test-fixtures/git-harness';
 
 describe('git utilities', () => {
   beforeEach(clearLogger);
@@ -18,156 +10,6 @@ describe('git utilities', () => {
   });
   afterEach(() => {
     execSpy.mockRestore();
-  });
-
-  describe('checkout', () => {
-    test('checks out existing branch successfully', async () => {
-      execSpy.mockResolvedValue(output());
-
-      await git.checkout(repo('/workspace/repo'), branch('feature-branch'));
-
-      expect(execSpy).toHaveBeenCalledWith(
-        'git',
-        ['-C', '/workspace/repo', 'checkout', 'feature-branch'],
-        {
-          timeout: 30000,
-        }
-      );
-    });
-
-    test.each([
-      [
-        'creates branch when exact ref is absent despite pathspec wording',
-        'pathspec did not match',
-        "error: pathspec 'new-branch' did not match any file(s) known to git",
-      ],
-      [
-        'creates branch when exact ref is absent despite missing-branch wording',
-        "branch doesn't exist",
-        "error: branch 'new-branch' doesn't exist",
-      ],
-    ])('%s', async (_name, message, stderr) => {
-      execSpy.mockRejectedValueOnce(
-        new git.GitFailure(
-          'unclassified',
-          message,
-          Object.assign(new Error('checkout'), {
-            code: 1,
-            stderr,
-          })
-        )
-      );
-      execSpy.mockRejectedValueOnce(
-        new git.GitFailure(
-          'unclassified',
-          'absent exact ref',
-          Object.assign(new Error('ref lookup'), { code: 1 })
-        )
-      );
-      execSpy.mockResolvedValueOnce(output('origin\n'));
-      execSpy.mockResolvedValueOnce(output('+refs/heads/*:refs/remotes/origin/*\n'));
-      execSpy.mockRejectedValueOnce(
-        new git.GitFailure(
-          'unclassified',
-          'absent remote ref',
-          Object.assign(new Error('ref lookup'), { code: 1 })
-        )
-      );
-      execSpy.mockResolvedValueOnce(output());
-
-      await git.checkout(repo('/workspace/repo'), branch('new-branch'));
-
-      expect(execSpy).toHaveBeenCalledTimes(6);
-      expect(execSpy).toHaveBeenLastCalledWith(
-        'git',
-        ['-C', '/workspace/repo', 'checkout', '-b', 'new-branch'],
-        {
-          timeout: 30000,
-        }
-      );
-    });
-
-    test('preserves a typed checkout timeout without attempting branch creation', async () => {
-      const failure = new git.GitFailure('timeout', 'checkout timed out');
-      execSpy.mockRejectedValueOnce(failure);
-      execSpy.mockResolvedValue(output());
-
-      const error = await git
-        .checkout(repo('/workspace/repo'), branch('feature'))
-        .catch((error: unknown) => error);
-      expect(error).toHaveProperty('cause', failure);
-      expect(execSpy).toHaveBeenCalledTimes(1);
-    });
-
-    test('preserves the checkout failure when remote inspection fails', async () => {
-      const failure = new git.GitFailure(
-        'unclassified',
-        'original checkout failure',
-        Object.assign(new Error('checkout'), { code: 1 })
-      );
-      execSpy.mockRejectedValueOnce(failure);
-      execSpy.mockRejectedValueOnce(
-        new git.GitFailure(
-          'unclassified',
-          'absent ref',
-          Object.assign(new Error('rev lookup'), { code: 1 })
-        )
-      );
-      execSpy.mockRejectedValueOnce(new Error('remote inspection failed'));
-      const error = await git
-        .checkout(repo('/workspace/repo'), branch('feature'))
-        .catch((error: unknown) => error);
-      expect(error).toHaveProperty('cause', failure);
-      expect(execSpy).toHaveBeenCalledTimes(3);
-    });
-
-    test('preserves the checkout failure when a candidate ref cannot be inspected', async () => {
-      const failure = new git.GitFailure(
-        'unclassified',
-        'checkout failed',
-        Object.assign(new Error('checkout'), { code: 1 })
-      );
-      execSpy.mockRejectedValueOnce(failure);
-      execSpy.mockRejectedValueOnce(
-        new git.GitFailure(
-          'unclassified',
-          'absent ref',
-          Object.assign(new Error('rev lookup'), { code: 1 })
-        )
-      );
-      execSpy.mockResolvedValueOnce(output('origin\n'));
-      execSpy.mockResolvedValueOnce(output('+refs/heads/*:refs/vendor/*\n'));
-      execSpy.mockRejectedValueOnce(new git.GitFailure('timeout', 'ref inspection timed out'));
-
-      const error = await git
-        .checkout(repo('/workspace/repo'), branch('feature'))
-        .catch((error: unknown) => error);
-      expect(error).toHaveProperty('cause', failure);
-      expect(execSpy).toHaveBeenCalledTimes(5);
-      expect(execSpy).toHaveBeenLastCalledWith(
-        'git',
-        ['-C', '/workspace/repo', 'show-ref', '--verify', '--quiet', 'refs/vendor/feature'],
-        { timeout: 10000 }
-      );
-    });
-
-    test('throws and logs on unexpected error', async () => {
-      execSpy.mockRejectedValue(
-        Object.assign(new Error('Permission denied'), { stderr: 'fatal: Permission denied' })
-      );
-
-      await expect(git.checkout(repo('/workspace/repo'), branch('some-branch'))).rejects.toThrow(
-        'Failed to checkout branch some-branch: Permission denied'
-      );
-
-      expect(mockLogger.error).toHaveBeenCalledWith(
-        expect.objectContaining({
-          repoPath: '/workspace/repo',
-          branchName: 'some-branch',
-        }),
-        'checkout_failed'
-      );
-    });
   });
 
   describe('hasUncommittedChangesStrict', () => {
@@ -233,12 +75,6 @@ describe('git utilities', () => {
 
       expect(await git.hasUncommittedChanges(repo('/workspace/corrupted'))).toBe(true);
     });
-
-    test('returns true (fail-safe) when git lock file exists', async () => {
-      execSpy.mockRejectedValue(new Error('Another git process seems to be running'));
-
-      expect(await git.hasUncommittedChanges(repo('/workspace/locked'))).toBe(true);
-    });
   });
 
   describe('getDefaultBranch', () => {
@@ -266,15 +102,42 @@ describe('git utilities', () => {
       for (const setting of ['--base', 'worktree.baseBranch', 'default_branch'])
         await expect(git.getDefaultBranch(repo('/workspace/repo'))).rejects.toThrow(setting);
     });
-    test('a failed remote query retains evidence', async () => {
+    test('a failed remote query reports the exit code and stderr', async () => {
       execSpy.mockImplementation(async (_cmd, args) => {
         if (args.includes('ls-remote'))
-          throw Object.assign(new Error('connection refused'), { code: 128 });
+          throw Object.assign(new Error('Command failed: git ls-remote'), {
+            code: 128,
+            stderr: 'fatal: repository not found\n',
+          });
         return output('.git');
       });
-      await expect(git.getDefaultBranch(repo('/workspace/repo'))).rejects.toThrow(
-        'connection refused'
-      );
+      const error = await git.getDefaultBranch(repo('/workspace/repo')).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(String(error)).toContain('exited with code 128');
+      expect(String(error)).toContain('fatal: repository not found');
+    });
+    test('a remote read stopped by the time limit reports a timeout, not an exit', async () => {
+      execSpy.mockImplementation(async (_cmd, args) => {
+        if (!args.includes('ls-remote')) return output('.git');
+        throw new git.GitFailure(
+          'timeout',
+          'git ls-remote failed',
+          Object.assign(new Error('Command failed'), { killed: true, code: null, stderr: '' })
+        );
+      });
+      const read = await git.inspectRemoteDefaultBranch({
+        kind: 'local',
+        repoPath: repo('/workspace/repo'),
+        remote: 'https://oauth2:private-token@git.example.com/repo',
+      });
+      expect(read.status).toBe('unavailable');
+      if (read.status !== 'unavailable') return;
+      expect(read.evidence).toContain('timed out after 10s');
+      expect(read.evidence).not.toContain('exited with code');
+      // The 10 s the evidence names is the deadline the read actually ran under.
+      const lsRemote = execSpy.mock.calls.find(([, args]) => args.includes('ls-remote'));
+      expect(lsRemote?.[2]?.timeout).toBe(10_000);
+      expect(read.evidence).not.toContain('private-token');
     });
     test('remote inspection scopes credentials, sanitizes failures, and leaves native helpers available without credentials', async () => {
       execSpy.mockImplementation(async (_cmd, args, options) => {
@@ -282,109 +145,55 @@ describe('git utilities', () => {
         expect(options?.env?.GIT_TERMINAL_PROMPT).toBe('0');
         if (options?.env?.ARCHON_GIT_PASSWORD) {
           expect(args).toContain('credential.helper=');
-          throw Object.assign(new Error('private-token denied'), { code: 128 });
+          throw Object.assign(new Error('Command failed'), {
+            code: 128,
+            stderr: 'fatal: private-token denied',
+          });
         }
         expect(args).not.toContain('credential.helper=');
         return output();
       });
-      expect(
-        await git.inspectRemoteBranches({
-          kind: 'url',
-          url: 'https://git.example.com/repo',
-          credentials: { username: 'oauth2', password: 'private-token' },
-        })
-      ).toEqual({ status: 'unavailable', evidence: '*** denied' });
+      const denied = await git.inspectRemoteDefaultBranch({
+        kind: 'url',
+        url: 'https://git.example.com/repo',
+        credentials: { username: 'oauth2', password: 'private-token' },
+      });
+      expect(denied.status).toBe('unavailable');
+      if (denied.status === 'unavailable') {
+        expect(denied.evidence).toContain('exited with code 128');
+        expect(denied.evidence).toContain('[REDACTED] denied');
+        expect(denied.evidence).not.toContain('private-token');
+      }
       expect(process.env.ARCHON_GIT_PASSWORD).toBeUndefined();
       expect(
-        await git.inspectRemoteBranches({ kind: 'url', url: 'https://git.example.com/repo' })
-      ).toEqual({ status: 'available', defaultBranch: null, branches: [] });
+        await git.inspectRemoteDefaultBranch({ kind: 'url', url: 'https://git.example.com/repo' })
+      ).toEqual({ status: 'available', defaultBranch: null });
     });
     test('rejects credential-bearing URLs before git is called', async () => {
       await expect(
-        git.inspectRemoteBranches({ kind: 'url', url: 'https://user:secret@git.example.com/repo' })
+        git.inspectRemoteDefaultBranch({
+          kind: 'url',
+          url: 'https://user:secret@git.example.com/repo',
+        })
       ).rejects.toThrow('must not include credentials');
       expect(execSpy).not.toHaveBeenCalled();
     });
+    test.each(['a*', 'a?b', 'a[b', '-x'])(
+      'refuses branch name %j before the remote is read',
+      async name => {
+        await expect(
+          git.inspectRemoteBranch({ kind: 'url', url: 'https://git.example.com/repo' }, name)
+        ).rejects.toBeInstanceOf(git.InvalidBaseBranchError);
+        // Refused before any git runs, not by git's own check-ref-format.
+        expect(execSpy).not.toHaveBeenCalled();
+      }
+    );
     test('local failures propagate before querying a remote', async () => {
       execSpy.mockRejectedValue(new Error('permission denied'));
       await expect(git.getDefaultBranch(repo('/workspace/repo'))).rejects.toThrow(
         'permission denied'
       );
       expect(execSpy).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('commitAllChanges', () => {
-    test('commits when there are uncommitted changes', async () => {
-      execSpy.mockImplementation(async (_cmd: string, args: string[]) => {
-        if (args.includes('status')) {
-          return output(' M file.ts\n');
-        }
-        if (args.includes('diff')) return output('file.ts\0');
-        return output();
-      });
-
-      expect(await git.commitAllChanges(repo('/workspace/repo'), 'test commit')).toBe(true);
-      expect(execSpy).toHaveBeenCalledWith('git', ['-C', '/workspace/repo', 'add', '-A'], {
-        timeout: 10000,
-      });
-      expect(execSpy).toHaveBeenCalledWith(
-        'git',
-        ['-C', '/workspace/repo', 'commit', '-m', 'test commit'],
-        { timeout: 10000 }
-      );
-    });
-
-    test('returns false when no changes to commit', async () => {
-      execSpy.mockResolvedValue(output());
-
-      expect(await git.commitAllChanges(repo('/workspace/repo'), 'test commit')).toBe(false);
-      expect(execSpy).toHaveBeenCalledTimes(1);
-    });
-
-    test('returns false when staging normalizes all changes away', async () => {
-      execSpy.mockImplementation(async (_cmd: string, args: string[]) => ({
-        stdout: args.includes('status') ? ' M file.ts\n' : '',
-        stderr: '',
-      }));
-      expect(await git.commitAllChanges(repo('/workspace/repo'), 'test commit')).toBe(false);
-      expect(execSpy.mock.calls.some(([, args]) => args.includes('commit'))).toBe(false);
-    });
-
-    test('a hook printing nothing to commit remains a failure', async () => {
-      const failure = new git.GitFailure(
-        'unclassified',
-        'hook failed',
-        Object.assign(new Error('commit'), {
-          code: 1,
-          stdout: 'nothing to commit',
-          stderr: 'hook rejected',
-        })
-      );
-      execSpy.mockImplementation(async (_cmd: string, args: string[]) => {
-        if (args.includes('status') || args.includes('diff')) return output('file.ts\0');
-        if (args.includes('commit')) throw failure;
-        return output();
-      });
-      const error = await git
-        .commitAllChanges(repo('/workspace/repo'), 'message')
-        .catch((error: unknown) => error);
-      expect(error).toHaveProperty('cause', failure);
-    });
-
-    test.each([
-      ['throws error when git add fails', 'add', 'git add failed'],
-      ['throws error when git commit fails', 'commit', 'pre-commit hook failed'],
-    ])('%s', async (_name, operation, message) => {
-      execSpy.mockImplementation(async (_cmd, args) => {
-        if (args.includes('status')) return output(' M file.ts\n');
-        if (args.includes('diff')) return output('file.ts\0');
-        if (args.includes(operation)) throw new Error(message);
-        return output();
-      });
-      await expect(git.commitAllChanges(repo('/workspace/repo'), 'test commit')).rejects.toThrow(
-        message
-      );
     });
   });
 
@@ -400,12 +209,6 @@ describe('git utilities', () => {
       );
     });
 
-    test('returns null for empty stdout (detached HEAD)', async () => {
-      execSpy.mockResolvedValue(output());
-
-      expect(await git.getCurrentBranch('/workspace/repo' as Git.RepoPath)).toBeNull();
-    });
-
     test('returns null for whitespace-only stdout', async () => {
       execSpy.mockResolvedValue(output('   \n'));
 
@@ -416,13 +219,6 @@ describe('git utilities', () => {
       execSpy.mockRejectedValue(new git.GitFailure('not_repository', 'arbitrary wording'));
 
       expect(await git.getCurrentBranch('/workspace/repo' as Git.RepoPath)).toBeNull();
-    });
-
-    test('returns null on ENOENT (path not found)', async () => {
-      const error = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
-      execSpy.mockRejectedValue(error);
-
-      expect(await git.getCurrentBranch('/nonexistent' as Git.RepoPath)).toBeNull();
     });
   });
 

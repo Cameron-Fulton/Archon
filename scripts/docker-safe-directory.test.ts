@@ -93,7 +93,8 @@ elif [ "$5" = --unset-all ]; then
   touch "$ARCHON_TEST_MARKER"
 elif [ "$5" = --replace-all ] && [ "$ARCHON_TEST_FAIL" = 1 ]; then
   echo injected-replacement-failure >&2
-  exit 9
+  # A git killed by a signal is not waited out as a held lock, so the failure surfaces.
+  kill -KILL $$
 else
   exec "$ARCHON_TEST_GIT" "$@"
 fi
@@ -134,19 +135,10 @@ fi
     });
     expect(scan.exitCode).toBe(7);
     expect(scan.stderr.toString()).toContain('scan-failed');
-    await writeFile(join(bin, 'find'), `#!/bin/sh\n${scripts.find}\n`, { mode: 0o755 });
-    git('config', '--global', '--add', 'safe.directory', repo);
-    await writeFile(`${config}.lock`, '');
-    expect(() =>
-      execFileSync('bash', [resolve(import.meta.dir, '../docker-entrypoint.sh')], { env })
-    ).toThrow();
-    await unlink(`${config}.lock`);
-    git('config', '--global', '--fixed-value', '--unset-all', 'safe.directory', repo);
-    await writeFile(`${config}.lock`, '');
-    expect(() =>
-      execFileSync('bash', [resolve(import.meta.dir, '../docker-entrypoint.sh')], { env })
-    ).toThrow();
-  }
+    // Waiting out another writer's config lock belongs to `addSafeDirectory`, which startup
+    // calls; packages/git/src/safe-directory.test.ts proves it for a first grant and a repair.
+  },
+  30_000
 );
 
 test.skipIf(process.platform === 'win32').each(['include-reset', 'two-globals'])(
@@ -171,6 +163,8 @@ test.skipIf(process.platform === 'win32').each(['include-reset', 'two-globals'])
       GIT_CONFIG_GLOBAL: undefined,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_COUNT: '0',
+      // Container checkouts belong to another user, as on a bind mount.
+      GIT_TEST_ASSUME_DIFFERENT_OWNER: '1',
       PATH: `${bin}${delimiter}${process.env.PATH}`,
       ARCHON_TEST_REPO: repo,
       ARCHON_TEST_BUN: process.execPath,
@@ -194,9 +188,7 @@ test.skipIf(process.platform === 'win32').each(['include-reset', 'two-globals'])
         '\0'
       );
       expect(entries.filter(value => value === repo)).toHaveLength(1);
-      execFileSync('git', ['-C', repo, 'status', '--porcelain'], {
-        env: { ...env, GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' },
-      });
+      execFileSync('git', ['-C', repo, 'status', '--porcelain'], { env });
     }
   }
 );

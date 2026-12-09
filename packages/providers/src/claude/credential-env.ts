@@ -1,4 +1,5 @@
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
+import type { ProviderCredentialKey } from '@archon/provider-contract';
 import type { SendQueryOptions } from '../types';
 import { ClassifiedProviderError } from '../shared/failure';
 
@@ -22,7 +23,27 @@ type FactoryBinding =
   | { kind: 'grant'; token: string }
   | { kind: 'relay'; url: string; token: string };
 
-function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
+/** Env inputs that can authenticate Claude Code; a bound credential replaces them all. */
+export const COMPETING_AUTH_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_API_KEY',
+  OAUTH_TOKEN,
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CODE_API_KEY_HELPER_FD',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+] as const satisfies readonly ProviderCredentialKey[];
+/** Env selectors that route Claude Code to a cloud backend; a bound credential sets them to '0'. */
+export const CLOUD_SELECTOR_KEYS = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+] as const satisfies readonly ProviderCredentialKey[];
+
+export function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
   return [OAUTH_TOKEN, 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'].find(
     key => options?.userCredentialEnvKeys?.includes(key) && options.env?.[key]
   );
@@ -84,28 +105,9 @@ function factoryBinding(
 }
 
 function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | undefined): void {
-  for (const key of [
-    'ANTHROPIC_API_KEY',
-    'CLAUDE_API_KEY',
-    OAUTH_TOKEN,
-    'ANTHROPIC_AUTH_TOKEN',
-    'ANTHROPIC_CUSTOM_HEADERS',
-    'CLAUDE_CODE_API_KEY_HELPER_FD',
-    'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-  ]) {
-    delete env[key];
-  }
+  for (const key of COMPETING_AUTH_KEYS) delete env[key];
   env[key === 'CLAUDE_API_KEY' ? 'ANTHROPIC_API_KEY' : key] = value;
-  for (const key of [
-    'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX',
-    'CLAUDE_CODE_USE_FOUNDRY',
-    'CLAUDE_CODE_USE_MANTLE',
-    'CLAUDE_CODE_USE_ANTHROPIC_AWS',
-    'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
-  ]) {
-    env[key] = '0';
-  }
+  for (const key of CLOUD_SELECTOR_KEYS) env[key] = '0';
   // Native settings env otherwise overwrites the delivered identity.
   env[HOST_MANAGED] = '1';
 }

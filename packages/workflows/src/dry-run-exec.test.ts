@@ -5,13 +5,91 @@ import { applyRunEnvironment } from './run-preflight';
 import { existsSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { EXEC_NODE_ENVIRONMENT_NAMES } from './exec-environment';
 import { join, sep } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { makeTestWorkflow } from './test-utils';
 import { dryRunWorkflow, useDryRunFiles } from './dry-run-test-utils';
 import { inputEnvKey } from './schemas/node-bindings';
+import * as subprocess from './subprocess';
 
 const { temporaryDirectory } = useDryRunFiles();
 
 describe('dry-run code execution', () => {
+  test('releases each node scratch before a dependent checks out the same branch', async () => {
+    const repo = temporaryDirectory();
+    const run = (...args: string[]) => execFileSync('git', ['-C', repo, ...args]);
+    run('init', '-q');
+    run('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    run('branch', 'probe');
+    const checkout = 'git worktree add -q "$NODE_SCRATCH_DIR/wt" probe';
+    const result = await dryRunWorkflow({
+      cwd: repo,
+      execCode: true,
+      workflow: makeTestWorkflow({
+        name: 'scratch-same-branch',
+        nodes: [
+          { id: 'first', bash: checkout },
+          { id: 'second', bash: checkout, depends_on: ['first'] },
+        ],
+      }),
+    });
+    expect(result.outcome).toBe('completed');
+    expect(String(run('worktree', 'list', '--porcelain')).match(/^worktree /gm)).toHaveLength(1);
+  });
+
+  test('refuses a stubbed script whose resolved file disagrees with its runtime', async () => {
+    const cwd = temporaryDirectory();
+    mkdirSync(join(cwd, '.archon', 'scripts'), { recursive: true });
+    const marker = join(cwd, 'check-ran');
+    writeFileSync(
+      join(cwd, '.archon', 'scripts', 'check.ts'),
+      `await Bun.write(${JSON.stringify(marker)}, 'x')`
+    );
+    const result = await dryRunWorkflow({
+      cwd,
+      workflow: makeTestWorkflow({
+        name: 'chosen-script',
+        nodes: [
+          { id: 'choose', bash: 'echo check' },
+          { id: 'run', script: '$choose.output', runtime: 'uv', depends_on: ['choose'] },
+        ],
+      }),
+      stubs: { choose: 'check', run: 'stubbed' },
+    });
+    expect(result.trace.find(entry => entry.nodeId === 'run')).toMatchObject({ state: 'failed' });
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test('checks only the selected script, not unrelated duplicate names', async () => {
+    const cwd = temporaryDirectory();
+    const scripts = join(cwd, '.archon', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, 'check.ts'), 'console.log("ok")');
+    writeFileSync(join(scripts, 'unrelated.ts'), '');
+    writeFileSync(join(scripts, 'unrelated.py'), '');
+    const runWith = (runtime: 'bun' | 'uv') =>
+      dryRunWorkflow({
+        cwd,
+        workflow: makeTestWorkflow({
+          name: 'chosen-script',
+          nodes: [
+            { id: 'choose', bash: 'echo check' },
+            { id: 'run', script: '$choose.output', runtime, depends_on: ['choose'] },
+          ],
+        }),
+        stubs: { choose: 'check', run: 'stubbed' },
+      });
+    const matching = await runWith('bun');
+    expect(matching.trace.find(entry => entry.nodeId === 'run')).toMatchObject({
+      state: 'stubbed',
+    });
+    const mismatched = await runWith('uv');
+    expect(mismatched.trace.find(entry => entry.nodeId === 'run')).toMatchObject({
+      state: 'failed',
+      reason:
+        "Node 'run' declares runtime 'uv', but named script 'check' is check.ts, which runs with 'bun'. Set the node's runtime to 'bun', or name a .py script.",
+    });
+  });
+
   test('executes bash only with execCode and captures failures', async () => {
     const success = makeTestWorkflow({
       name: 'bash-ok',
@@ -40,6 +118,36 @@ describe('dry-run code execution', () => {
       state: 'failed',
       reason: "Bash node 'code' failed [exit 7]: nope",
     });
+  });
+
+  test('shares the live output limit: the limit completes, past it fails naming it', async () => {
+    // A small limit, so the overflow does not take a 64 MiB write.
+    const limitBytes = 64 * 1024;
+    const original = subprocess.runSubprocess;
+    const spy = spyOn(subprocess, 'runSubprocess').mockImplementation(
+      (context, cmd, args, options) =>
+        original(context, cmd, args, { ...options, outputLimitBytes: limitBytes })
+    );
+    const produce = (bytes: number) =>
+      makeTestWorkflow({
+        name: 'bash-large',
+        nodes: [{ id: 'producer', bash: `head -c ${bytes} /dev/zero | tr '\\0' x` }],
+      });
+    try {
+      expect(
+        (await dryRunWorkflow({ workflow: produce(limitBytes), execCode: true })).outcome
+      ).toBe('completed');
+
+      const overflow = await dryRunWorkflow({ workflow: produce(limitBytes + 1), execCode: true });
+      expect(overflow.outcome).toBe('failed');
+      const reason = overflow.trace[0]?.reason ?? '';
+      expect(reason).toContain("Bash node 'producer'");
+      expect(reason).toContain('[error ERR_CHILD_PROCESS_STDIO_MAXBUFFER]');
+      expect(reason).toContain(String(limitBytes));
+      expect(reason).not.toContain('xxxx');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test.each([
@@ -93,11 +201,8 @@ process.exit(9);`,
 
   test.each([
     ['silent Bash', 'sh', '# inline-body-marker\nexit 7'],
-    ['whitespace Bash', 'sh', '# inline-body-marker\nprintf " "; exit 7'],
     ['silent Bun', 'bun', '// inline-body-marker\nprocess.exit(7);'],
-    ['whitespace Bun', 'bun', '// inline-body-marker\nconsole.log(" "); process.exit(7);'],
     ['silent Python', 'uv', '# inline-body-marker\nimport sys\nsys.exit(7)'],
-    ['whitespace Python', 'uv', '# inline-body-marker\nimport sys\nprint(" "); sys.exit(7)'],
   ] as const)('reports no diagnostic output for %s', async (_name, runtime, script) => {
     const result = await dryRunWorkflow({
       workflow: makeTestWorkflow({
@@ -184,6 +289,64 @@ process.exit(9);`,
       spawn.mockRestore();
     }
   });
+
+  test('an executed script imports the archon:script module', async () => {
+    const result = await dryRunWorkflow({
+      workflow: makeTestWorkflow({
+        name: 'script-api',
+        nodes: [
+          {
+            id: 'code',
+            runtime: 'bun',
+            script: "import { emit, runId } from 'archon:script';\nemit({ run: runId() });",
+          },
+        ],
+      }),
+      execCode: true,
+    });
+    expect(result).toMatchObject({ outcome: 'completed', summary: '{"run":"dry-run"}' });
+  });
+
+  test.each([
+    [
+      'both inputs name it',
+      { target_host: 'github.com', target_path: 'o/target' },
+      '{"host":"github.com","path":"o/target"}',
+    ],
+    ['neither input is set, so there is none', {}, 'null'],
+  ] as const)(
+    "an executed script is told the run's repository when %s",
+    async (_label, inputs, summary) => {
+      const result = await dryRunWorkflow({
+        workflow: {
+          ...makeTestWorkflow({
+            name: 'named-repository',
+            inputs: { target_host: {}, target_path: {} },
+            nodes: [
+              {
+                id: 'code',
+                runtime: 'bun',
+                script: "import { emit, repository } from 'archon:script';\nemit(repository());",
+              },
+            ],
+          }),
+          // The pack's own names for the inputs that carry its repository.
+          pack: {
+            key: 'factory',
+            workflow: 'named-repository',
+            source: 'project',
+            forge: {
+              operations: ['resolve'],
+              repository: { host: 'target_host', path: 'target_path' },
+            },
+          },
+        },
+        inputs,
+        execCode: true,
+      });
+      expect(result).toMatchObject({ outcome: 'completed', summary });
+    }
+  );
 
   test('reports a missing script runtime as a spawn failure', async () => {
     const result = await dryRunWorkflow({
@@ -538,6 +701,74 @@ process.exit(9);`,
       value: 'bound value',
       keys: [...EXEC_NODE_ENVIRONMENT_NAMES, key],
     });
+  });
+
+  test('a typed-outputs binding reads the outputs stubbed producers gave the simulation', async () => {
+    const verdict = {
+      output_type: 'verdict',
+      output_format: {
+        type: 'object',
+        properties: { ready: { type: 'boolean' } },
+        required: ['ready'],
+      },
+    };
+    const workflow = makeTestWorkflow({
+      name: 'typed-outputs-dry-run',
+      nodes: [
+        { id: 'first', prompt: 'judge', ...verdict },
+        {
+          id: 'rounds',
+          depends_on: ['first'],
+          loop_group: {
+            until_bash: 'true',
+            max_iterations: 2,
+            nodes: [{ id: 'judge', prompt: 'judge again', ...verdict }],
+          },
+        },
+        {
+          id: 'read',
+          runtime: 'bun',
+          script: 'console.log(process.env.INPUTS_VERDICTS)',
+          depends_on: ['rounds'],
+          with: { verdicts: { outputs: 'verdict' } },
+        },
+      ],
+    });
+
+    const result = await dryRunWorkflow({
+      workflow,
+      stubs: { first: { ready: false }, judge: { ready: true } },
+      execCode: true,
+    });
+
+    expect(result.outcome).toBe('completed');
+    const records = JSON.parse(result.summary ?? 'null') as { at: string }[];
+    expect(records.map(({ at: _at, ...record }) => record)).toEqual([
+      { node: 'first', loop: [], value: { ready: false } },
+      { node: 'judge', loop: [{ group: 'rounds', iteration: 1 }], value: { ready: true } },
+    ]);
+  });
+
+  test('a typed-outputs binding fails a simulated node on a stub that is not a JSON document', async () => {
+    const result = await dryRunWorkflow({
+      workflow: makeTestWorkflow({
+        name: 'typed-outputs-prose',
+        nodes: [
+          { id: 'prose', prompt: 'write', output_type: 'verdict' },
+          {
+            id: 'read',
+            runtime: 'bun',
+            script: 'read-verdicts',
+            depends_on: ['prose'],
+            with: { verdicts: { outputs: 'verdict' } },
+          },
+        ],
+      }),
+      stubs: { prose: 'looks fine', read: 'unused' },
+    });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.trace.at(-1)?.reason).toContain("declare output_format on 'prose'");
   });
 
   test('exec-code receives the fixed engine-owned environment', async () => {

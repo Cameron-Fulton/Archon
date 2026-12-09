@@ -6,16 +6,12 @@
 import type { HookCallbackMatcher, Options } from '@anthropic-ai/claude-agent-sdk';
 import { clampEffort, declaredSkillRoots, type AssertNever } from '@archon/provider-contract';
 import { createLogger } from '@archon/paths';
-import {
-  findInstalledSkillNames,
-  resolveSkillDirectoriesFromRoots,
-  skillSearchRoots,
-} from '@archon/paths/skills';
+import { locateSkillNames } from '@archon/paths/skills';
 import type { NodeConfig, ProviderWarning } from '../types';
 import { loadMcpConfig } from '../mcp/config';
 import { ClassifiedProviderError } from '../shared/failure';
 import { CLAUDE_SKILL_DISCOVERY } from './capabilities';
-import { buildClaudePluginSettings } from './plugins';
+import { buildClaudePluginSettings, type ClaudePluginInventory, type PluginScope } from './plugins';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -42,7 +38,7 @@ export type ClaudeEffortsAreComplete = AssertNever<
 
 // ─── SDK Hooks Building (absorbed from dag-executor) ───────────────────────
 
-/** YAML hook matcher shape (matches @archon/workflows/schemas/dag-node WorkflowNodeHooks) */
+/** YAML hook matcher shape (matches @archon/workflows/schemas/hooks WorkflowNodeHooks) */
 interface YAMLHookMatcher {
   matcher?: string;
   response: unknown;
@@ -110,34 +106,29 @@ export interface SkillSearch {
  * Translate nodeConfig into Claude SDK-specific options.
  * Called inside sendQuery when nodeConfig is present. A non-empty nodeId marks
  * the workflow path; partial non-workflow configs keep ambient SDK behavior.
- * Returns structured warnings that the caller yields as `warning` events.
+ * Returns structured warnings that the caller yields as `warning` events, and,
+ * for a workflow node, the plugin scope the session's `system/init` must match.
  */
 export async function applyNodeConfig(
   options: Options,
   nodeConfig: NodeConfig,
   cwd: string,
   skillSearch: SkillSearch,
-  listInstalledPluginIds: () => Promise<string[]>
-): Promise<ProviderWarning[]> {
+  readPluginInventory: () => Promise<ClaudePluginInventory>
+): Promise<{ warnings: ProviderWarning[]; pluginScope: PluginScope | undefined }> {
   const warnings: ProviderWarning[] = [];
   const workflowNode = isWorkflowNode(nodeConfig);
+  let pluginScope: PluginScope | undefined;
   if (workflowNode) {
-    warnings.push(
-      ...(await applyWorkflowCapabilityScope(
-        options,
-        nodeConfig,
-        cwd,
-        skillSearch,
-        listInstalledPluginIds
-      ))
-    );
+    pluginScope = await applyWorkflowPluginScope(options, nodeConfig, readPluginInventory);
+    warnings.push(...applyWorkflowCapabilityScope(options, nodeConfig, cwd, skillSearch));
   }
 
   // `Skill` is re-added only on the workflow path, which is the only one that
   // narrows `options.skills`; adding it for a non-workflow caller would expose
   // the ambient catalog instead of a declared subset.
   const selectsSkills = workflowNode && (nodeConfig.skills?.length ?? 0) > 0;
-  applyToolLists(options, nodeConfig, selectsSkills);
+  applyToolLists(options, nodeConfig, workflowNode, selectsSkills);
   if (nodeConfig.hooks) mergeNodeHooks(options, nodeConfig.hooks);
   if (nodeConfig.mcp) warnings.push(...(await applyMcpConfig(options, nodeConfig.mcp, cwd)));
 
@@ -155,56 +146,68 @@ export async function applyNodeConfig(
   if (nodeConfig.agents) {
     options.agents = {
       ...(options.agents ?? {}),
-      ...(nodeConfig.agents as NonNullable<Options['agents']>),
+      ...nodeConfig.agents,
     };
     getLog().info({ agentIds: Object.keys(nodeConfig.agents) }, 'claude.inline_agents_registered');
   }
 
   if (nodeConfig.effort !== undefined) applyEffort(options, nodeConfig.effort);
   applyPassThroughOptions(options, nodeConfig);
-  return warnings;
+  return { warnings, pluginScope };
+}
+
+/**
+ * Turn off every installed plugin the workflow node does not name, and return
+ * the scope its session's loaded plugins are checked against.
+ */
+async function applyWorkflowPluginScope(
+  options: Options,
+  nodeConfig: NodeConfig,
+  readPluginInventory: () => Promise<ClaudePluginInventory>
+): Promise<PluginScope> {
+  const named = nodeConfig.plugins ?? [];
+  const inventory = await readPluginInventory();
+  options.settings = buildClaudePluginSettings(inventory.installed, named);
+  getLog().info(
+    {
+      nodeId: nodeConfig.nodeId,
+      installed: inventory.installed.length,
+      named,
+      managed: inventory.managed,
+    },
+    'claude.plugin_scope_applied'
+  );
+  return { named, managed: inventory.managed };
 }
 
 /**
  * Workflow nodes are declared-only capability boundaries. Keep normal
  * project/user settings (CLAUDE.md, hooks, permissions), but exclude ambient
- * skills, MCP and plugins unless the workflow names them explicitly.
+ * skills and MCP unless the workflow names them explicitly; plugins are scoped
+ * by {@link applyWorkflowPluginScope}.
  */
-async function applyWorkflowCapabilityScope(
+function applyWorkflowCapabilityScope(
   options: Options,
   nodeConfig: NodeConfig,
   cwd: string,
-  skillSearch: SkillSearch,
-  listInstalledPluginIds: () => Promise<string[]>
-): Promise<ProviderWarning[]> {
+  skillSearch: SkillSearch
+): ProviderWarning[] {
   options.skills = nodeConfig.skills ?? [];
   options.strictMcpConfig = true;
-  const namedPlugins = nodeConfig.plugins ?? [];
-  const installedPluginIds = await listInstalledPluginIds();
-  options.settings = buildClaudePluginSettings(installedPluginIds, namedPlugins);
-  getLog().info(
-    { nodeId: nodeConfig.nodeId, installed: installedPluginIds.length, named: namedPlugins },
-    'claude.plugin_scope_applied'
-  );
 
   if (!nodeConfig.skills || nodeConfig.skills.length === 0) return [];
   const roots = declaredSkillRoots(CLAUDE_SKILL_DISCOVERY, cwd, skillSearch);
-  const { missing } = resolveSkillDirectoriesFromRoots(roots, nodeConfig.skills);
-  if (missing.length === 0) return [];
-
-  // Split by whether the name exists on disk at all. A skill that resolves
-  // under some other root — `.agents/skills/`, or a scope this node's
-  // settingSources disables — is installed but unreachable, so fail before
-  // spend with the exact remediation. A name that resolves nowhere may be
-  // one of Claude's built-in or `plugin:skill` entries, which live outside
-  // every filesystem root: the SDK is the authority on those, so warn
-  // rather than block a capability Claude genuinely provides.
-  const unreachable = findInstalledSkillNames(
-    [
-      ...skillSearchRoots(cwd),
-      ...declaredSkillRoots(CLAUDE_SKILL_DISCOVERY, cwd, { env: skillSearch.env }),
-    ],
-    missing
+  // A skill that resolves under some other root — `.agents/skills/`, or a scope this
+  // node's settingSources disables — is installed but unreachable, so fail before spend
+  // with the exact remediation. A name that resolves nowhere may be one of Claude's
+  // built-in or `plugin:skill` entries, which live outside every filesystem root: the
+  // SDK is the authority on those, so warn rather than block a capability Claude
+  // genuinely provides.
+  const { unreachable, missing } = locateSkillNames(
+    cwd,
+    roots,
+    declaredSkillRoots(CLAUDE_SKILL_DISCOVERY, cwd, { env: skillSearch.env }),
+    nodeConfig.skills
   );
   if (unreachable.length > 0) {
     getLog().error(
@@ -214,6 +217,7 @@ async function applyWorkflowCapabilityScope(
     throw unreachableSkillsError(unreachable, skillSearch);
   }
 
+  if (missing.length === 0) return [];
   getLog().warn({ nodeId: nodeConfig.nodeId, missing, roots }, 'claude.declared_skills_unresolved');
   return [
     {
@@ -244,16 +248,29 @@ function unreachableSkillsError(
   );
 }
 
+/**
+ * Tools a workflow node never gets: they hand work to a later wake-up of an interactive
+ * session, and a node's query ends with its turn, so nothing would ever run it (#5923).
+ */
+const INTERACTIVE_ONLY_TOOLS = ['ScheduleWakeup'];
+
 /** allowed_tools → tools, denied_tools → disallowedTools. */
-function applyToolLists(options: Options, nodeConfig: NodeConfig, selectsSkills: boolean): void {
+function applyToolLists(
+  options: Options,
+  nodeConfig: NodeConfig,
+  workflowNode: boolean,
+  selectsSkills: boolean
+): void {
   if (nodeConfig.allowed_tools !== undefined) {
     options.tools = selectsSkills
       ? [...new Set([...nodeConfig.allowed_tools, 'Skill'])]
       : nodeConfig.allowed_tools;
   }
-  if (nodeConfig.denied_tools !== undefined) {
-    options.disallowedTools = nodeConfig.denied_tools;
-  }
+  const disallowed = [
+    ...(workflowNode ? INTERACTIVE_ONLY_TOOLS : []),
+    ...(nodeConfig.denied_tools ?? []),
+  ];
+  if (disallowed.length > 0) options.disallowedTools = [...new Set(disallowed)];
 }
 
 /** Node hooks run before the existing hooks (the PostToolUse capture hook) of the same event. */
@@ -332,21 +349,6 @@ function applyPassThroughOptions(options: Options, nodeConfig: NodeConfig): void
   }
   if (nodeConfig.betas !== undefined) {
     options.betas = nodeConfig.betas as Options['betas'];
-  }
-  if (nodeConfig.output_format) {
-    options.outputFormat = {
-      type: 'json_schema',
-      schema: nodeConfig.output_format,
-    } as Options['outputFormat'];
-  }
-  if (nodeConfig.maxBudgetUsd !== undefined) {
-    options.maxBudgetUsd = nodeConfig.maxBudgetUsd;
-  }
-  if (nodeConfig.systemPrompt !== undefined) {
-    options.systemPrompt = nodeConfig.systemPrompt;
-  }
-  if (nodeConfig.fallbackModel !== undefined) {
-    options.fallbackModel = nodeConfig.fallbackModel;
   }
 
   // Phase 4 of #975 — enable AI-generated progress summaries for subagents

@@ -12,18 +12,17 @@ import {
   GITHUB_PAT_KEYS,
   selectGitHubAuthMode,
 } from '@archon/core/utils/github-auth-mode';
-import {
-  CODEX_SETUP_ENV,
-  migrateCodexSetupEnv,
-  readCodexSetupEnv,
-} from '@archon/providers/codex/setup-env';
+import { CODEX_SETUP_ENV, readCodexSetupEnv } from '@archon/providers/codex/setup-env';
+import { hasInstallCredentialEnv } from '@archon/provider-contract';
+import { descriptor as claudeDescriptor } from '@archon/providers/claude/descriptor';
+import { descriptor as codexDescriptor } from '@archon/providers/codex/descriptor';
 import {
   getArchonEnvPath as pathsGetArchonEnvPath,
   getRepoArchonEnvPath as pathsGetRepoArchonEnvPath,
 } from '@archon/paths';
 import type { SetupConfig } from './setup-shared';
 import { SETUP_PLATFORMS } from './setup-platform-selection';
-import { PI_BACKENDS } from './setup-provider-auth';
+import { PI_BACKENDS, piBackendEnvVar } from './setup-provider-auth';
 
 export const GITHUB_APP_KEYS = [
   ...GITHUB_APP_CREDENTIAL_KEYS,
@@ -47,15 +46,6 @@ interface ExistingConfig {
 }
 
 /**
- * Check if a file exists and has a non-empty value for a given key
- */
-function hasEnvValue(content: string, key: string): boolean {
-  const regex = new RegExp(`^${key}=(.+)$`, 'm');
-  const match = content.match(regex);
-  return match !== null && match[1].trim().length > 0;
-}
-
-/**
  * Check for existing configuration at the selected scope's archon-owned env
  * file. Callers pass the scope's path so the Add/Update/Fresh decision
  * reflects the actual target.
@@ -65,30 +55,26 @@ export function checkExistingConfig(envPath: string): ExistingConfig | null {
     return null;
   }
 
-  const content = readFileSync(envPath, 'utf-8');
-  // Counts the deprecated unprefixed names too: the server still reads them this release.
-  const env = parseDotenv(content);
-  const codex = readCodexSetupEnv(env).values;
+  const env = parseDotenv(readFileSync(envPath, 'utf-8'));
+  const codex = readCodexSetupEnv(env);
   const githubMode = selectGitHubAuthMode(env).kind;
   const nonblankGitHubMode = selectGitHubAuthMode(
     Object.fromEntries(Object.entries(env).map(([key, value]) => [key, value.trim()]))
   ).kind;
 
   return {
-    hasClaude:
-      hasEnvValue(content, 'CLAUDE_API_KEY') ||
-      hasEnvValue(content, 'CLAUDE_CODE_OAUTH_TOKEN') ||
-      hasEnvValue(content, 'CLAUDE_USE_GLOBAL_AUTH'),
-    hasCodex: Boolean(codex.idToken && codex.accessToken && codex.refreshToken && codex.accountId),
+    hasClaude: hasInstallCredentialEnv(claudeDescriptor.credentials.specs[0], env),
+    hasCodex:
+      hasInstallCredentialEnv(codexDescriptor.credentials.specs[0], env) ||
+      Boolean(codex.idToken && codex.accessToken && codex.refreshToken && codex.accountId),
     // Detection is intentionally API-key-only (no DEFAULT_AI_ASSISTANT=pi check)
     // so that re-runs after partial configs still surface Pi. Doctor checks only
     // the configured default assistant, so Claude users who share the same key
     // env vars never get a Pi login check.
-    hasPi: PI_BACKENDS.some(b => hasEnvValue(content, b.envVar)),
+    hasPi: PI_BACKENDS.some(b => Boolean(env[piBackendEnvVar(b.id)]?.trim())),
     platforms: {
       github: (githubMode === 'app' || githubMode === 'pat') && githubMode === nonblankGitHubMode,
-      telegram: hasEnvValue(content, 'TELEGRAM_BOT_TOKEN'),
-      slack: hasEnvValue(content, 'SLACK_BOT_TOKEN') && hasEnvValue(content, 'SLACK_APP_TOKEN'),
+      slack: Boolean(env.SLACK_BOT_TOKEN?.trim()) && Boolean(env.SLACK_APP_TOKEN?.trim()),
     },
   };
 }
@@ -118,10 +104,10 @@ export function generateEnvContent(config: SetupConfig): string {
   if (config.ai.codex && config.ai.codexTokens) {
     lines.push('# Codex Authentication');
     const tokens = config.ai.codexTokens;
-    lines.push([CODEX_SETUP_ENV.idToken.name, tokens.idToken]);
-    lines.push([CODEX_SETUP_ENV.accessToken.name, tokens.accessToken]);
-    lines.push([CODEX_SETUP_ENV.refreshToken.name, tokens.refreshToken]);
-    lines.push([CODEX_SETUP_ENV.accountId.name, tokens.accountId]);
+    lines.push([CODEX_SETUP_ENV.idToken, tokens.idToken]);
+    lines.push([CODEX_SETUP_ENV.accessToken, tokens.accessToken]);
+    lines.push([CODEX_SETUP_ENV.refreshToken, tokens.refreshToken]);
+    lines.push([CODEX_SETUP_ENV.accountId, tokens.accountId]);
     lines.push('');
   }
 
@@ -130,8 +116,8 @@ export function generateEnvContent(config: SetupConfig): string {
     lines.push([config.ai.piApiKeyEnvVar, config.ai.piApiKey]);
     lines.push('');
   } else if (config.ai.pi) {
-    lines.push('# Pi configured — set the backend API key manually');
-    lines.push('# e.g. ANTHROPIC_API_KEY=sk-ant-...');
+    lines.push('# Pi configured — log in with `pi /login`, or set the backend API key here');
+    lines.push(`# e.g. ${config.ai.piApiKeyEnvVar ?? 'ANTHROPIC_API_KEY'}=...`);
     lines.push('');
   } else {
     lines.push('# Pi not configured');
@@ -170,16 +156,6 @@ export function generateEnvContent(config: SetupConfig): string {
       if (config.github.botMention) {
         lines.push(['GITHUB_BOT_MENTION', config.github.botMention]);
       }
-      lines.push('');
-    },
-    telegram: () => {
-      if (!config.telegram) return;
-      lines.push('# Telegram');
-      lines.push(['TELEGRAM_BOT_TOKEN', config.telegram.botToken]);
-      if (config.telegram.allowedUserIds) {
-        lines.push(['TELEGRAM_ALLOWED_USER_IDS', config.telegram.allowedUserIds]);
-      }
-      lines.push(['TELEGRAM_STREAMING_MODE', 'stream']);
       lines.push('');
     },
     slack: () => {
@@ -225,12 +201,10 @@ export function generateEnvContent(config: SetupConfig): string {
 function appendClaudeEnv(lines: EnvLine[], ai: SetupConfig['ai']): void {
   if (ai.claude) {
     if (ai.claudeAuthType === 'global') {
-      lines.push(['CLAUDE_USE_GLOBAL_AUTH', 'true']);
+      lines.push('# Claude: uses your `claude /login` session');
     } else if (ai.claudeAuthType === 'apiKey' && ai.claudeApiKey) {
-      lines.push(['CLAUDE_USE_GLOBAL_AUTH', 'false']);
       lines.push(['CLAUDE_API_KEY', ai.claudeApiKey]);
     } else if (ai.claudeAuthType === 'oauthToken' && ai.claudeOauthToken) {
-      lines.push(['CLAUDE_USE_GLOBAL_AUTH', 'false']);
       lines.push(['CLAUDE_CODE_OAUTH_TOKEN', ai.claudeOauthToken]);
     }
     if (ai.claudeBinaryPath) {
@@ -394,10 +368,21 @@ function mergeEnvValues(
   return merged;
 }
 
-export function mergeScopedEnv(content: string, existingRaw: string, replaceGitHubAuth: boolean) {
+/**
+ * Merge proposed env content into an existing file. Saved values for `replaceKeys`
+ * are dropped first, so the proposed content decides those keys: a key it includes
+ * is written, a key it leaves out is removed. Every other key keeps the merge rules.
+ */
+export function mergeScopedEnv(
+  content: string,
+  existingRaw: string,
+  replaceGitHubAuth: boolean,
+  replaceKeys: readonly string[] = []
+) {
   const preservedKeys: string[] = [];
-  const existing = migrateCodexSetupEnv(parseDotenv(existingRaw));
+  const existing = parseDotenv(existingRaw);
   const proposed = parseDotenv(content);
+  for (const key of replaceKeys) delete existing[key];
   prepareExistingGitHubAuth(existing, proposed, replaceGitHubAuth);
   preservePrivateKeySource(existing, proposed, preservedKeys);
   const merged = mergeEnvValues(existing, proposed, preservedKeys);
@@ -419,6 +404,8 @@ export function writeScopedEnv(
     repoPath: string;
     force: boolean;
     replaceGitHubAuth?: boolean;
+    /** Keys the user agreed to replace or remove; see `mergeScopedEnv`. */
+    replaceKeys?: readonly string[];
   }
 ): WriteScopedEnvResult {
   const targetPath = resolveScopedEnvPath(options.scope, options.repoPath);
@@ -448,10 +435,14 @@ export function writeScopedEnv(
     }
   } else {
     // Merge: existing non-empty values win; proposed-only keys are added;
-    // existing-only keys (user customizations) are preserved verbatim, except
-    // an old Archon Codex setup, which moves to its new names (#3562).
+    // existing-only keys (user customizations) are preserved verbatim.
     const existingRaw = readFileSync(targetPath, 'utf-8');
-    const merged = mergeScopedEnv(content, existingRaw, options.replaceGitHubAuth ?? false);
+    const merged = mergeScopedEnv(
+      content,
+      existingRaw,
+      options.replaceGitHubAuth ?? false,
+      options.replaceKeys
+    );
     preservedKeys.push(...merged.preservedKeys);
     finalContent = merged.content;
   }

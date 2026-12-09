@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
 
 /** The bundled SDLC pack: every file under it must work for any project. */
-const PACK_ROOT = '.archon/workflows/sdlc';
+export const PACK_ROOT = '.archon/workflows/sdlc';
 
 /**
  * References that name this repository's owners, trackers or vendors. A project
@@ -18,15 +18,23 @@ const LEAKS: readonly { readonly pattern: RegExp; readonly what: string }[] = [
 ];
 
 /**
- * Narrow exceptions:
- * - The maintained GitHub forge plugin's install id names the repository that
- *   publishes it, which is the same for every project.
+ * Narrow exceptions (the pack under PACK_ROOT is our own copy, see scripts/our-sdlc-pack.ts):
+ * - Plugin install ids, which name the repository that publishes the plugin and are the
+ *   same for every project: the maintained GitHub forge plugin (our pack's constant, and
+ *   the whole install command in a setup guide) and upstream's frozen copy of the pack.
  * - The checker-eval scorer's fixed `CHECKER_IDS` allowlist names the five
  *   factory checkers whose weekly accuracy is measured.
  */
+const FROZEN_COPY = /archon plugin add Wirasm\/archon-sdlc-pack\b/;
 const ALLOWED: readonly { readonly file: string; readonly line: RegExp }[] = [
   { file: `${PACK_ROOT}/.shared/forge.ts`, line: /^export const GITHUB_FORGE_PLUGIN = / },
   { file: `${PACK_ROOT}/checker-eval/scripts/score.ts`, line: /^export const CHECKER_IDS = \[/ },
+  {
+    file: `${PACK_ROOT}/README.md`,
+    line: /^archon plugin add coleam00\/Archon\/plugins\/forge-github$/,
+  },
+  { file: `${PACK_ROOT}/README.md`, line: FROZEN_COPY },
+  { file: `${PACK_ROOT}/.pack/pack.yaml`, line: FROZEN_COPY },
 ];
 
 export interface Leak {
@@ -47,10 +55,11 @@ export function findLeaks(file: string, content: string): Leak[] {
   return leaks;
 }
 
+/** The tracked pack files still on disk: a file moved or deleted but not yet staged is still listed. */
 function packFiles(): string[] {
   return execFileSync('git', ['ls-files', '--', PACK_ROOT], { cwd: REPO_ROOT, encoding: 'utf8' })
     .split('\n')
-    .filter(file => file !== '');
+    .filter(file => file !== '' && existsSync(resolve(REPO_ROOT, file)));
 }
 
 if (import.meta.main) {

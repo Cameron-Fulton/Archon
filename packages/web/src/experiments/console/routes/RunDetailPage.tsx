@@ -1,26 +1,23 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactElement,
-} from 'react';
+import { useStuckRun } from '../lib/use-stuck-run';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { useKeymap, type Binding } from '../lib/keymap';
+import { useRunDetailSelection } from '../lib/use-run-detail-selection';
 import { RunDetailHeader } from '../components/RunDetailHeader';
-import { RunStream, runToolCalls } from '../components/RunStream';
+import { RunStream } from '../components/RunStream';
 import { RunActionBar } from '../components/RunActionBar';
+import { StuckRunActions } from '../components/StuckRunActions';
 import { StreamToolbar, type DetailView } from '../components/StreamToolbar';
 import { ApprovalContext } from '../components/ApprovalContext';
 import { ApprovalPanel } from '../components/ApprovalPanel';
+import { AttentionAnswerPanel } from '../components/AttentionAnswerPanel';
 import { RunGraphPanel } from '../components/RunGraphPanel';
 import { ArtifactPanel } from '../components/ArtifactPanel';
 import { RunStartedLine, RunFinishedLine } from '../components/RunLifecycle';
 import { StreamContextProvider } from '../lib/stream-context';
 import { useRunStreamSSE } from '../lib/sse';
 import { providerEventStore, useRunProviderEvents } from '../lib/provider-events';
+import { buildRunLog, LOG_FILTERS, type LogFilter } from '../lib/run-log';
 import { useEntity, invalidate } from '../store/cache';
 import { K } from '../store/keys';
 import * as skill from '../skills';
@@ -37,11 +34,12 @@ type RunDetailView = Awaited<ReturnType<typeof skill.getRun>>;
  * Run detail — the "logs" page, promoted out of a hidden tab.
  *
  * Data sources:
- *   - skill.getRun(id)     → run metadata + workflow_events
+ *   - skill.getRun(id)     → run metadata + workflow_events + known paths
  *   - skill.listMessages() → conversation messages (assistant text, user input,
  *                            persisted tool calls in metadata)
+ *   - provider events      → each node's turns and tool calls (lib/provider-events.ts)
  *
- * RunStream merges both into one timeline. Paused runs render the
+ * `buildRunLog` (lib/run-log.ts) builds the log from all three. Paused runs render the
  * ApprovalContext + ApprovalPanel at the bottom of the stream so the user can
  * answer the gate in place.
  *
@@ -49,11 +47,10 @@ type RunDetailView = Awaited<ReturnType<typeof skill.getRun>>;
  * for runs that are still running/paused.
  */
 const TOGGLE_KEYS = {
-  toolCalls: 'archon.console.showToolCalls',
   system: 'archon.console.showSystem',
-  view: 'archon.console.detailView',
-  node: 'archon.console.runNodeFilter',
+  fullPaths: 'archon.console.showFullPaths',
 } as const;
+const LOG_FILTER_KEY = 'archon.console.logFilter';
 
 const NEAR_BOTTOM_PX = 120;
 
@@ -75,34 +72,18 @@ function writeToggle(key: string, value: boolean): void {
   }
 }
 
-function readView(): DetailView {
+function readLogFilter(): LogFilter {
   try {
-    const stored = localStorage.getItem(TOGGLE_KEYS.view);
-    return stored === 'graph' ? 'graph' : 'log';
-  } catch {
-    return 'log';
-  }
-}
-
-function writeView(v: DetailView): void {
-  try {
-    localStorage.setItem(TOGGLE_KEYS.view, v);
-  } catch {
-    /* ignore */
-  }
-}
-
-function readNodeFilter(): string {
-  try {
-    return localStorage.getItem(TOGGLE_KEYS.node) ?? 'all';
+    const stored = localStorage.getItem(LOG_FILTER_KEY);
+    return LOG_FILTERS.find(f => f === stored) ?? 'all';
   } catch {
     return 'all';
   }
 }
 
-function writeNodeFilter(v: string): void {
+function writeLogFilter(value: LogFilter): void {
   try {
-    localStorage.setItem(TOGGLE_KEYS.node, v);
+    localStorage.setItem(LOG_FILTER_KEY, value);
   } catch {
     /* ignore */
   }
@@ -127,16 +108,16 @@ function clickReject(): void {
 interface RunDetailKeymap {
   isPaused: boolean;
   goBack: () => void;
-  setViewPersist: (next: DetailView) => void;
-  toggleToolCalls: () => void;
+  selectView: (next: DetailView) => void;
+  cycleLogFilter: () => void;
   toggleSystem: () => void;
 }
 
 function useRunDetailKeymap({
   isPaused,
   goBack,
-  setViewPersist,
-  toggleToolCalls,
+  selectView,
+  cycleLogFilter,
   toggleSystem,
 }: RunDetailKeymap): void {
   const bindings = useMemo<readonly Binding[]>(
@@ -145,24 +126,24 @@ function useRunDetailKeymap({
         keys: ['1'],
         label: 'Log tab',
         run: (): void => {
-          setViewPersist('log');
+          selectView('log');
         },
       },
       {
         keys: ['2'],
         label: 'Graph tab',
         run: (): void => {
-          setViewPersist('graph');
+          selectView('graph');
         },
       },
       {
         keys: ['3'],
         label: 'Artifacts tab',
         run: (): void => {
-          setViewPersist('artifacts');
+          selectView('artifacts');
         },
       },
-      { keys: ['t'], label: 'Toggle tool calls', run: toggleToolCalls },
+      { keys: ['t'], label: 'Cycle log filter', run: cycleLogFilter },
       { keys: ['s'], label: 'Toggle system', run: toggleSystem },
       {
         keys: ['a'],
@@ -179,7 +160,7 @@ function useRunDetailKeymap({
       { keys: ['Escape'], label: 'Back to runs', run: goBack },
       { keys: ['h'], label: 'Back to runs', run: goBack },
     ],
-    [isPaused, goBack, setViewPersist, toggleToolCalls, toggleSystem]
+    [isPaused, goBack, selectView, cycleLogFilter, toggleSystem]
   );
   useKeymap({ bindings });
 }
@@ -237,6 +218,7 @@ function useRunDetailData(runId: string | undefined) {
     if (status !== 'running' && status !== 'paused') return;
     const id = setInterval(() => {
       invalidate(K.run(runId));
+      invalidate(K.railAttention);
       if (conversationPlatformId !== null) {
         invalidate(K.messages(conversationPlatformId));
       }
@@ -255,7 +237,9 @@ function useRunDetailData(runId: string | undefined) {
       runId !== undefined ? skill.listRunArtifacts(runId) : Promise.resolve([] as ArtifactFile[])
   );
 
-  return { detail, detailError, projectId, project, projectError, messages, artifactFiles };
+  const stuck = useStuckRun(detail?.run);
+
+  return { detail, detailError, projectId, project, projectError, messages, artifactFiles, stuck };
 }
 
 function JumpToBottom({
@@ -271,7 +255,7 @@ function JumpToBottom({
       type="button"
       onClick={onClick}
       aria-label="Jump to bottom"
-      className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-surface-elevated px-3 py-1 text-[11px] text-text-secondary shadow-md transition-colors hover:text-text-primary"
+      className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-surface-elevated px-3 py-1 text-console-11 text-text-secondary shadow-md transition-colors hover:text-text-primary"
     >
       <span aria-hidden>↓</span>
       Jump to bottom
@@ -286,7 +270,7 @@ function ApprovalGate({ run }: { run: RunDetailView['run'] }): ReactElement | nu
     <div className="mt-6 rounded border border-warning/30 bg-warning/[0.04] p-4">
       <div className="mb-2 flex items-center gap-2">
         <span aria-hidden className="h-2 w-2 animate-pulse rounded-full bg-warning" />
-        <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-warning">
+        <span className="text-console-11 font-semibold uppercase tracking-console-label text-warning">
           Waiting for approval
         </span>
       </div>
@@ -298,12 +282,34 @@ function ApprovalGate({ run }: { run: RunDetailView['run'] }): ReactElement | nu
   );
 }
 
+/**
+ * The attention wait answered in place, with the same panel and API call as the
+ * runs page's banner, so a person who opened the run does not have to go back.
+ */
+function AttentionGate({ run }: { run: RunDetailView['run'] }): ReactElement | null {
+  const attention = run.attention;
+  if (run.status !== 'paused' || attention?.kind !== 'attention') return null;
+  return (
+    <div className="mt-6 rounded border border-warning/30 bg-warning/[0.04] p-4">
+      <div className="mb-2 flex items-center gap-2">
+        <span aria-hidden className="h-2 w-2 animate-pulse rounded-full bg-warning" />
+        <span className="text-console-11 font-semibold uppercase tracking-console-label text-warning">
+          Waiting for your answer
+        </span>
+      </div>
+      <p className="whitespace-pre-wrap text-sm text-text-primary">{attention.message}</p>
+      <AttentionAnswerPanel run={run} attention={attention} />
+    </div>
+  );
+}
+
 interface RunGraphViewProps {
   run: RunDetailView['run'];
   nodes: RunDetailView['nodes'];
   projectId: string | undefined;
   project: Project | null | undefined;
   projectError: Error | undefined;
+  selectedNodeId: string | null;
   onNodeSelect: (nodeId: string) => void;
 }
 
@@ -314,6 +320,7 @@ function RunGraphView({
   projectId,
   project,
   projectError,
+  selectedNodeId,
   onNodeSelect,
 }: RunGraphViewProps): ReactElement {
   if (project !== undefined && project !== null) {
@@ -323,12 +330,13 @@ function RunGraphView({
         projectCwd={project.path}
         nodes={nodes}
         live={isRunLive(run)}
+        selectedNodeId={selectedNodeId}
         onNodeSelect={onNodeSelect}
       />
     );
   }
   return (
-    <div className="p-6 text-[12px] text-text-tertiary">
+    <div className="p-6 text-console-12 text-text-tertiary">
       {projectId === undefined
         ? 'This run has no project. Its logs and artifacts are available in the other views.'
         : projectError
@@ -342,14 +350,13 @@ export function RunDetailPage(): ReactElement {
   const { runId } = useParams<{ projectId: string; runId: string }>();
   const navigate = useNavigate();
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [showToolCalls, setShowToolCalls] = useState<boolean>(() =>
-    readToggle(TOGGLE_KEYS.toolCalls, true)
-  );
+  const [logFilter, setLogFilter] = useState<LogFilter>(readLogFilter);
   const [showSystem, setShowSystem] = useState<boolean>(() =>
     readToggle(TOGGLE_KEYS.system, false)
   );
-  const [view, setView] = useState<DetailView>(() => readView());
-  const [selectedNodeId, setSelectedNodeId] = useState<string>(() => readNodeFilter());
+  const [showFullPaths, setShowFullPaths] = useState<boolean>(() =>
+    readToggle(TOGGLE_KEYS.fullPaths, false)
+  );
 
   // Hoisted above any early returns so the hook order stays stable.
   const scrollToNode = useCallback((nodeId: string): boolean => {
@@ -374,7 +381,7 @@ export function RunDetailPage(): ReactElement {
     return willMove;
   }, []);
 
-  const { detail, detailError, projectId, project, projectError, messages, artifactFiles } =
+  const { detail, detailError, projectId, project, projectError, messages, artifactFiles, stuck } =
     useRunDetailData(runId);
 
   // Distinct nodes drive the node-filter dropdown — derived from the same fold
@@ -396,18 +403,39 @@ export function RunDetailPage(): ReactElement {
     for (const node of nodeOptions) providerEventStore.load(runId, node.id);
   }, [runId, nodeOptions]);
 
-  // Drop a persisted node selection that doesn't apply to this run (e.g. after
-  // navigating to a different workflow). Guarded on the run being loaded so the
-  // empty list during loading can't clobber a still-valid stored selection.
-  // useLayoutEffect (not useEffect) so the reset lands before paint — navigating
-  // to a cached run whose node set lacks the selection never flashes an empty
-  // "Waiting for first event…" frame.
-  useLayoutEffect(() => {
-    if (detail === undefined || detail === null) return;
-    if (selectedNodeId !== 'all' && !nodeOptions.some(o => o.id === selectedNodeId)) {
-      setSelectedNodeId('all');
-    }
-  }, [detail, nodeOptions, selectedNodeId]);
+  const { view, selectedNodeId, select } = useRunDetailSelection(
+    nodeOptions,
+    detail !== undefined && detail !== null
+  );
+
+  // One build feeds both the stream and the toolbar counts, so they cannot disagree.
+  const runStatus = detail?.run.status;
+  const waitingNodeId = runStatus === 'paused' ? (detail?.run.wait?.nodeId ?? null) : null;
+  const log = useMemo(
+    () =>
+      buildRunLog({
+        messages: messages ?? [],
+        events: detail?.events ?? [],
+        nodes: detail?.nodes ?? [],
+        providerEvents,
+        knownPaths: detail?.knownPaths ?? [],
+        selectedNodeId,
+        filter: logFilter,
+        showSystem,
+        waitingNodeId,
+      }),
+    [
+      messages,
+      detail?.events,
+      detail?.nodes,
+      detail?.knownPaths,
+      providerEvents,
+      selectedNodeId,
+      logFilter,
+      showSystem,
+      waitingNodeId,
+    ]
+  );
 
   // Follow intent belongs to user navigation, not post-render geometry. Content
   // growth can make a pinned viewport look detached before an effect measures it.
@@ -486,14 +514,14 @@ export function RunDetailPage(): ReactElement {
     if (projectId !== undefined) navigate(`/console/p/${projectId}`);
     else navigate('/console');
   }, [navigate, projectId]);
-  const setViewPersist = useCallback((next: DetailView): void => {
-    setView(next);
-    writeView(next);
-  }, []);
-  const toggleToolCalls = useCallback((): void => {
-    setShowToolCalls(v => {
-      const next = !v;
-      writeToggle(TOGGLE_KEYS.toolCalls, next);
+  const selectView = useCallback(
+    (next: DetailView): void => select(next, selectedNodeId),
+    [select, selectedNodeId]
+  );
+  const cycleLogFilter = useCallback((): void => {
+    setLogFilter(v => {
+      const next = LOG_FILTERS[(LOG_FILTERS.indexOf(v) + 1) % LOG_FILTERS.length];
+      writeLogFilter(next);
       return next;
     });
   }, []);
@@ -507,8 +535,8 @@ export function RunDetailPage(): ReactElement {
   useRunDetailKeymap({
     isPaused,
     goBack,
-    setViewPersist,
-    toggleToolCalls,
+    selectView,
+    cycleLogFilter,
     toggleSystem,
   });
 
@@ -524,7 +552,7 @@ export function RunDetailPage(): ReactElement {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
         <p className="text-sm text-text-primary">Could not load run.</p>
-        <p className="font-mono text-[11px] text-text-tertiary">{detailError.message}</p>
+        <p className="font-mono text-console-11 text-text-tertiary">{detailError.message}</p>
       </div>
     );
   }
@@ -537,104 +565,122 @@ export function RunDetailPage(): ReactElement {
     );
   }
 
-  const { run, events, nodes } = detail;
-  const messageList = messages ?? [];
-  const toolCallCount = runToolCalls(messageList, providerEvents).count;
+  const { run, nodes } = detail;
 
   const toolbar = (
     <StreamToolbar
       view={view}
-      onChangeView={setViewPersist}
-      showToolCalls={showToolCalls}
-      onToggleToolCalls={next => {
-        setShowToolCalls(next);
-        writeToggle(TOGGLE_KEYS.toolCalls, next);
+      onChangeView={selectView}
+      logFilter={logFilter}
+      onChangeLogFilter={next => {
+        setLogFilter(next);
+        writeLogFilter(next);
+      }}
+      showFullPaths={showFullPaths}
+      onToggleFullPaths={next => {
+        setShowFullPaths(next);
+        writeToggle(TOGGLE_KEYS.fullPaths, next);
       }}
       showSystem={showSystem}
       onToggleSystem={next => {
         setShowSystem(next);
         writeToggle(TOGGLE_KEYS.system, next);
       }}
-      toolCallCount={toolCallCount}
-      messageCount={messageList.length}
+      toolCallCount={log.toolCallCount}
+      messageCount={log.messageCount}
       artifactCount={artifactFiles?.length ?? null}
       nodeOptions={nodeOptions}
       selectedNodeId={selectedNodeId}
-      onSelectNode={next => {
-        setSelectedNodeId(next);
-        writeNodeFilter(next);
-      }}
+      onSelectNode={next => select(view, next)}
     />
   );
+
+  const content = {
+    log: (
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          onScrollEnd={handleScrollEnd}
+          className="h-full overflow-y-auto"
+        >
+          <div ref={contentRef} className="w-full px-6">
+            <div className="sticky top-0 z-10 -mx-6 bg-surface px-6">{toolbar}</div>
+
+            <div className="py-4">
+              <RunStartedLine run={run} />
+
+              <div className="mt-2">
+                <RunStream
+                  entries={log.entries}
+                  filter={logFilter}
+                  showSystem={showSystem}
+                  fullPaths={showFullPaths}
+                  knownPaths={detail.knownPaths}
+                  live={
+                    stuck === undefined && (run.status === 'running' || run.status === 'paused')
+                  }
+                />
+              </div>
+
+              <RunFinishedLine run={run} />
+
+              {stuck === undefined ? (
+                <>
+                  <ApprovalGate run={run} />
+                  <AttentionGate run={run} />
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+        <JumpToBottom visible={!atBottom} onClick={scrollToBottom} />
+      </div>
+    ),
+    graph: (
+      <>
+        <div className="px-6">{toolbar}</div>
+        <RunGraphView
+          run={run}
+          nodes={nodes}
+          projectId={projectId}
+          project={project}
+          projectError={projectError}
+          selectedNodeId={selectedNodeId}
+          onNodeSelect={(nodeId): void => {
+            pendingNodeIdRef.current = nodeId;
+            select('log', nodeId);
+          }}
+        />
+      </>
+    ),
+    artifacts: (
+      <>
+        <div className="px-6">{toolbar}</div>
+        <ArtifactPanel runId={runId} />
+      </>
+    ),
+  } satisfies Record<DetailView, ReactElement>;
 
   return (
     <StreamContextProvider value={{ runStartedAt: run.startedAt }}>
       <section className="flex h-full flex-col">
         <RunDetailHeader
           run={run}
+          stuck={stuck}
           projectId={projectId}
           projectName={project?.name ?? detail.run.projectName ?? 'All runs'}
         />
 
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {view === 'log' ? (
-            <div className="relative min-h-0 flex-1">
-              <div
-                ref={scrollRef}
-                onScroll={handleScroll}
-                onScrollEnd={handleScrollEnd}
-                className="h-full overflow-y-auto"
-              >
-                <div ref={contentRef} className="w-full px-6">
-                  <div className="sticky top-0 z-10 -mx-6 bg-surface px-6">{toolbar}</div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{content[view]}</div>
 
-                  <div className="py-4">
-                    <RunStartedLine run={run} />
-
-                    <div className="mt-2">
-                      <RunStream
-                        messages={messageList}
-                        events={events}
-                        nodes={nodes}
-                        providerEvents={providerEvents}
-                        showToolCalls={showToolCalls}
-                        showSystem={showSystem}
-                        selectedNodeId={selectedNodeId}
-                      />
-                    </div>
-
-                    <RunFinishedLine run={run} />
-
-                    <ApprovalGate run={run} />
-                  </div>
-                </div>
-              </div>
-              <JumpToBottom visible={!atBottom} onClick={scrollToBottom} />
-            </div>
-          ) : view === 'graph' ? (
-            <>
-              <div className="px-6">{toolbar}</div>
-              <RunGraphView
-                run={run}
-                nodes={nodes}
-                projectId={projectId}
-                project={project}
-                projectError={projectError}
-                onNodeSelect={(nodeId): void => {
-                  pendingNodeIdRef.current = nodeId;
-                  setViewPersist('log');
-                }}
-              />
-            </>
-          ) : (
-            <>
-              <div className="px-6">{toolbar}</div>
-              <ArtifactPanel runId={runId} />
-            </>
-          )}
-        </div>
-
-        <RunActionBar run={run} />
+        {stuck === undefined ? (
+          <RunActionBar run={run} />
+        ) : (
+          <div className="sticky bottom-0 border-t border-border bg-surface px-7.5 py-3.5">
+            <StuckRunActions stuck={stuck} />
+          </div>
+        )}
       </section>
     </StreamContextProvider>
   );

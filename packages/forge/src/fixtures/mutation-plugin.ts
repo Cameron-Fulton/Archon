@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { appendFileSync, readFileSync } from 'node:fs';
 
 interface PluginRef {
   repo: { host: string; path: string };
@@ -29,6 +30,7 @@ const OPS = [
   'pr.edit-body',
   'pr.ready',
   'pr.draft',
+  'pr.close',
   'comment.upsert',
   'pr.merge',
   'checks.rerun',
@@ -40,6 +42,8 @@ const OPS = [
   'workitem.comments',
   'checks.commit',
   'pr.merge-state',
+  'pr.files',
+  'repo.file',
 ] as const;
 
 if (command === 'metadata') {
@@ -50,7 +54,7 @@ if (command === 'metadata') {
       version: '1.0.0',
       forge: 'test',
       hosts: ['forge.example'],
-      capabilities: OPS,
+      capabilities: mode === 'no-any-state' ? OPS : [...OPS, 'pr.view:any-state'],
       mutationConditions: mode === 'no-conditions' ? undefined : { 'pr.merge': ['head'] },
       token_env: [],
     })
@@ -85,6 +89,7 @@ else {
     method?: 'merge' | 'squash';
     conditions?: { head?: string };
     revision?: string;
+    path?: string;
     at?: { kind: 'revision'; revision: string } | { kind: 'default_branch' };
     units?: {
       unit: { kind: string; id: string; name: string };
@@ -112,12 +117,22 @@ else {
     maintainer_can_modify: null,
   };
   const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
+  // `normalizing`: the forge rewrites Markdown on write, trimming trailing spaces from each
+  // line, and every receipt reports the digest of the body it stored.
+  const stored =
+    mode === 'normalizing' ? (input.body ?? '').replace(/[ \t]+$/gm, '') : (input.body ?? '');
   const comment = {
     ref,
     id: '900',
     url: `https://forge.example/${repo.path}/pull/${String(ref.number)}#comment-900`,
-    bodyDigest: digest(input.body ?? ''),
+    bodyDigest: digest(stored),
   };
+  // A plugin released before the upsert receipt carried its marker answers without it.
+  const marked = mode === 'older-plugin' ? {} : { markerDigest: digest(input.marker ?? '') };
+
+  // A plugin released before review-thread creation times answers without them.
+  const created = (createdAt: string, commit: string | null) =>
+    mode === 'older-plugin' ? {} : { createdAt, commit };
 
   const answer = (target: unknown, value: object): unknown => ({
     operationId: input.operationId,
@@ -149,8 +164,10 @@ else {
     read({
       ref: { ...ref, number },
       head_revision: 'headsha',
-      default_branch: 'dev',
-      default_revision: 'devsha',
+      // `old-shape` answers with the fields merge state had before it was base-relative.
+      ...(mode === 'old-shape'
+        ? { default_branch: 'dev', default_revision: 'devsha' }
+        : { base_branch: 'dev', base_revision: 'devsha' }),
       behind: 2,
       mergeable: 'clean',
       merge_commit: null,
@@ -184,28 +201,23 @@ else {
       return answer(repo, { pr: { ...pr, head_revision: 'another-revision' } });
     if (input.op === 'pr.ready' || input.op === 'pr.draft')
       return answer(ref, { pr: { ...pr, is_draft: !pr.is_draft } });
+    if (input.op === 'pr.close') return answer(ref, { pr });
+    // The comment on the right item, but not the request's marked one.
     if (input.op === 'comment.upsert')
-      return answer(ref, { comment: { ...comment, bodyDigest: digest('something else') } });
+      return answer(ref, { comment, markerDigest: digest('another marker') });
     if (input.op === 'workitem.comment.upsert')
-      return answer(ref, {
-        workitem: subject,
-        comment: { ...comment, bodyDigest: digest('something else') },
-      });
+      return answer(ref, { workitem: subject, comment, markerDigest: digest('another marker') });
     if (input.op === 'workitem.close')
       return answer(ref, { workitem: { ...subject, state: 'closed' }, reason: 'not_planned' });
-    if (input.op === 'pr.thread.reply')
-      return answer(ref, {
-        thread: input.thread,
-        comment: { ...comment, bodyDigest: digest('something else') },
-      });
+    if (input.op === 'pr.thread.reply') return answer(ref, { thread: 'another-thread', comment });
     if (input.op === 'pr.thread.resolve')
       return answer(ref, { thread: 'another-thread', resolved: true });
     if (input.op === 'workitem.edit-body')
       return answer(ref, {
-        workitem: { ...subject, kind: 'issue' },
-        bodyDigest: digest('something else'),
+        workitem: { ...subject, ref: { ...ref, number: ref.number + 1 }, kind: 'issue' },
+        bodyDigest: digest(stored),
       });
-    return answer(ref, { pr, bodyDigest: digest('something else') });
+    return answer(ref, { pr: { ...pr, number: ref.number + 1 }, bodyDigest: digest(stored) });
   };
 
   const mergeValue = (): Record<string, unknown> => ({
@@ -215,7 +227,7 @@ else {
     enforcedConditions: mode === 'unenforced' ? [] : ['head'],
     landed: { commit: 'landed', tree: 'tree', parents: ['base', 'head'] },
   });
-  const editReply = (): unknown => answer(ref, { pr, bodyDigest: digest(input.body ?? '') });
+  const editReply = (): unknown => answer(ref, { pr, bodyDigest: digest(stored) });
   const readHandlers = {
     'checks.commit': () =>
       commitChecks(
@@ -226,6 +238,27 @@ else {
             : 'devsha'
       ),
     'pr.merge-state': () => mergeState(mode === 'mismatch' ? ref.number + 1 : ref.number),
+    'pr.files': () =>
+      read({
+        ref,
+        head_revision: 'headsha',
+        files: [
+          {
+            path: 'src/a.test.ts',
+            previous_path: null,
+            status: 'added',
+            patch: 'private patch',
+          },
+          { path: 'logo.png', previous_path: null, status: 'modified', patch: null },
+        ],
+      }),
+    'repo.file': () =>
+      read({
+        repo,
+        path: input.path,
+        revision: mode === 'mismatch' ? 'another-revision' : input.revision,
+        text: 'private file text',
+      }),
     'workitem.comments': () =>
       read({
         workitem: subject,
@@ -241,19 +274,29 @@ else {
   };
   const replies = {
     ...readHandlers,
-    'workitem.create': () =>
-      answer(repo, {
-        changed: mode !== 'recovery',
+    'workitem.create': () => {
+      const recovery = mode === 'recovery' || mode === 'recovery-unlabelled';
+      return answer(repo, {
+        changed: !recovery,
         workitem: {
           ref: { repo, number: ref.number },
           kind: 'issue',
           url: `https://forge.example/${repo.path}/issues/${String(ref.number)}`,
-          state: mode === 'recovery' ? 'closed' : 'open',
+          state: recovery ? 'closed' : 'open',
         },
+        // The item as read back: the requested labels plus one another writer added, all of
+        // them dropped, or only the first.
+        ...(input.labels && mode !== 'drop-labels' && mode !== 'recovery-unlabelled'
+          ? {
+              labels:
+                mode === 'first-label' ? input.labels.slice(0, 1) : [...input.labels, 'triaged'],
+            }
+          : {}),
         markerDigest: digest(input.marker ?? ''),
-        titleDigest: digest(mode === 'recovery' ? 'edited' : (input.title ?? '')),
-        bodyDigest: digest(mode === 'recovery' ? 'edited' : (input.body ?? '')),
-      }),
+        titleDigest: digest(recovery ? 'edited' : (input.title ?? '')),
+        bodyDigest: digest(recovery ? 'edited' : stored),
+      });
+    },
     'workitem.labels.set': () =>
       answer(ref, {
         workitem: {
@@ -316,8 +359,9 @@ else {
     'pr.create': () => answer(repo, { pr }),
     'pr.ready': () => answer(ref, { pr }),
     'pr.draft': () => answer(ref, { pr }),
-    'comment.upsert': () => answer(ref, { comment }),
-    'workitem.comment.upsert': () => answer(ref, { workitem: subject, comment }),
+    'pr.close': () => answer(ref, { pr: { ...pr, state: 'closed' } }),
+    'comment.upsert': () => answer(ref, { comment, ...marked }),
+    'workitem.comment.upsert': () => answer(ref, { workitem: subject, comment, ...marked }),
     'workitem.close': () =>
       answer(ref, { workitem: { ...subject, state: 'closed' }, reason: input.reason }),
     'pr.threads': () => ({
@@ -330,11 +374,27 @@ else {
           threads: [
             {
               id: 'thread-1',
+              ...created('2026-11-11T09:00:00Z', 'a'.repeat(40)),
               resolved: false,
               outdated: false,
               path: 'src/a.ts',
               line: 3,
-              comments: [{ id: 'c1', author: null, body: 'private thread body', url: pr.url }],
+              comments: [
+                {
+                  id: 'c1',
+                  author: null,
+                  ...created('2026-11-11T09:00:00Z', 'a'.repeat(40)),
+                  body: 'private thread body',
+                  url: pr.url,
+                },
+                {
+                  id: 'c2',
+                  author: null,
+                  ...created('2026-11-11T13:00:00+02:00', null),
+                  body: 'a later reply',
+                  url: pr.url,
+                },
+              ],
             },
           ],
         },
@@ -345,7 +405,7 @@ else {
     'workitem.edit-body': () =>
       answer(ref, {
         workitem: { ...subject, kind: 'issue' },
-        bodyDigest: digest(input.body ?? ''),
+        bodyDigest: digest(stored),
       }),
     'pr.edit-body': editReply,
     resolve: editReply,
@@ -358,7 +418,25 @@ else {
   const applied = (): unknown =>
     Object.hasOwn(appliedReplies, input.op) ? appliedReplies[input.op]() : editReply();
 
-  if (mode === 'view-content' || mode === 'closed') {
+  // `temporary`: each call adds a line to `--calls`; the first `--fail` of them fail.
+  const callsFile = args[args.indexOf('--calls') + 1];
+  if (mode === 'temporary') appendFileSync(callsFile, '\n');
+  if (
+    mode === 'temporary' &&
+    readFileSync(callsFile, 'utf8').length <= Number(args[args.indexOf('--fail') + 1])
+  ) {
+    process.stdout.write(
+      JSON.stringify({
+        operationId: input.operationId,
+        ok: false,
+        error: { kind: args[args.indexOf('--kind') + 1], message: 'the forge is down' },
+        ...(input.op === 'pr.view'
+          ? {}
+          : { mutation: { op: input.op, target: ref, outcome: 'outcome_unknown' } }),
+      })
+    );
+    process.exit(1);
+  } else if (mode === 'view-content' || mode === 'closed' || mode === 'temporary') {
     process.stdout.write(
       JSON.stringify({
         operationId: input.operationId,
@@ -379,7 +457,7 @@ else {
         answer(ref, {
           workitem: { ...subject, kind: subject.kind === 'pr' ? 'issue' : 'pr' },
           ...(input.op === 'workitem.comment.upsert'
-            ? { comment }
+            ? { comment, ...marked }
             : { labels: input.op === 'workitem.label.add' ? [input.name] : [] }),
         })
       )
@@ -387,7 +465,7 @@ else {
   } else if (mode === 'wrong-target') {
     process.stdout.write(
       JSON.stringify(
-        answer(ref, { pr: { ...pr, number: ref.number + 1 }, bodyDigest: digest(input.body ?? '') })
+        answer(ref, { pr: { ...pr, number: ref.number + 1 }, bodyDigest: digest(stored) })
       )
     );
   } else if (mode === 'mismatch') {

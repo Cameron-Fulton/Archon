@@ -1,9 +1,11 @@
+import type { JsonValue } from '@archon/workflows/output-ref';
+import { observesItemMetadata } from '@archon/workflows/schemas/item-role';
 import { RUN_AI_CONFIGURATION_METADATA_KEY } from '@archon/workflows/run-ai-configuration';
 import { WORKFLOW_RUN_CONFIG_METADATA_KEY } from '@archon/workflows/run-config';
 import type { ResolvedWorkflow } from '@archon/workflows/schemas/workflow';
 import {
   CONTINUATION_METADATA_KEY,
-  SUBRUN_METADATA_KEYS,
+  runInputsMetadata,
   type WorkflowRun,
 } from '@archon/workflows/schemas/workflow-run';
 import {
@@ -16,6 +18,7 @@ import { createWorkflowDeps } from '../../workflows/store-adapter';
 import { recordSetupRunSource, retainSetupRunSource } from '../../workflows/worktree-setup';
 import { submitFreshForeground } from './fresh';
 import { resolveForegroundIsolation } from './isolation';
+import type { DispatchLanding } from './landing';
 import type { Continuation } from './request';
 import { continueForegroundResume } from './resume';
 import type {
@@ -34,9 +37,10 @@ export interface ForegroundLaunch {
   adoptedEnvironment: AdoptedEnvironment | undefined;
   adoptionLane: AdoptionLane | undefined;
   preparedAiConfiguration: PreparedAiConfiguration | undefined;
-  resolvedInputs: Record<string, string> | undefined;
+  resolvedInputs: Record<string, JsonValue> | undefined;
   deferredInputError: Error | undefined;
-  prepareLaunchAiConfiguration: (definition: ResolvedWorkflow) => Promise<PreparedAiConfiguration>;
+  /** A fresh run's landing branch and the identity that fetches it. */
+  landing: DispatchLanding | undefined;
 }
 
 /**
@@ -91,9 +95,10 @@ export async function dispatchForeground(
       setupDeps,
       setupRun,
       preparedAiConfiguration,
+      landing: launch.landing,
     });
     if (isolation === undefined) return;
-    const { cwd, cutFromCommit, ownedWorktree } = isolation;
+    const { cwd, cutFromCommit, resolvedBaseBranch, ownedWorktree, worktreeEnvId } = isolation;
 
     if (adoptionLane?.kind === 'checkout-branch' && freshCaptured) {
       freshCaptured = {
@@ -108,15 +113,13 @@ export async function dispatchForeground(
     // resumable state (paused — including approved-awaiting-resume, but excluding an
     // attention wait unless explicitly resumed — or failed) in this conversation+
     // codebase is continued rather than dispatched fresh. This ensures chat platforms
-    // (slack, telegram, discord, github) resume after approval gates just like web does.
+    // (slack, github, other chat plugins) resume after approval gates just like web does.
     if (resumableRun?.working_path) {
       await continueForegroundResume(scope, {
         workflow,
         resumableRun,
         resumableWorkingPath: resumableRun.working_path,
-        resolvedInputs: launch.resolvedInputs,
         deferredInputError: launch.deferredInputError,
-        prepareLaunchAiConfiguration: launch.prepareLaunchAiConfiguration,
       });
     } else {
       await submitFreshForeground(scope, {
@@ -124,11 +127,14 @@ export async function dispatchForeground(
         freshCaptured,
         cwd,
         cutFromCommit,
+        resolvedBaseBranch,
         ownedWorktree,
+        worktreeEnvId,
         preparedAiConfiguration,
         setupRun,
         setupOwner,
         resolvedInputs: launch.resolvedInputs,
+        baseOverride: launch.landing?.branch,
         onSubmitted: () => {
           foregroundSubmitted = true;
         },
@@ -167,8 +173,9 @@ function createSetupRun(
       ...(preparedAiConfiguration.runConfigMetadata
         ? { [WORKFLOW_RUN_CONFIG_METADATA_KEY]: preparedAiConfiguration.runConfigMetadata }
         : {}),
-      ...(resolvedInputs ? { [SUBRUN_METADATA_KEYS.inputs]: resolvedInputs } : {}),
+      ...(resolvedInputs ? runInputsMetadata(resolvedInputs) : {}),
       ...(declaredContinuation ? { [CONTINUATION_METADATA_KEY]: declaredContinuation.stamp } : {}),
+      ...observesItemMetadata(workflow),
     },
     ...(declaredContinuation ? { adopted_from_run_id: declaredContinuation.run.id } : {}),
   });

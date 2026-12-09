@@ -6,7 +6,7 @@ import { toolCallAttentionContract } from './tool-call-attention.contract';
  *
  * The unit suite mocks the pg driver and the other real-database suites run SQLite, so
  * Postgres-only semantics execute only here:
- * - a `null` in a run-metadata patch must clear the key, as SQLite's json_patch does.
+ * - a `null` in a run-metadata patch must clear the key, as the SQLite merge does.
  *   Plain `||` stores the null, which leaves `metadata.stop_reason: null` on a resumed
  *   run and breaks the API contract that declares the key absent-or-object.
  * - run ids are a uuid column, so a short-id prefix lookup must compare them as text;
@@ -19,7 +19,9 @@ import { toolCallAttentionContract } from './tool-call-attention.contract';
 import { describe, test, expect, beforeAll, afterAll, mock } from 'bun:test';
 import type { Pool as PgPool } from 'pg';
 
+const realPaths = await import('@archon/paths');
 mock.module('@archon/paths', () => ({
+  ...realPaths,
   BUNDLED_IS_BINARY: false,
   createLogger: () => ({
     info() {},
@@ -141,7 +143,10 @@ describe.skipIf(!baseUrl)('workflow runs — real Postgres behavior', () => {
   );
 
   test('a durable attention notification wakes an attached waiter before its poll', async () => {
+    const realRunLiveOwner = { ...(await import('../services/run-live-owner')) };
     mock.module('../services/run-live-owner', () => ({
+      ...realRunLiveOwner,
+      isRunOwnedByThisProcess: () => false,
       watchRunLiveOwner: async () => ({ kind: 'attached', handle: { unsubscribe() {} } }),
     }));
     const { waitForRunAttention } = await import('../services/run-attention-watch');

@@ -65,23 +65,46 @@ function buildImportGraph(entry: string, outdir: string): BuildMetafile {
   return JSON.parse(readFileSync(metafilePath, 'utf8')) as BuildMetafile;
 }
 
+/** The GitHub source plugin and the files it imports, which normalize events and read actors. */
+const GITHUB_SOURCE_PLUGIN_FILES = new Set(
+  [
+    'source-plugin',
+    'source-config',
+    'normalize-event',
+    'observed-events',
+    'actor',
+    'api',
+    'webhook-signature',
+  ].map(name => `packages/adapters/src/forge/github/${name}.ts`)
+);
+
 function forbiddenBundleInput(input: string): boolean {
   const internal = repositoryInput(input);
   if (internal?.startsWith('packages/server/')) return true;
   if (internal?.startsWith('packages/adapters/')) {
+    // Declarations, platform policies and the GitHub source plugin's config schema that
+    // `pack bindings` checks an event binding against, the item tracker, which a CLI
+    // process runs before it exits, and the forge reader `workflow wake` hands a source
+    // that observes waits, and the source plugins Archon carries (`archon:github`,
+    // `archon:standard-webhooks`), which `workflow wake` loads. None of them is server or
+    // chat code.
     return (
-      internal !== 'packages/adapters/src/platform-policies.ts' && !internal.endsWith('/policy.ts')
+      internal !== 'packages/adapters/src/platform-policies.ts' &&
+      !GITHUB_SOURCE_PLUGIN_FILES.has(internal) &&
+      internal !== 'packages/adapters/src/forge/source-forge-reader.ts' &&
+      !internal.startsWith('packages/adapters/src/sources/') &&
+      !internal.startsWith('packages/adapters/src/item-tracker/') &&
+      !internal.endsWith('/policy.ts')
     );
   }
   // Shared runtime schemas use @hono/zod-openapi. Its empty Hono wrappers are
   // permitted; removing them requires the separate SDK schema work (#3647).
-  return /(?:^|[/\\])node_modules[/\\](?:better-auth|@better-auth[/\\][^/\\]+|@slack[/\\][^/\\]+|discord\.js|@discordjs[/\\][^/\\]+|grammy|telegramify-markdown)(?:[/\\]|$)/.test(
+  return /(?:^|[/\\])node_modules[/\\](?:better-auth|@better-auth[/\\][^/\\]+|@slack[/\\][^/\\]+)(?:[/\\]|$)/.test(
     input
   );
 }
 
-// Release binaries load Claude, Codex and Pi from installed provider plugins. OpenCode
-// and Copilot stay bundled in process until community plugins replace them (#3684).
+// Release binaries load Claude, Codex and Pi from installed provider plugins.
 // Codex has no bundled npm SDK (its provider drives the spawned codex binary), so its
 // in-process provider module is the evidence that Codex was bundled.
 const MAINTAINED_PROVIDER_IMPLEMENTATIONS = MAINTAINED_PROVIDER_IDS.map(id =>
@@ -157,6 +180,23 @@ async function forbiddenBundleInputs(
   return inputs.sort();
 }
 
+/** Workflow discovery, the definition loader and the Ajv compile behind `output_format`. */
+const DEFINITION_MACHINERY = new Set([
+  'packages/workflows/src/workflow-discovery.ts',
+  'packages/workflows/src/loader.ts',
+  'packages/workflows/src/structured-output.ts',
+]);
+
+/** The workflow route barrel, the commands that read no definition, and the hosts they build. */
+const DEFINITION_FREE_ENTRIES = [
+  'packages/cli/src/commands/workflow.ts',
+  'packages/cli/src/commands/workflow-get.ts',
+  'packages/cli/src/commands/workflow-query.ts',
+  'packages/cli/src/commands/workflow-control.ts',
+  'packages/core/src/workflows/file-host.ts',
+  'packages/core/src/workflows/sql-host.ts',
+];
+
 const buildDir = mkdtempSync(join(tmpdir(), 'archon-cli-import-graph-'));
 try {
   const metafile = buildImportGraph(CLI_ENTRY, join(buildDir, 'cli'));
@@ -190,10 +230,15 @@ try {
     'packages/core/src/config/run-config-handoff.ts',
     'packages/core/src/utils/token-crypto.ts',
     'packages/paths/src/archon-paths.ts',
+    'packages/paths/src/bundled-build.ts',
+    'packages/paths/src/canonical-path.ts',
+    'packages/paths/src/credential-redaction.ts',
+    'packages/paths/src/home-input-keys.ts',
     'packages/paths/src/home-paths.ts',
     'packages/paths/src/log-error-serializer.ts',
     'packages/paths/src/logger.ts',
     'packages/paths/src/markdown-discovery.ts',
+    'packages/paths/src/missing-path.ts',
     'packages/paths/src/project-paths.ts',
     'packages/paths/src/run-paths.ts',
     'packages/paths/src/source-tree-paths.ts',
@@ -221,7 +266,29 @@ try {
     ),
     'Platform policy bootstrap imports an implementation outside its declaration boundary'
   );
-  console.log('CLI startup and detached handoff import boundaries pass.');
+  // A workflow command that reads no definition (get, runs, status, answer, approve, …)
+  // must not pay for discovering and compiling every workflow. Each entry is built on its
+  // own: split chunks of a shared build can carry inputs the entry never imports. The
+  // hosts are here because every gated workflow command builds one before it runs.
+  for (const entryFile of DEFINITION_FREE_ENTRIES) {
+    const entryMetafile = buildImportGraph(
+      join(repoRoot, entryFile),
+      join(buildDir, entryFile.replaceAll('/', '_'))
+    );
+    const entryOutput = Object.entries(entryMetafile.outputs).find(([, output]) =>
+      output.entryPoint?.replaceAll('\\', '/').endsWith(entryFile)
+    )?.[0];
+    assert.ok(entryOutput, `${entryFile} is missing from its build graph`);
+    const loaded = staticallyReachableInputs(entryMetafile, entryOutput)
+      .map(repositoryInput)
+      .filter((input): input is string => input !== undefined && DEFINITION_MACHINERY.has(input));
+    assert.deepEqual(
+      loaded,
+      [],
+      `A workflow command that reads no definition loads workflow discovery, the loader or Ajv: ${entryFile}`
+    );
+  }
+  console.log('CLI startup, detached handoff and definition-free command import boundaries pass.');
   if (process.env.CI) {
     const cliForbidden = (input: string): boolean =>
       forbiddenBundleInput(input) || maintainedProviderInput(input);
@@ -250,8 +317,8 @@ try {
       'Negative proof did not include auth'
     );
     assert.ok(
-      restored.some(input => input.includes('discord.js')),
-      'Negative proof did not include chat'
+      restored.some(input => input.includes('packages/adapters/src/forge/github/adapter.ts')),
+      'Negative proof did not include the bundled forge adapter'
     );
     for (const evidence of [
       ...MAINTAINED_PROVIDER_IMPLEMENTATIONS,

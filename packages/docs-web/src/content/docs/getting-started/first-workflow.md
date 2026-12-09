@@ -41,7 +41,7 @@ A workflow lives in its own folder under `.archon/workflows/<pack>/<workflow>/`,
 └── fixtures/
 ```
 
-`my-team` is the pack name; choose your own. A command or script that `build-change.yaml` names resolves only from its own `commands/` and `scripts/` folders, so two workflows can each have a `fix-tests.md` without colliding.
+`my-team` is the pack name; choose your own. A command or script that `build-change.yaml` names resolves from its own `commands/` and `scripts/` folders first, so two workflows can each have a `fix-tests.md` without colliding. One that several workflows of the pack share can live in the pack's `.shared/commands/` or `.shared/scripts/` instead.
 
 ## Write a command
 
@@ -211,7 +211,7 @@ approve-plan: { decision: approve, text: "" }
 ```text
 STUBBED   plan (prompt)
 STUBBED   approve-plan (wait) — answered by stub
-SKIPPED   stop (cancel) — when_condition_false
+SKIPPED   stop (cancel) — when_condition (condition: $approve-plan.output.decision == 'reject')
 STUBBED   implement (prompt)
 STUBBED   test (script)
 STUBBED   fix (command)
@@ -302,7 +302,7 @@ BRIEF
 )"
 ```
 
-The run works in its own git worktree on the branch `feat/version-flag`, so its edits stay out of your checkout. After `plan` finishes, the command prints `Workflow paused — waiting for approval.` and returns. Read the plan and answer:
+The run works in its own git worktree on the branch `feat/version-flag`, so its edits stay out of your checkout. After `plan` finishes, the command prints `Workflow paused.` with the gate's question and the commands that answer it, and returns. Read the plan and answer:
 
 ```bash
 archon workflow attention                       # paused runs that need you, with their IDs
@@ -310,7 +310,9 @@ archon workflow artifacts <run-id> plan.md      # print the plan
 archon workflow approve <run-id> "Keep the flag handling in cli.ts"
 ```
 
-Approving continues the run in your terminal until it finishes. To stop it instead, run `archon workflow reject <run-id> "Too broad"`. The answer's text reaches the next node as `$approve-plan.output.text`. Afterwards, `archon workflow get <run-id>` shows each node's status, and the commits are on `feat/version-flag`.
+Approving continues the run in your terminal if the command wins the continuation claim. A running `archon serve` or `archon workflow wake` on the same database may claim it first and continue it there instead; only one host executes each continuation. To stop it instead, run `archon workflow reject <run-id> "Too broad"`. The answer's text reaches the next node as `$approve-plan.output.text`.
+
+Use `archon workflow get <run-id> --verbose` to check the run and each node's status. If another host is continuing it, approval can return while the work is still running. Wait for the run to finish before expecting the implementation's commits on `feat/version-flag`.
 
 ## Where to go next
 

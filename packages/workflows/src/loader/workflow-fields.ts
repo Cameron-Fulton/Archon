@@ -1,23 +1,30 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { DagNode, IncludeDirective } from '../schemas';
 import { effortLevelSchema, betasSchema } from '../schemas/dag-node';
 import { INPUT_NAME_PATTERN, inputEnvKey } from '../schemas/node-bindings';
 import type { EffortLevel } from '../schemas/effort';
 import { modelRefSchema, type WorkflowModelRef } from '../schemas/model-binding';
+import { declaredAskOptionsSchema } from '../schemas/ask-option';
+import { workflowDisplaySchema, type WorkflowDisplay } from '../schemas/display';
+import {
+  resourceNameSchema,
+  workflowResourceSchema,
+  type WorkflowResource,
+} from '../schemas/resource-name';
 import {
   workflowRequirementSchema,
-  workflowEvidencePolicySchema,
   workflowRunBudgetSchema,
   workflowDeprecationSchema,
   workflowInputSpecSchema,
   workflowContainerPolicySchema,
+  workflowWorktreePolicySchema,
 } from '../schemas/workflow';
 import type {
   WorkflowRequirement,
-  WorkflowEvidencePolicy,
   WorkflowRunBudget,
   WorkflowDeprecation,
   WorkflowInputSpec,
+  WorkflowResultContract,
 } from '../schemas/workflow';
 import { getLog } from './log';
 
@@ -37,8 +44,7 @@ export type ParsedField<T> = { readonly value: T | undefined } | { readonly erro
  *
  * The return type is inferred from the schema (`z.output<S>`), so
  * preprocess-based schemas still resolve to their parsed output type rather
- * than their input type. zod v4 removed `ZodTypeDef` as the middle type parameter, so the
- * old `z.ZodType<T, z.ZodTypeDef, unknown>` form no longer compiles.
+ * than their input type.
  */
 export function parseOptionalField<S extends z.ZodType>(
   raw: unknown,
@@ -55,27 +61,32 @@ export function parseOptionalField<S extends z.ZodType>(
   return undefined;
 }
 
-/**
- * Parse workflow-level worktree policy. Same warn-and-ignore pattern used
- * for `modelReasoningEffort` — invalid values are dropped
- * rather than rejected, so a typo in one workflow doesn't nuke the whole
- * discovery pass. Only `worktree.enabled` is recognised today.
- */
+/** Parse worktree policy fields through their schemas, warning and dropping invalid values. */
 export function parseWorktreePolicy(
   raw: unknown,
   filename: string
-): { enabled?: boolean } | undefined {
+): z.infer<typeof workflowWorktreePolicySchema> | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     getLog().warn({ filename, value: raw }, 'invalid_worktree_block_ignored');
     return undefined;
   }
-  const rawEnabled = (raw as Record<string, unknown>).enabled;
-  if (typeof rawEnabled === 'boolean') return { enabled: rawEnabled };
-  if (rawEnabled !== undefined) {
-    getLog().warn({ filename, value: rawEnabled }, 'invalid_worktree_enabled_value_ignored');
+  const shape = workflowWorktreePolicySchema.shape;
+  const catchInvalidField = <S extends z.ZodType>(key: string, field: S): z.ZodType<z.output<S>> =>
+    field.catch(ctx => {
+      if (ctx.input !== undefined) {
+        getLog().warn({ filename, value: ctx.input }, `invalid_worktree_${key}_value_ignored`);
+      }
+      return field.parse(undefined);
+    });
+  const fields = Object.fromEntries(
+    Object.entries(shape).map(([key, field]) => [key, catchInvalidField(key, field)])
+  ) as { [K in keyof typeof shape]: z.ZodType<z.output<(typeof shape)[K]>> };
+  const policy = z.object(fields).parse(raw);
+  for (const [key, value] of Object.entries(policy)) {
+    if (value === undefined) Reflect.deleteProperty(policy, key);
   }
-  return undefined;
+  return Object.keys(policy).length > 0 ? policy : undefined;
 }
 
 /**
@@ -113,28 +124,8 @@ export function parseContainerPolicy(
 }
 
 /**
- * Parse workflow-level evidence policy (#2230). Unlike the worktree/container
- * convenience policies, a malformed block REJECTS the workflow instead of
- * warn-and-ignore: silently dropping a declared terminal-success gate would
- * let a run complete ungated — not fail-safe. Same hard-reject posture as
- * unknown-provider and persist_session capability validation.
- */
-export function parseEvidencePolicy(raw: unknown): ParsedField<WorkflowEvidencePolicy> {
-  if (raw === undefined) return { value: undefined };
-  const parsedEvidence = workflowEvidencePolicySchema.safeParse(raw);
-  if (!parsedEvidence.success) {
-    return {
-      error:
-        "Invalid evidence_policy: expected { required: boolean }. When required is true, the run is refused terminal 'completed' unless the conventional marker file $ARTIFACTS_DIR/evidence.json exists; its contents are not checked.",
-    };
-  }
-  return { value: parsedEvidence.data };
-}
-
-/**
- * Parse workflow-level run budget (#2814). Malformed REJECTS, like
- * evidence_policy: a misspelt or invalid ceiling must not silently mean no
- * ceiling. The strict schema rejects unknown keys, so `budget` needs no
+ * Parse workflow-level run budget (#2814). Malformed REJECTS: a misspelt or
+ * invalid ceiling must not silently mean no ceiling. The strict schema rejects unknown keys, so `budget` needs no
  * KNOWN_WORKFLOW_NESTED_KEYS entry.
  */
 export function parseRunBudget(raw: unknown): ParsedField<WorkflowRunBudget> {
@@ -149,8 +140,7 @@ export function parseRunBudget(raw: unknown): ParsedField<WorkflowRunBudget> {
 }
 
 /**
- * Parse workflow-level deprecation marker (#2781). Like evidence_policy, a
- * malformed block REJECTS the workflow instead of warn-and-ignore: silently
+ * Parse workflow-level deprecation marker (#2781). A malformed block REJECTS the workflow instead of warn-and-ignore: silently
  * dropping it would ship a bundled default with no removal warning at all,
  * defeating the whole deprecation window.
  */
@@ -167,15 +157,21 @@ export function parseDeprecation(raw: unknown): ParsedField<WorkflowDeprecation>
 }
 
 /**
- * Parse mutates_checkout — boolean, omitted means true (run the path-lock guard).
+ * Parse mutates_checkout — boolean, omitted means true (apply the checkout rule).
  * Invalid non-boolean values are dropped with a warning.
- * When false, the executor skips the path-lock guard and allows concurrent runs on the same checkout.
+ * When false, the executor skips the checkout rule and allows concurrent runs on the same checkout.
  */
 export function parseMutatesCheckout(raw: unknown, filename: string): boolean | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw === 'boolean') return raw;
   getLog().warn({ filename, value: raw }, 'invalid_mutates_checkout_value_ignored');
   return undefined;
+}
+
+/** `observes: true` or `observes: false`; anything else is refused, since it decides what an ending records. */
+export function parseObserves(raw: unknown): ParsedField<boolean> {
+  if (raw === undefined || typeof raw === 'boolean') return { value: raw };
+  return { error: "Invalid 'observes': expected true or false" };
 }
 
 /**
@@ -230,7 +226,10 @@ export function parseRequires(raw: unknown, filename: string): WorkflowRequireme
 /**
  * Parse optional inputs — the declared signature (#2470). Per-key warn-and-drop:
  * an invalid spec, a non-identifier name (env mangling needs identifier names), or
- * a contradictory `required: true` + `default:` pair is dropped with a warning. The
+ * a contradictory `required: true` + `default:` pair is dropped with a warning. An input
+ * filled from the item (`result_of`, `history_of`) that also declares `required`,
+ * `default` or the other, and `at` without `result_of` or `reset_on` without `history_of`,
+ * is a load error: either reading would silently pick one meaning. The
  * surviving record is set only when non-empty. Absent/invalid block leaves `inputs`
  * undefined — a workflow with no declared inputs keeps Phase-1 behaviour untouched.
  */
@@ -249,6 +248,7 @@ export function parseInputs(
     return { value: undefined };
   }
   const valid = validInputSpecs(raw as Record<string, unknown>, filename);
+  if (typeof valid === 'string') return { error: valid };
   const collision = inputEnvKeyCollision(Object.keys(valid));
   if (collision !== null) return { error: collision };
   return { value: Object.keys(valid).length > 0 ? valid : undefined };
@@ -257,7 +257,7 @@ export function parseInputs(
 function validInputSpecs(
   rawInputs: Record<string, unknown>,
   filename: string
-): Record<string, WorkflowInputSpec> {
+): Record<string, WorkflowInputSpec> | string {
   const valid: Record<string, WorkflowInputSpec> = {};
   for (const [name, spec] of Object.entries(rawInputs)) {
     if (!INPUT_NAME_PATTERN.test(name)) {
@@ -269,6 +269,8 @@ function validInputSpecs(
       getLog().warn({ filename, name, value: spec }, 'invalid_workflow_input_spec_ignored');
       continue;
     }
+    const contradiction = itemInputContradiction(name, parsed.data);
+    if (contradiction !== null) return contradiction;
     if (parsed.data.required === true && parsed.data.default !== undefined) {
       getLog().warn(
         { filename, name },
@@ -279,6 +281,43 @@ function validInputSpecs(
     valid[name] = parsed.data;
   }
   return valid;
+}
+
+/**
+ * An input filled from the item (`result_of`, `history_of`) takes no `required` or
+ * `default`, reads one of them, and the keys that qualify one (`at`, `reset_on`) need it.
+ */
+function itemInputContradiction(name: string, spec: WorkflowInputSpec): string | null {
+  return qualifierContradiction(name, spec) ?? filledInputContradiction(name, spec);
+}
+
+/** `result_of` and `history_of` exclude each other, and `at`/`reset_on` each need theirs. */
+function qualifierContradiction(name: string, spec: WorkflowInputSpec): string | null {
+  if (spec.result_of !== undefined && spec.history_of !== undefined)
+    return `Input '${name}' declares both 'result_of' and 'history_of': an input reads either the latest result or the runs`;
+  if (spec.at !== undefined && spec.result_of === undefined)
+    return `Input '${name}' declares 'at' without 'result_of': 'at' only says which result a result_of input reads`;
+  if (spec.reset_on === undefined) return null;
+  if (spec.history_of === undefined)
+    return `Input '${name}' declares 'reset_on' without 'history_of': 'reset_on' only says where a history_of input's runs start`;
+  return spec.reset_on === spec.history_of
+    ? `Input '${name}' declares 'reset_on' equal to 'history_of': every run of '${spec.history_of}' would end its own window, so the input would always be empty`
+    : null;
+}
+
+/** An input filled from the item takes no `required` or `default`. */
+function filledInputContradiction(name: string, spec: WorkflowInputSpec): string | null {
+  const key =
+    spec.result_of !== undefined
+      ? 'result_of'
+      : spec.history_of !== undefined
+        ? 'history_of'
+        : null;
+  if (key === null) return null;
+  const other = spec.required === true ? 'required' : spec.default !== undefined ? 'default' : null;
+  return other === null
+    ? null
+    : `Input '${name}' declares both '${key}' and '${other}': a ${key} input is filled from the run's item, so it takes no '${other}'`;
 }
 
 /**
@@ -303,54 +342,146 @@ export function inputEnvKeyCollision(names: Iterable<string>): string | null {
 }
 
 /**
- * Parse optional returns — the node id whose output IS this workflow's result
- * (#2470). Accept a non-empty string; reject every other present value. Silently
- * dropping an invalid selector would change the workflow result by falling back to
- * positional sink selection.
+ * `final` meant three things: a side run, a finished item and a rerun with nothing to do.
+ * Each is its own declaration now, so there is no alias to translate it to.
+ */
+const RETURNS_FINAL_REMOVED =
+  "Invalid 'returns': returns.final was removed. List the outcomes that finish the item in returns.ends, and declare observes: true on a workflow whose runs are not steps of their item (an advice stage, a shadow judgment, a drain, a post-merge check)";
+
+/** The parsed `returns:` declaration: the selected node id and what the engine reads from it. */
+export interface ParsedReturns {
+  readonly node: string;
+  readonly result: WorkflowResultContract | undefined;
+}
+
+const returnsObjectSchema = z.strictObject({
+  node: z.string().trim().min(1),
+  outcome: z.string().trim().min(1).optional(),
+  asks: z.string().trim().min(1).optional(),
+  options: declaredAskOptionsSchema.optional(),
+  waits: z.string().trim().min(1).optional(),
+  ends: z.array(z.string().trim().min(1)).min(1).optional(),
+  summary: z.string().trim().min(1).optional(),
+});
+
+/**
+ * Parse optional returns: the node id whose output IS this workflow's result (#2470),
+ * as `returns: <id>` or `returns: { node: <id>, outcome?, asks?, options?, waits?, ends?, summary? }`. Every part the
+ * engine reads from that output is a key of the object form, never a sibling field and
+ * never inferred from a name. An unknown key is refused rather than dropped: dropping
+ * one would silently ignore a declared contract. A present but invalid value is refused
+ * too; dropping it would fall back to positional sink selection.
  *
  * `returns` must name a top-level node id. Checked here (not in validateDagStructure,
  * which takes nodes and is reused for loop_group bodies / the expander with no
- * `returns` in scope) against the parsed top-level nodes.
+ * `returns` in scope) against the parsed top-level nodes. The outcome's schema is
+ * checked on the assembled workflow, and again after include expansion when the node
+ * is an include alias.
  */
 export function parseReturns(
   raw: unknown,
   dagNodes: readonly (DagNode | IncludeDirective)[],
   filename: string
-): ParsedField<string> {
+): ParsedField<ParsedReturns> {
   if (raw === undefined) return { value: undefined };
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
+  if (typeof raw === 'object' && raw !== null && 'final' in raw)
+    return { error: RETURNS_FINAL_REMOVED };
+  const parsed =
+    typeof raw === 'string'
+      ? returnsObjectSchema.safeParse({ node: raw })
+      : returnsObjectSchema.safeParse(raw);
+  if (!parsed.success) {
     getLog().debug({ filename, value: raw }, 'invalid_workflow_returns_value_rejected');
     return {
-      error:
-        "Invalid 'returns': expected the non-empty id of a top-level node whose output is this workflow's result",
+      error: `Invalid 'returns': expected the non-empty id of a top-level node whose output is this workflow's result, or { node: <id>, outcome?: <field>, asks?: <field>, options?: [{ id, does, cost }], waits?: <field>, ends?: [<outcome>], summary?: <field> } (${z.prettifyError(parsed.error)})`,
     };
   }
-  const returns = raw.trim();
-  if (!dagNodes.some(n => n.id === returns)) {
+  const { node, outcome, asks, options, waits, ends, summary } = parsed.data;
+  if (!dagNodes.some(n => n.id === node)) {
     return {
-      error: `Workflow declares returns: '${returns}' but no top-level node has that id`,
+      error: `Workflow declares returns: '${node}' but no top-level node has that id`,
     };
   }
-  return { value: returns };
+  const result = {
+    ...(outcome === undefined ? {} : { outcome }),
+    ...(asks === undefined ? {} : { asks }),
+    ...(options === undefined ? {} : { options }),
+    ...(waits === undefined ? {} : { waits }),
+    ...(ends === undefined ? {} : { ends }),
+    ...(summary === undefined ? {} : { summary }),
+  };
+  return { value: { node, result: Object.keys(result).length === 0 ? undefined : result } };
 }
 
 /**
- * Authored run outcome (#2618). Unlike cosmetic or provider-default fields,
- * a malformed selector cannot be dropped: doing so would silently turn a
- * declared verdict into outcome=null. The node-schema relationship is
- * validated on the assembled workflow (and again after include
- * expansion when `returns:` names an include alias).
+ * Parse optional `display:`, the workflow's words for a person, field by field. Words never
+ * stop a run, so nothing here refuses the workflow: an unknown key is ignored, a malformed
+ * field is dropped, and a malformed or missing `label` drops the block, each with a warning
+ * naming it, as `pack-document.ts` drops a bad group. Each field stays strict inside, so a
+ * misspelt nested key is named rather than silently showing no words. What the kept fields
+ * name is checked against the workflow by `withoutDisplayProblems` (`display-contract.ts`).
  */
-export function parseOutcomeField(raw: unknown, filename: string): ParsedField<string> {
+export function parseDisplay(
+  raw: unknown,
+  workflowName: string,
+  warnings: string[]
+): WorkflowDisplay | undefined {
+  if (raw === undefined) return undefined;
+  const warn = (message: string): void => {
+    warnings.push(`Workflow '${workflowName}': ${message}`);
+  };
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    warn("'display' is not an object of words, so it is ignored");
+    return undefined;
+  }
+  const shape = workflowDisplaySchema.shape;
+  const kept: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (!Object.hasOwn(shape, key)) {
+      warn(
+        key === 'answers'
+          ? "display.answers is no longer read and is ignored: an ask option's words are its 'label' in returns.options"
+          : `unknown display key '${key}' is ignored`
+      );
+      continue;
+    }
+    const parsed = shape[key as keyof typeof shape].safeParse(value);
+    if (parsed.success) {
+      kept[key] = parsed.data;
+      continue;
+    }
+    const why = z.prettifyError(parsed.error);
+    if (key === 'label') {
+      warn(`display.label is invalid, so the whole display block is ignored (${why})`);
+      return undefined;
+    }
+    warn(`display.${key} is invalid and ignored (${why})`);
+  }
+  const display = workflowDisplaySchema.safeParse(kept);
+  if (!display.success) {
+    warn(
+      `display has no label, so the whole display block is ignored (${z.prettifyError(display.error)})`
+    );
+    return undefined;
+  }
+  return display.data;
+}
+
+/** `resource: build` or `resource: { name: build, capacity: 3 }`, as one shape. */
+export function parseWorkflowResource(raw: unknown): ParsedField<WorkflowResource> {
   if (raw === undefined) return { value: undefined };
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
-    getLog().debug({ filename, value: raw }, 'invalid_workflow_outcome_field_value_rejected');
+  const parsed =
+    typeof raw === 'string'
+      ? resourceNameSchema.transform(name => ({ name })).safeParse(raw)
+      : workflowResourceSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    const at = issue?.path.length ? ` (${issue.path.join('.')})` : '';
     return {
-      error:
-        "Invalid 'outcome_field': expected a non-empty required boolean property name relative to 'returns'",
+      error: `Invalid 'resource'${at}: ${issue?.message ?? 'expected a resource name or { name, capacity }'}`,
     };
   }
-  return { value: raw.trim() };
+  return { value: parsed.data };
 }
 
 /**

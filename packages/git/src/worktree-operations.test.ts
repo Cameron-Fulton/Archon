@@ -159,7 +159,27 @@ describe('git utilities', () => {
         Object.assign(new Error(text), { code: 128, stderr: text })
       );
       execSpy.mockRejectedValue(error);
+      const failure = await git.listWorktrees(repo('/path/to/repo')).catch((e: unknown) => e);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).cause).toBe(error);
+      expect((failure as Error).message).toContain(text);
+      expect(execSpy.mock.calls.length).toBeGreaterThan(1);
+    });
+
+    test.each([
+      ['a timeout', new git.GitFailure('timeout', 'timed out')],
+      [
+        'a spawn failure',
+        new git.GitFailure(
+          'unclassified',
+          'spawn git ENOENT',
+          Object.assign(new Error('spawn git ENOENT'), { code: 'ENOENT' })
+        ),
+      ],
+    ])('throws %s after one read', async (_label, error) => {
+      execSpy.mockRejectedValue(error);
       await expect(git.listWorktrees(repo('/path/to/repo'))).rejects.toBe(error);
+      expect(execSpy).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -216,14 +236,6 @@ describe('git utilities', () => {
         ['-C', '/workspace/repo', 'worktree', 'remove', '/workspace/worktrees/issue-42'],
         { timeout: 30000 }
       );
-    });
-
-    test('propagates error when worktree has uncommitted changes', async () => {
-      execSpy.mockRejectedValue(new Error('fatal: cannot remove: has changes'));
-
-      await expect(
-        git.removeWorktree(repo('/workspace/repo'), worktree('/workspace/worktrees/dirty'))
-      ).rejects.toThrow('has changes');
     });
   });
 

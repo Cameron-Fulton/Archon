@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { makeTestWorkflow } from './test-utils';
 import { expandWorkflowIncludes } from './include-expander';
 import { dryRunWorkflow, useDryRunFiles } from './dry-run-test-utils';
+import { commandBodies } from './test-utils';
 
 const { temporaryDirectory, commandFiles } = useDryRunFiles();
 
@@ -215,7 +216,7 @@ describe('dryRunWorkflow — declared inputs (#2610)', () => {
         ['deliver', deliver],
         ['fix', fix],
       ]),
-      new Map([['loop-impl', 'Work on $INPUTS.work']])
+      commandBodies([['loop-impl', 'Work on $INPUTS.work']])
     );
     expect(errors).toHaveLength(0);
 
@@ -250,7 +251,7 @@ describe('dryRunWorkflow — declared inputs (#2610)', () => {
     });
     expect(defaultOnly.trace[0]).toMatchObject({
       state: 'skipped',
-      reason: 'when_condition_false',
+      reason: 'when_condition',
     });
   });
 
@@ -552,7 +553,7 @@ describe('dryRunWorkflow — node-local with: bindings (#2637)', () => {
         ['deliver', deliver],
         ['ship', ship],
       ]),
-      new Map([['sync-pr-body', 'Update PR $INPUTS.number']])
+      commandBodies([['sync-pr-body', 'Update PR $INPUTS.number']])
     );
     expect(errors).toHaveLength(0);
 

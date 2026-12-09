@@ -27,15 +27,54 @@ export type { SuspendReason } from './node-state';
 // WorkflowRun
 // ---------------------------------------------------------------------------
 
-export const workflowRunOriginSchema = z
-  .object({
-    conversationId: z.string().optional(),
-    parentConversationId: z.string().optional(),
-    userId: z.string().optional(),
-  })
-  .strict();
+export const workflowRunOriginSchema = z.object({
+  conversationId: z.string().optional(),
+  parentConversationId: z.string().optional(),
+  userId: z.string().optional(),
+});
 
 export type WorkflowRunOrigin = z.infer<typeof workflowRunOriginSchema>;
+
+export const ITEM_KEY_MAX_LENGTH = 200;
+/** An item's key within its project. The engine gives it no meaning and never parses it. */
+export const itemKeySchema = z.string().min(1).max(ITEM_KEY_MAX_LENGTH);
+
+export const ITEM_TITLE_MAX_LENGTH = 300;
+/**
+ * What an item is called, for a reader. Whoever knows it sets it (`archon workflow title`)
+ * and setting it again replaces it; the engine gives it no meaning and never derives it
+ * from the key or any other text.
+ */
+export const itemTitleSchema = z
+  .string()
+  .trim()
+  .min(1, 'A title needs text')
+  .max(ITEM_TITLE_MAX_LENGTH, `A title is at most ${String(ITEM_TITLE_MAX_LENGTH)} characters`);
+
+/**
+ * The durable thing runs are about: a key within a project (`ProjectRef.key`), and its
+ * title. Every read from the store carries `title`, null until one is set; it is optional
+ * so an item serialized before titles existed still reads.
+ */
+export const workflowItemSchema = z.object({
+  id: z.string(),
+  projectKey: z.string(),
+  key: itemKeySchema,
+  title: z.string().nullish(),
+});
+export type WorkflowItem = z.infer<typeof workflowItemSchema>;
+
+/** Refuse a key the store cannot hold, in words the operator who named it can act on. */
+export function assertItemKey(key: string): void {
+  if (!itemKeySchema.safeParse(key).success)
+    throw new Error(`An item key must be 1 to ${String(ITEM_KEY_MAX_LENGTH)} characters.`);
+}
+
+/**
+ * A continuation cannot stay on the continued run's item because it runs in another
+ * project. Chat and the API reach it as well as the CLI, so the message names no flag.
+ */
+export class ContinuedItemProjectError extends Error {}
 
 export const workflowRunSchema = z.object({
   origin: workflowRunOriginSchema.nullable(),
@@ -45,10 +84,22 @@ export const workflowRunSchema = z.object({
   parent_conversation_id: z.string().nullable(),
   codebase_id: z.string().nullable(),
   status: workflowRunStatusSchema,
+  /**
+   * The authored verdict of a workflow whose `returns.outcome` is a boolean. Kept for
+   * readers that predate `completed_outcome`; written at completion, as that is.
+   */
   outcome: workflowRunOutcomeSchema.nullable(),
+  /**
+   * The outcome this run completed with, from `returns.outcome`: an enum value as it is,
+   * a boolean as `succeeded` or `failed`. Written only in the write that completes the
+   * run, so a reader that sees one can rely on the run being over. Null for any run that
+   * did not complete, or whose workflow declares no outcome.
+   */
+  completed_outcome: z.string().nullable(),
   user_message: z.string(),
   metadata: z.record(z.string(), z.unknown()),
   started_at: z.date(),
+  active_phase_started_at: z.date().nullable(),
   completed_at: z.date().nullable(),
   last_activity_at: z.date().nullable(),
   working_path: z.string().nullable(),
@@ -88,9 +139,74 @@ export const workflowRunSchema = z.object({
    * started — which is different from a recorded `not_git` or `unavailable` observation.
    */
   checkout_baseline: checkoutObservationSchema.nullable(),
+  /**
+   * The item this run belongs to. Written once at creation and the only place a run's
+   * item is read from. Null for a run started with no item, and for a `workflow:`
+   * sub-run, which belongs to its item through `parent_run_id`.
+   */
+  item_id: z.string().nullable(),
+  /**
+   * When run-file retention removed this run's frozen workflow source, artifacts and log.
+   * The retention pass writes it once, when it claims the ended run's files for removal;
+   * the row and its events stay. Null means the files were never retired. A run with it
+   * set cannot be resumed or adopted: `runFilesRetiredMessage` says why.
+   */
+  files_retired_at: z.date().nullable(),
 });
 
 export type WorkflowRun = z.infer<typeof workflowRunSchema>;
+
+/**
+ * Why a run whose files retention retired cannot be resumed, recovered, adopted or have its
+ * source read; undefined for a run whose files were never retired. The one wording every
+ * refusal uses, so each names retention rather than a missing file. It says the files were
+ * retired, not that every one is gone: a removal that failed part way leaves some behind.
+ */
+export function runFilesRetiredMessage(
+  run: Pick<WorkflowRun, 'id' | 'files_retired_at'>
+): string | undefined {
+  // A record without the key was written before retention existed, so it was never retired.
+  if (run.files_retired_at == null) return undefined;
+  return (
+    `Run-file retention retired run ${run.id}'s workflow source snapshot, artifacts and log ` +
+    `on ${run.files_retired_at.toISOString()} (retention.days in the Archon config), so it ` +
+    'cannot be resumed and its source cannot be read.'
+  );
+}
+
+/**
+ * Why a run's record alone refuses a resume, in the order the resume route checks it:
+ * retention retired its files (`runFilesRetiredMessage`), or it has no checkout to continue
+ * in, as a run that failed before its checkout was prepared. Undefined when the record allows
+ * one. The resume route and attention's `resumable` both read it, so attention offers resume
+ * only where the route accepts the record; the route still checks status, owner and waits.
+ */
+export function recordedResumeRefusal(
+  run: Pick<WorkflowRun, 'files_retired_at' | 'working_path'>
+): 'files_retired' | 'no_checkout' | undefined {
+  if (run.files_retired_at != null) return 'files_retired';
+  return run.working_path ? undefined : 'no_checkout';
+}
+
+/** A refusal of a run whose files retention retired; the message is `runFilesRetiredMessage`. */
+export class RunFilesRetiredError extends Error {}
+
+/** Throw {@link RunFilesRetiredError} for a run whose files retention retired. */
+export function assertRunFilesNotRetired(run: Pick<WorkflowRun, 'id' | 'files_retired_at'>): void {
+  const retired = runFilesRetiredMessage(run);
+  if (retired) throw new RunFilesRetiredError(retired);
+}
+
+/**
+ * The outcome to show for a run. A run completed by a binary from before
+ * `completed_outcome` has only `outcome`; a run that did not complete shows none, though
+ * an older binary may have written `outcome` on it while it ran.
+ */
+export function displayedRunOutcome(
+  run: Pick<WorkflowRun, 'status' | 'outcome' | 'completed_outcome'>
+): string | null {
+  return run.completed_outcome ?? (run.status === 'completed' ? run.outcome : null);
+}
 
 // ---------------------------------------------------------------------------
 // ArtifactType

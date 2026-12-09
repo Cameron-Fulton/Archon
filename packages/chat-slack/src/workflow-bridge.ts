@@ -10,6 +10,7 @@ import {
   parseApprovalValue,
   buildClosedApprovalBlocks,
   buildStatusBlocks,
+  shownOutcome,
   type SlackApprovalAction,
   type NodeSnapshot,
   type NodeState,
@@ -34,7 +35,6 @@ interface RunState {
   startedAt: number;
   status: 'running' | 'paused';
   approvalDeliveryFailed?: boolean;
-  authoredOutcome?: RunSnapshot['authoredOutcome'];
   nodes: Map<string, NodeSnapshot>;
   pendingEdit?: ReturnType<typeof setTimeout>;
   approvals: Map<string, ApprovalMessage>;
@@ -42,9 +42,9 @@ interface RunState {
 
 const STATUS_UPDATE_DEBOUNCE_MS = 500;
 const RESUME_NOT_ACCEPTED_NOTE =
-  'recorded — resume was not accepted; check the run status and resume it manually if still paused';
+  'resume was not accepted; check the run status and resume it manually if still paused';
 const CAPACITY_WAIT_NOTE =
-  'recorded — waiting for capacity; the run stays paused in its place and Archon continues it when its resource frees';
+  'waiting for capacity; the run stays paused in its place and Archon continues it when its resource frees';
 
 export class SlackWorkflowBridge {
   private readonly runs = new Map<string, RunState>();
@@ -146,9 +146,10 @@ export class SlackWorkflowBridge {
     }
     await this.updateStatusMessage(state, {
       status: event.status,
-      authoredOutcome: event.authoredOutcome,
+      outcome: shownOutcome(event),
       totalCostUsd: event.totalCostUsd,
       failureReason: event.error,
+      failureKind: event.failureKind,
     });
     await closing;
     this.adapter.clearTriggeringMessage(state.conversationId);
@@ -163,7 +164,6 @@ export class SlackWorkflowBridge {
       return;
     }
     state.status = 'paused';
-    state.authoredOutcome = event.authoredOutcome;
     await this.updateStatusMessage(state);
 
     const { blocks, fallbackText } = buildApprovalBlocks({
@@ -226,7 +226,7 @@ export class SlackWorkflowBridge {
     nodeId: string,
     nodeName: string,
     state: NodeState,
-    extra: { durationMs?: number; error?: string } = {}
+    extra: { durationMs?: number; error?: string; failureKind?: string } = {}
   ): void {
     const run = this.runs.get(runId);
     if (!run) return;
@@ -239,6 +239,7 @@ export class SlackWorkflowBridge {
           ? (extra.durationMs ?? run.nodes.get(nodeId)?.durationMs)
           : extra.durationMs,
       error: extra.error,
+      failureKind: extra.failureKind,
     });
   }
 
@@ -260,7 +261,7 @@ export class SlackWorkflowBridge {
   private async updateStatusMessage(
     state: RunState,
     overlay: Partial<
-      Pick<RunSnapshot, 'status' | 'authoredOutcome' | 'totalCostUsd' | 'failureReason'>
+      Pick<RunSnapshot, 'status' | 'outcome' | 'totalCostUsd' | 'failureReason' | 'failureKind'>
     > = {}
   ): Promise<boolean> {
     if (!state.statusMessageTs) return false;
@@ -286,7 +287,6 @@ export class SlackWorkflowBridge {
       workflowName: state.workflowName,
       startedAt: state.startedAt,
       status: state.status,
-      authoredOutcome: state.authoredOutcome,
       approvalDeliveryFailed: state.approvalDeliveryFailed,
       nodes: [...state.nodes.values()],
     };
@@ -409,6 +409,10 @@ export class SlackWorkflowBridge {
         await this.postStoppedCancelNote(body, runId, result);
       } else if (result.kind === 'cooperative') {
         await this.postCooperativeCancelNote(body, runId, result);
+      } else if (result.kind === 'pending') {
+        let note = `Cancelled run \`${runId}\` while it was pending, before its workflow started.`;
+        for (const warning of result.cleanupWarnings ?? []) note += `\n:warning: ${warning}`;
+        await this.postActionNote(body, runId, note);
       }
     } catch (err) {
       logFailure('action.cancel', err);
@@ -522,8 +526,20 @@ function parseApprovalAction(action: ButtonAction): SlackApprovalAction | undefi
   return nodeId ? { runId, nodeId, decision } : undefined;
 }
 
-function notResumedNote(result: { waitingForCapacity?: true }): string {
-  return result.waitingForCapacity ? CAPACITY_WAIT_NOTE : RESUME_NOT_ACCEPTED_NOTE;
+/**
+ * Why the run did not continue. `recorded` is true when the action recorded an answer or a
+ * decision first; a plain resume records nothing.
+ */
+function notResumedNote(
+  result: Pick<Extract<RunActionResult, { resumed: boolean }>, 'waitingForCapacity' | 'refusal'>,
+  recorded: boolean
+): string {
+  const note = result.waitingForCapacity
+    ? CAPACITY_WAIT_NOTE
+    : result.refusal
+      ? `not resumed: ${result.refusal.message}`
+      : RESUME_NOT_ACCEPTED_NOTE;
+  return recorded ? `recorded — ${note}` : note;
 }
 
 function rejectionNote(result: Extract<RunActionResult, { kind: 'rejected' }>): string {
@@ -532,7 +548,7 @@ function rejectionNote(result: Extract<RunActionResult, { kind: 'rejected' }>): 
       result.maxAttemptsReached ? 'cancelled — max reject attempts reached' : 'cancelled',
       ...(result.cleanupWarnings ?? []).map(warning => `warning: ${warning}`),
     ].join(' — ');
-  if (!result.resumed) return notResumedNote(result);
+  if (!result.resumed) return notResumedNote(result, true);
   if (result.writeBack) return 'recorded — workflow resumed to discard the container changes';
   return result.newMode
     ? 'recorded — workflow resumed'
@@ -543,15 +559,17 @@ export function resolutionNote(result: RunActionResult): string | undefined {
   switch (result.kind) {
     case 'approved':
       return !result.resumed
-        ? notResumedNote(result)
+        ? notResumedNote(result, true)
         : result.type === 'interactive_loop'
           ? 'workflow resumed — finalizes if the gate paused after a completion condition was met, otherwise the loop runs another iteration'
           : 'workflow resumed';
     case 'rejected':
       return rejectionNote(result);
     case 'answered':
+      return result.resumed ? 'workflow resumed' : notResumedNote(result, true);
     case 'resumed':
-      return result.resumed ? 'workflow resumed' : notResumedNote(result);
+      return result.resumed ? 'workflow resumed' : notResumedNote(result, false);
+    case 'pending':
     case 'cooperative':
     case 'stopped':
       return undefined;

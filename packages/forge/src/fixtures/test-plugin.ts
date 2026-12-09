@@ -23,14 +23,18 @@ if (command === 'metadata') {
         forge: mode === 'github-origin' ? 'github' : 'test',
         hosts: ['forge.example'],
         capabilities:
-          mode === 'unsupported'
+          mode === 'unsupported' || mode === 'remedies'
             ? []
             : [
                 'resolve',
                 'checks.state',
                 ...(mode === 'normalized-resolve' ? ['repo.labels.list'] : []),
+                ...(mode === 'access' ? ['pr.view'] : []),
               ],
-        token_env: mode === 'token' ? ['TEST_FORGE_TOKEN'] : [],
+        token_env: mode === 'token' || mode === 'access' ? ['TEST_FORGE_TOKEN'] : [],
+        ...(mode === 'remedies'
+          ? { remedies: { unsupported_op: 'Run the fixture upgrade.' } }
+          : {}),
       })
     );
   process.exit(0);
@@ -49,6 +53,7 @@ if (mode === 'environment') {
   const child = spawn(process.execPath, [join(import.meta.dir, 'heartbeat-process.ts')], {
     stdio: 'ignore',
     detached: process.platform === 'win32',
+    windowsHide: true,
   });
   if (pidFileAt >= 0 && child.pid !== undefined)
     writeFileSync(args[pidFileAt + 1], String(child.pid));
@@ -63,7 +68,93 @@ if (mode === 'environment') {
     op: string;
     remote?: string;
     repo?: { host: string; path: string };
+    selector?: { repo: { host: string; path: string } };
+    ref?: { repo: { host: string; path: string }; number: number };
+    revision?: string;
   };
+  if (mode === 'checks') {
+    // A forge with repository a/b whose pull request N has head `head-N`: `checks.state`
+    // answers for the pull request and commit it was asked about.
+    const value =
+      input.op === 'resolve'
+        ? {
+            kind: 'resolved',
+            forge: 'test',
+            repo: { host: 'forge.example', path: 'a/b' },
+            plugin: { name, version: '1.0.0' },
+          }
+        : {
+            ref: input.ref,
+            revision: input.revision ?? `head-${String(input.ref?.number)}`,
+            units: [],
+            summary: {
+              state: 'none',
+              counts: { total: 0, green: 0, red: 0, pending: 0, gated: 0, unknown: 0 },
+            },
+            required: null,
+          };
+    process.stdout.write(
+      JSON.stringify({ operationId: input.operationId, ok: true, result: { op: input.op, value } })
+    );
+    process.exit(0);
+  }
+  if (mode === 'access') {
+    // A forge that accepts only the token `accepted`, and has no repository `missing/repo`.
+    // It answers the check's reads and nothing else.
+    const answer = (body: object) =>
+      process.stdout.write(JSON.stringify({ operationId: input.operationId, ...body }));
+    if (input.op === 'resolve') {
+      answer({
+        ok: true,
+        result: {
+          op: 'resolve',
+          value: {
+            kind: 'resolved',
+            forge: 'test',
+            repo: { host: 'forge.example', path: 'a/b' },
+            plugin: { name, version: '1.0.0' },
+          },
+        },
+      });
+      process.exit(0);
+    }
+    if (input.op !== 'pr.view') process.exit(9);
+    if (input.selector?.repo.path === 'missing/repo') {
+      answer({ ok: false, error: { kind: 'not_found', message: 'Not Found' } });
+      process.exit(1);
+    }
+    if (process.env.ARCHON_FORGE_TOKEN !== 'accepted') {
+      answer({ ok: false, error: { kind: 'authorization', message: 'Bad credentials' } });
+      process.exit(1);
+    }
+    answer({ ok: true, result: { op: 'pr.view', value: null } });
+    process.exit(0);
+  }
+  if (mode === 'credentialed-error') {
+    // A forge that resolves every remote and refuses every credentialed read with vendor text
+    // that also repeats the credential it was given.
+    const value = {
+      kind: 'resolved',
+      forge: 'test',
+      repo: { host: 'forge.example', path: 'a/b' },
+      plugin: { name, version: '1.0.0' },
+    };
+    process.stdout.write(
+      JSON.stringify(
+        input.op === 'resolve'
+          ? { operationId: input.operationId, ok: true, result: { op: 'resolve', value } }
+          : {
+              operationId: input.operationId,
+              ok: false,
+              error: {
+                kind: 'forge_error',
+                message: `vendor-text-sentinel, token ${process.env.ARCHON_FORGE_TOKEN ?? 'none'}`,
+              },
+            }
+      )
+    );
+    process.exit(input.op === 'resolve' ? 0 : 1);
+  }
   if (mode === 'normalized-resolve') {
     // Released GitHub resolvers use URL.host, which removes HTTPS's default port.
     const url = input.remote ? new URL(input.remote) : undefined;
@@ -95,6 +186,10 @@ if (mode === 'environment') {
       })
     );
     process.exit(1);
+  }
+  if (mode === 'remote-error') {
+    process.stderr.write(`cannot read ${input.remote}`);
+    process.exit(7);
   }
   if (mode === 'token-error') {
     process.stderr.write(`failed with ${process.env.ARCHON_FORGE_TOKEN}`);

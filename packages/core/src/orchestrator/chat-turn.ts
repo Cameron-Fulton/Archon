@@ -2,13 +2,13 @@
  * One direct-chat turn: send the prompt to the provider, stream or batch its reply, and
  * report its telemetry through `reportChatTurn`.
  */
-import { captureChatTurn } from '@archon/paths';
+import { captureChatTurn, type TelemetryUsageProperties } from '@archon/paths';
 import type { IPlatformAdapter, Conversation } from '../types';
 import type { ResultChunk, SendQueryOptions, TokenUsage } from '@archon/providers/types';
 import {
   addResultUsage,
   sessionPreview,
-  toolCallDisplayName,
+  type MessageChunk,
   type ResultUsageTotal,
 } from '@archon/provider-contract';
 import * as sessionDb from '../db/sessions';
@@ -20,7 +20,7 @@ import type { getAgentProvider } from '../services/provider-admission';
 import type { WorkflowCommandSurface } from '@archon/workflows/deps';
 import { getLog } from './agent-log';
 import * as messageDb from '../db/messages';
-import { filterToolIndicators, shiftReplyChunk, type ReplyChunk } from './batch-reply';
+import { joinReplyBlocks, shiftReplyChunk, type ReplyChunk } from './batch-reply';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -62,6 +62,8 @@ export interface ChatTurn {
   result?: TurnResult;
   /** A failed turn drops any launch queued during it. */
   failed: boolean;
+  /** The operator stopped the turn; it drops a queued launch as a failed one does. */
+  stopped: boolean;
 }
 
 /**
@@ -78,15 +80,19 @@ function resultFailureMessage(msg: ResultChunk, surface: WorkflowCommandSurface)
 
 export function reportChatTurn(
   turn: ChatTurn,
-  props: Omit<Parameters<typeof captureChatTurn>[0], 'costUsd' | 'tokensIn' | 'tokensOut'>
+  props: Omit<Parameters<typeof captureChatTurn>[0], keyof TelemetryUsageProperties>
 ): void {
   turn.reported = true;
   turn.failed = props.outcome === 'failed';
+  turn.stopped = props.outcome === 'cancelled';
   captureChatTurn({
     ...props,
     costUsd: turn.result?.cost,
     tokensIn: turn.result?.tokens?.input,
     tokensOut: turn.result?.tokens?.output,
+    cacheReadTokens: turn.result?.tokens?.cacheRead,
+    cacheWriteTokens: turn.result?.tokens?.cacheWrite,
+    cachePartialTokens: turn.result?.tokens?.cachePartial,
   });
 }
 
@@ -133,6 +139,16 @@ function turnChunks(input: ChatTurnInput): ReturnType<typeof withStaleResumeRetr
 }
 
 /**
+ * Stores the session a provider announces before its result, the moment it arrives, so a
+ * turn stopped or failed before any `result` still leaves the conversation resumable.
+ * A later `result` overrides it through `sessionIdAfterResult`; a stale-resume retry
+ * clears it before the fresh attempt announces its own.
+ */
+async function persistAnnouncedSession(input: ChatTurnInput, sessionId: string): Promise<void> {
+  await tryPersistSessionId(input.session.id, sessionId);
+}
+
+/**
  * The provider session id to persist after a `result` chunk. Any `error_during_execution`
  * result clears the stored id, so the next message starts fresh rather than resuming a
  * session that may be broken. A stale resume the provider confirmed never reaches here:
@@ -158,7 +174,55 @@ async function sessionIdAfterResult(
     return undefined;
   }
   if (msg.sessionId) return msg.sessionId;
+  // A result without an id leaves the stored one, including a session announced earlier.
   return current;
+}
+
+/**
+ * Whether the operator stopped this turn. Read from the signal the orchestrator owns,
+ * never from the provider's error text: every provider ends an aborted query by throwing,
+ * and the wording of that throw is not a contract.
+ */
+function turnStopped(input: ChatTurnInput): boolean {
+  return input.requestOptions.abortSignal?.aborted === true;
+}
+
+function resultFailed(msg: ResultChunk): boolean {
+  // Defense-in-depth: errorSubtype === 'success' is the Claude SDK's marker
+  // for a clean stop_sequence termination (the SDK sets is_error: true
+  // alongside subtype: 'success' to encode "non-default termination, not a
+  // failure"). The Claude provider already filters this; the guard here
+  // defends against a third-party IAgentProvider that forwards the SDK
+  // pair raw — without it, direct chat would surface a spurious error to
+  // the user and drop the actual conversation output.
+  return msg.failure !== undefined || (msg.isError === true && msg.errorSubtype !== 'success');
+}
+
+/**
+ * The provider stream for a turn the operator may stop. After a stop, a provider may end
+ * the stream by throwing, by reporting a failure result, or by simply ending it (Claude
+ * does when nothing was streamed yet); each counts as a stopped reply, not a failure.
+ * A successful result does not end the reply early: Claude reports one and keeps the turn
+ * open while background tasks run, so a stop at any point before the stream ends stopped
+ * the reply. A throw without a stop still fails the turn.
+ */
+function stoppableChunks(input: ChatTurnInput): {
+  chunks: AsyncGenerator<MessageChunk>;
+  stopped: () => boolean;
+} {
+  let stopped = false;
+  async function* chunks(): AsyncGenerator<MessageChunk> {
+    try {
+      for await (const msg of turnChunks(input)) {
+        if (msg.type === 'result' && resultFailed(msg) && turnStopped(input)) break;
+        yield msg;
+      }
+    } catch (error) {
+      if (!turnStopped(input)) throw error;
+    }
+    stopped = turnStopped(input);
+  }
+  return { chunks: chunks(), stopped: () => stopped };
 }
 
 /**
@@ -170,15 +234,7 @@ async function reportFailedResult(
   msg: ResultChunk,
   newSessionId: string | undefined
 ): Promise<boolean> {
-  // Defense-in-depth: errorSubtype === 'success' is the Claude SDK's marker
-  // for a clean stop_sequence termination (the SDK sets is_error: true
-  // alongside subtype: 'success' to encode "non-default termination, not a
-  // failure"). The Claude provider already filters this; the guard here
-  // defends against a third-party IAgentProvider that forwards the SDK
-  // pair raw — without it, direct chat would surface a spurious error to
-  // the user and drop the actual conversation output.
-  const failed = msg.failure !== undefined || (msg.isError && msg.errorSubtype !== 'success');
-  if (!failed) return false;
+  if (!resultFailed(msg)) return false;
   const { turn, platform, conversationId, aiClient, session, requestOptions } = input;
   getLog().warn(
     {
@@ -205,9 +261,8 @@ async function reportFailedResult(
   return true;
 }
 
-/** Persist the reply, send the result footer and report the completed turn. */
-async function completeChatTurn(input: ChatTurnInput, text: string): Promise<void> {
-  const { turn, platform, conversationId, conversation, aiClient, requestOptions } = input;
+function persistReply(input: ChatTurnInput, text: string): void {
+  const { platform, conversationId, conversation } = input;
   // Adapter-owned storage must not get a second copy of the assistant reply (#1182).
   if (platform.capabilities.messagePersistence === 'core' && text) {
     messageDb.addMessage(conversation.id, 'assistant', text).catch((e: unknown) => {
@@ -218,6 +273,12 @@ async function completeChatTurn(input: ChatTurnInput, text: string): Promise<voi
       );
     });
   }
+}
+
+/** Persist the reply, send the result footer and report the completed turn. */
+async function completeChatTurn(input: ChatTurnInput, text: string): Promise<void> {
+  const { turn, platform, conversationId, aiClient, requestOptions } = input;
+  persistReply(input, text);
   await maybeSendResultFooter(platform, conversationId, turn.result);
   reportChatTurn(turn, {
     platform: platform.getPlatformType(),
@@ -227,6 +288,30 @@ async function completeChatTurn(input: ChatTurnInput, text: string): Promise<voi
     // pre-AI setup, i.e. "time the user waited", not pure model latency.
     durationMs: Date.now() - turn.startedAt,
     outcome: 'completed',
+  });
+}
+
+/**
+ * End a turn the operator stopped: keep the partial reply, which the caller has already
+ * sent, and mark where it was cut off. The marker is a message of its own so it persists
+ * and renders on every adapter, also when nothing was streamed yet. The stored session
+ * is kept, so the next message resumes the same context.
+ */
+async function finishStoppedTurn(input: ChatTurnInput, partialText: string): Promise<void> {
+  const { turn, platform, conversationId, aiClient, requestOptions } = input;
+  getLog().info({ conversationId }, 'chat_turn_stopped');
+  persistReply(input, partialText);
+  await platform.sendMessage(conversationId, 'Response stopped.', {
+    category: 'chat_interrupted',
+    segment: 'new',
+  });
+  await maybeSendResultFooter(platform, conversationId, turn.result);
+  reportChatTurn(turn, {
+    platform: platform.getPlatformType(),
+    provider: aiClient.getType(),
+    model: requestOptions.model,
+    durationMs: Date.now() - turn.startedAt,
+    outcome: 'cancelled',
   });
 }
 
@@ -248,13 +333,28 @@ async function reportUnansweredToolFailure(input: ChatTurnInput): Promise<void> 
 
 // ─── Streaming Mode ─────────────────────────────────────────────────────────
 
+/**
+ * Whether a tool update leaves the turn unanswered. A refusal for a call this turn never
+ * started is an observation, not a failure: the provider declined a background command
+ * after the answer, and the answer still stands.
+ */
+function updateFailsTheTurn(
+  update: Extract<MessageChunk, { type: 'tool_call_update' }>,
+  startedToolCalls: ReadonlySet<string>
+): boolean {
+  if (update.refused === true && !startedToolCalls.has(update.toolCallId)) return false;
+  return update.status === 'failed' || update.status === 'cancelled';
+}
+
 async function streamReply(input: ChatTurnInput) {
   const { turn, platform, conversationId } = input;
   const allMessages: string[] = [];
   let newSessionId: string | undefined;
   let toolFailed = false;
+  const startedToolCalls = new Set<string>();
+  const stream = stoppableChunks(input);
 
-  for await (const msg of turnChunks(input)) {
+  for await (const msg of stream.chunks) {
     switch (msg.type) {
       case 'agent_message_chunk':
         if (msg.text.trim()) toolFailed = false;
@@ -262,7 +362,8 @@ async function streamReply(input: ChatTurnInput) {
         await platform.sendMessage(conversationId, msg.text);
         break;
       case 'tool_call': {
-        const toolMessage = formatToolCall(toolCallDisplayName(msg), msg.rawInput);
+        startedToolCalls.add(msg.toolCallId);
+        const toolMessage = formatToolCall(msg.name, msg.rawInput, msg.title);
         await platform.sendMessage(conversationId, toolMessage, {
           category: 'tool_call_formatted',
         });
@@ -270,7 +371,7 @@ async function streamReply(input: ChatTurnInput) {
         break;
       }
       case 'tool_call_update': {
-        toolFailed ||= msg.status === 'failed' || msg.status === 'cancelled';
+        toolFailed ||= updateFailsTheTurn(msg, startedToolCalls);
         await platform.sendStructuredEvent?.(conversationId, msg);
         break;
       }
@@ -278,6 +379,9 @@ async function streamReply(input: ChatTurnInput) {
         await platform.sendMessage(conversationId, `⚠️ ${msg.message}`);
         break;
       }
+      case 'session':
+        await persistAnnouncedSession(input, msg.sessionId);
+        break;
       case 'result': {
         turn.result = {
           ...addResultUsage(turn.result ?? {}, msg),
@@ -290,21 +394,24 @@ async function streamReply(input: ChatTurnInput) {
       }
     }
   }
-  return { allMessages, newSessionId, toolFailed };
+  return { allMessages, newSessionId, toolFailed, stopped: stream.stopped() };
 }
 
 /**
- * Stream mode: send text chunks immediately for real-time UX (web, Telegram stream).
+ * Stream mode: send text chunks immediately for real-time UX (web, stream-mode chat plugins).
  */
 export async function handleStreamMode(input: ChatTurnInput): Promise<void> {
   const { session, conversationId } = input;
   const reply = await streamReply(input);
   if (reply === null) return;
-  const { allMessages, newSessionId, toolFailed } = reply;
+  const { allMessages, newSessionId, toolFailed, stopped } = reply;
 
   if (newSessionId) {
     await tryPersistSessionId(session.id, newSessionId);
   }
+
+  // The partial reply was already streamed. A tool the stop cancelled is not a failure.
+  if (stopped) return finishStoppedTurn(input, allMessages.join(''));
 
   if (toolFailed) return reportUnansweredToolFailure(input);
 
@@ -337,8 +444,10 @@ async function collectBatchChunks(input: ChatTurnInput) {
   let totalChunksTruncated = false;
   let newSessionId: string | undefined;
   let toolFailed = false;
+  const startedToolCalls = new Set<string>();
+  const stream = stoppableChunks(input);
 
-  for await (const msg of turnChunks(input)) {
+  for await (const msg of stream.chunks) {
     switch (msg.type) {
       case 'agent_message_chunk':
         if (msg.text.trim()) toolFailed = false;
@@ -348,17 +457,21 @@ async function collectBatchChunks(input: ChatTurnInput) {
         break;
       case 'tool_call':
         {
-          const toolMessage = formatToolCall(toolCallDisplayName(msg), msg.rawInput);
+          startedToolCalls.add(msg.toolCallId);
+          const toolMessage = formatToolCall(msg.name, msg.rawInput, msg.title);
           allChunks.push({ type: 'tool', content: toolMessage });
           getLog().debug({ toolName: msg.name }, 'tool_call');
         }
         break;
       case 'tool_call_update':
-        toolFailed ||= msg.status === 'failed' || msg.status === 'cancelled';
+        toolFailed ||= updateFailsTheTurn(msg, startedToolCalls);
         break;
       case 'warning':
         // A warning surfaces as it arrives, not batched into the reply.
         await platform.sendMessage(conversationId, `⚠️ ${msg.message}`);
+        break;
+      case 'session':
+        await persistAnnouncedSession(input, msg.sessionId);
         break;
       case 'result':
         turn.result = {
@@ -382,12 +495,13 @@ async function collectBatchChunks(input: ChatTurnInput) {
     totalChunksTruncated,
     newSessionId,
     toolFailed,
+    stopped: stream.stopped(),
   };
 }
 
 /**
- * Batch mode: accumulate chunks and filter tool indicators, falling back to the originals.
- * Used by Slack, GitHub, Discord (batch), and CLI.
+ * Batch mode: accumulate the message chunks and send them as one reply.
+ * Used by Slack, GitHub, batch-mode chat plugins, and CLI.
  */
 export async function handleBatchMode(input: ChatTurnInput): Promise<void> {
   const batch = await collectBatchChunks(input);
@@ -399,6 +513,7 @@ export async function handleBatchMode(input: ChatTurnInput): Promise<void> {
     totalChunksTruncated,
     newSessionId,
     toolFailed,
+    stopped,
   } = batch;
   const { platform, conversationId, session } = input;
   if (newSessionId) {
@@ -422,8 +537,13 @@ export async function handleBatchMode(input: ChatTurnInput): Promise<void> {
     'batch_mode_chunks_received'
   );
 
-  // Filter tool indicators and build final message
-  const finalMessage = filterToolIndicators(assistantMessages);
+  // Tool calls never reach assistantMessages: they arrive as their own events.
+  const finalMessage = joinReplyBlocks(assistantMessages);
+
+  if (stopped) {
+    if (finalMessage) await platform.sendMessage(conversationId, finalMessage);
+    return finishStoppedTurn(input, finalMessage);
+  }
 
   if (toolFailed) return reportUnansweredToolFailure(input);
 

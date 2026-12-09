@@ -1,9 +1,11 @@
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
+import {
+  ARCHON_SKILL_NAME as CURRENT_SKILL_ROOT,
+  RETIRED_ARCHON_SKILL_NAMES as RETIRED_SKILL_ROOTS,
+} from '@archon/plugin-manifest';
+import { projectSkillSearchRoots } from '@archon/paths/skills';
 import type { CheckResult } from './doctor-check';
-
-const RETIRED_SKILL_ROOTS = ['archon', 'manage-run'] as const;
-const CURRENT_SKILL_ROOT = 'archon-cli';
 
 type LoadBundledSkillFiles = () => Promise<Record<string, string>>;
 
@@ -65,10 +67,7 @@ export async function checkArchonSkill(
   loadFiles: LoadBundledSkillFiles = loadBundledSkillFiles
 ): Promise<CheckResult> {
   const label = 'Archon skill';
-  const { retired, installedRoots, missingRoots } = scanSkillRoots([
-    join(cwd, '.claude', 'skills'),
-    join(cwd, '.agents', 'skills'),
-  ]);
+  const { retired, installedRoots, missingRoots } = scanSkillRoots(projectSkillSearchRoots(cwd));
 
   if (retired.length > 0) {
     return {

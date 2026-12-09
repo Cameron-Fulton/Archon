@@ -1,16 +1,22 @@
-/** Side-effect-free workflow DAG simulation with caller-supplied node outputs. */
+/** Workflow DAG simulation with caller-supplied outputs and opt-in trusted code execution. */
+import { formatSkipCause } from './skip-cause';
 import { createLogger, getArchonTempPath } from '@archon/paths';
+import { isRecord } from '@archon/paths/record';
 import { validateStructuredOutput } from './structured-output';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readComposedBindings } from './compiled-command';
-import { parseWholeExecutionCheckoutRef } from './output-ref';
+import { declaredOutcome, outcomeFromValue } from './completed-outcome';
+import { parseWholeExecutionCheckoutRef, type JsonValue } from './output-ref';
 import { resolveWorkflowModelScope, assistantModelDefaults } from './node-model-resolution';
 import type { ResolvedAiProfile } from './model-validation';
 import type { WorkflowConfig } from './deps';
 import { liveSourceRoots, type WorkflowSourceRoots } from './workflow-source';
 import { resolveRunStartInputs, type RunStartInputs } from './pack-settings';
+import { unsuppliedItemInputs } from './run-result';
+import { runRepositorySource } from './run-forge-access';
+import { runWithRunRepository } from './workflow-variables';
 import {
   isExecNode,
   isAgentNode,
@@ -18,11 +24,21 @@ import {
   type DagNode,
   type NodeOutput,
   type ResolvedWorkflow,
-  type WorkflowRunOutcome,
+  type RunCompletedOutcome,
 } from './schemas';
-import type { DryRunContext } from './dry-run/context';
-import { dryRunResultSchema, type DryRunResult, type DryRunResolution } from './dry-run/schemas';
-import { isRecord, type DryRunStubs } from './dry-run/stubs';
+import { firstOperationalFailure, type DryRunContext } from './dry-run/context';
+import {
+  dryRunResultSchema,
+  type DryRunResult,
+  type DryRunResolution,
+  type DryRunTraceEntry,
+} from './dry-run/schemas';
+import {
+  assertDisjointStubs,
+  dryRunIterationStubsSchema,
+  type DryRunIterationStubs,
+  type DryRunStubs,
+} from './dry-run/stubs';
 import { simulateNodes } from './dry-run/simulate';
 
 export {
@@ -37,6 +53,8 @@ export {
   createDryRunStubScaffold,
   dryRunStubValueSchema,
   dryRunStubsSchema,
+  dryRunIterationStubsSchema,
+  type DryRunIterationStubs,
   loadDryRunStubs,
   writeDryRunStubScaffold,
   type DryRunStubValue,
@@ -73,15 +91,20 @@ function collectCheckoutProducers(
   return into;
 }
 
-function resolveDryRunAuthoredOutcome(
+/**
+ * The outcome the simulated run completes with, read as the completion write reads it.
+ * Null unless the simulation completed and the returns node's value is a stubbed or
+ * executed one that satisfies its schema: a placeholder output is not an outcome.
+ */
+function resolveDryRunOutcome(
   workflow: ResolvedWorkflow,
   outputs: ReadonlyMap<string, NodeOutput>,
   consumedStubs: ReadonlySet<string>,
   execCode: boolean
-): WorkflowRunOutcome | null {
-  const field = workflow.outcome_field;
+): RunCompletedOutcome | null {
+  const declared = declaredOutcome(workflow);
   const returns = workflow.returns;
-  if (field === undefined || returns === undefined) return null;
+  if (declared === undefined || returns === undefined) return null;
 
   const selectedNode = workflow.nodes.find(node => node.id === returns);
   if (
@@ -100,10 +123,10 @@ function resolveDryRunAuthoredOutcome(
   ) {
     return null;
   }
-  if (!isRecord(structured) || !Object.hasOwn(structured, field)) return null;
+  if (!isRecord(structured) || !Object.hasOwn(structured, declared.field)) return null;
 
-  const verdict = structured[field];
-  return typeof verdict === 'boolean' ? (verdict ? 'succeeded' : 'failed') : null;
+  const outcome = outcomeFromValue(declared.form, structured[declared.field]);
+  return 'invalid' in outcome ? null : outcome;
 }
 
 interface DryRunOptions {
@@ -111,15 +134,18 @@ interface DryRunOptions {
   userMessage: string;
   cwd: string;
   stubs?: DryRunStubs;
+  iterationStubs?: DryRunIterationStubs;
   /**
    * Caller-SUPPLIED input values, already validated against the workflow's declared
    * `inputs:` and pack settings at the invocation gate (`resolveTopLevelInputs`) — the
    * same contract a real run enforces before any cost. Pack settings and declared
    * defaults are layered under them here, by the function a real run starts with
    * (`resolveRunStartInputs`), so the effective `$INPUTS` map cannot diverge between
-   * simulation and execution (#2610).
+   * simulation and execution (#2610). A dry run has no item to read from, so an unsupplied
+   * `result_of` input previews as `null` and an unsupplied `history_of` input as `[]`: the
+   * values an item with no such run gives.
    */
-  inputs?: Record<string, string>;
+  inputs?: Record<string, JsonValue>;
   /**
    * Where exec-code nodes execute. Undefined means `cwd` — the direct
    * `--dry-run --exec-code` path. `workflow test` supplies an isolated scratch
@@ -162,9 +188,14 @@ function createDryRunContext(
     execWorkspace: options.execWorkspace ?? options.cwd,
     sourceRoots: options.sourceRoots ?? liveSourceRoots(options.cwd),
     stubs: options.stubs ?? {},
+    iterationStubs: options.iterationStubs ?? {},
     checkoutProducers: collectCheckoutProducers(options.workflow.nodes),
     ...(inputs ? { inputs } : {}),
     loopBodyScopes: [],
+    loopGroupPath: [],
+    typedOutputs: [],
+    nodeOutcomes: [],
+    generatedOutputs: new WeakSet(),
     artifactsDir: join(tempRoot, 'artifacts'),
     stateDir: join(tempRoot, 'state'),
     logDir: join(tempRoot, 'logs'),
@@ -183,86 +214,173 @@ function createDryRunContext(
     ),
     assistantModels,
     ...(options.aiProfile ? { aiProfile: options.aiProfile } : {}),
+    sessionScope: {
+      nodes: options.workflow.nodes,
+      entry: new Map(),
+      handles: new Map(),
+      bodyCursors: undefined,
+    },
   };
 }
 
+export class DryRunProbeTreeSurvivedError extends Error {
+  constructor(tempRoot: string, workspace: string, cause: Error) {
+    super(
+      `Dry-run probe tree could not be stopped; retained scratch at '${tempRoot}' and execution checkout '${workspace}': ${cause.message}`,
+      { cause }
+    );
+    this.name = 'DryRunProbeTreeSurvivedError';
+  }
+}
+
 export async function dryRunWorkflow(options: DryRunOptions): Promise<DryRunResult> {
+  const iterationStubs = dryRunIterationStubsSchema.parse(options.iterationStubs ?? {});
+  assertDisjointStubs(options.stubs ?? {}, iterationStubs);
+  options = { ...options, iterationStubs };
   const tempRoot = join(getArchonTempPath(), `dry-run-${randomUUID()}`);
   // The same layering a real run fixes at its start: pack defaults, then declared
   // defaults, then the project's `.archon/packs/` file, then supplied values.
-  const ctx = createDryRunContext(
-    options,
-    tempRoot,
-    await resolveRunStartInputs(options.cwd, options.workflow, options.inputs)
-  );
+  const { inputs } = await resolveRunStartInputs(options.cwd, options.workflow, options.inputs);
+  const unread = unsuppliedItemInputs(options.workflow, inputs);
+  const ctx = createDryRunContext(options, tempRoot, {
+    inputs:
+      unread.size === 0
+        ? inputs
+        : {
+            ...Object.fromEntries(
+              [...unread].map(([name, spec]) => [name, spec.kind === 'history' ? [] : null])
+            ),
+            ...inputs,
+          },
+  });
   const outputs = new Map<string, NodeOutput>();
   try {
-    await simulateNodes(options.workflow.plan, outputs, ctx);
+    // A simulation belongs to no registered project, so only the inputs can name its
+    // repository; with neither, its scripts are told there is none.
+    const repository = JSON.stringify(runRepositorySource(options.workflow, ctx.inputs, null));
+    await runWithRunRepository(repository, () =>
+      simulateNodes(options.workflow.plan, outputs, ctx)
+    );
   } finally {
-    // Simulations are throwaway: whatever exec'd nodes wrote is discarded with the
-    // per-run root (`force: true` makes the nothing-executed case a no-op). A cleanup
-    // failure must not fail a finished simulation, so it is logged, not thrown.
-    await rm(tempRoot, { recursive: true, force: true }).catch((error: unknown) => {
-      getLog().warn(
-        { tempRoot, error: error instanceof Error ? error.message : String(error) },
-        'dry_run.temp_cleanup_failed'
-      );
-    });
+    await releaseSimulationScratch(ctx, tempRoot);
   }
 
   const summary = options.workflow.plan.sinks
     .map(nodeId => outputs.get(nodeId))
     .find(output => output?.state === 'completed' && output.output.trim())?.output;
-  const anyFailed = [...outputs.values()].some(output => output.state === 'failed');
-  const outcome =
-    ctx.halted === 'paused'
-      ? 'paused'
-      : ctx.halted === 'cancelled'
-        ? 'cancelled'
-        : anyFailed
-          ? 'failed'
-          : 'completed';
+  const outcome = simulationOutcome(ctx, outputs);
+  const completedOutcome =
+    outcome === 'completed'
+      ? resolveDryRunOutcome(options.workflow, outputs, ctx.consumedStubs, ctx.execCode)
+      : null;
   return dryRunResultSchema.parse({
     workflow: options.workflow.name,
     outcome,
-    authoredOutcome: resolveDryRunAuthoredOutcome(
-      options.workflow,
-      outputs,
-      ctx.consumedStubs,
-      ctx.execCode
-    ),
+    declaresOutcome: declaredOutcome(options.workflow) !== undefined,
+    authoredOutcome: completedOutcome?.kind === 'boolean' ? completedOutcome.value : null,
+    completedOutcome: completedOutcome?.value ?? null,
     trace: ctx.trace,
     missingStubs: [...ctx.missingStubs].sort(),
     toleratedMissingStubs: [...ctx.toleratedMissingStubs].sort(),
-    unusedStubs: Object.keys(ctx.stubs)
+    unusedStubs: [...new Set([...Object.keys(ctx.stubs), ...Object.keys(ctx.iterationStubs)])]
       .filter(id => !ctx.consumedStubs.has(id))
       .sort(),
     ...(summary ? { summary } : {}),
   });
 }
 
-export function formatDryRunTrace(result: DryRunResult): string {
-  const lines = [`Dry-run: ${result.workflow}`, ''];
-  for (const entry of result.trace) {
-    const suffix = entry.reason ? ` — ${entry.reason}` : '';
-    const iteration = entry.iteration ? ` [iteration ${String(entry.iteration)}]` : '';
-    lines.push(
-      `${entry.state.toUpperCase().padEnd(9)} ${entry.nodeId} (${entry.nodeType})${iteration}${suffix}`
+function simulationOutcome(
+  ctx: DryRunContext,
+  outputs: ReadonlyMap<string, NodeOutput>
+): DryRunResult['outcome'] {
+  // An operational failure fails the run even when a peer paused or cancelled it.
+  if (firstOperationalFailure(ctx.trace) !== undefined) return 'failed';
+  if (ctx.halted !== undefined) return ctx.halted;
+  return [...outputs.values()].some(output => output.state === 'failed') ? 'failed' : 'completed';
+}
+
+async function releaseSimulationScratch(ctx: DryRunContext, tempRoot: string): Promise<void> {
+  if (ctx.survivingProbeTree)
+    throw new DryRunProbeTreeSurvivedError(
+      tempRoot,
+      ctx.execWorkspace,
+      new Error(
+        ctx.trace
+          .filter(entry => entry.state === 'failed')
+          .map(entry => entry.reason)
+          .join('\n')
+      )
     );
-    if (entry.resolution) lines.push(...formatDryRunResolution(entry.resolution));
-    if (entry.resolvedText) lines.push(`  resolved: ${entry.resolvedText}`);
-    if (entry.output !== undefined) lines.push(`  output: ${entry.output}`);
-  }
+  // Cleanup I/O must not replace a finished simulation's verdict.
+  await rm(tempRoot, { recursive: true, force: true }).catch((error: unknown) => {
+    getLog().warn(
+      { tempRoot, error: error instanceof Error ? error.message : String(error) },
+      'dry_run.temp_cleanup_failed'
+    );
+  });
+}
+
+export function formatDryRunTrace(result: DryRunResult): string {
+  const lines = [
+    `Dry-run: ${result.workflow}`,
+    '',
+    ...result.trace.flatMap(formatDryRunTraceEntry),
+  ];
   lines.push(
     '',
     `Simulation outcome: ${result.outcome}`,
-    `Authored outcome: ${result.authoredOutcome ?? 'undeclared'}`
+    `Authored outcome: ${result.declaresOutcome ? (result.completedOutcome ?? 'none') : 'undeclared'}`
   );
   if (result.missingStubs.length > 0)
     lines.push(`Missing stubs: ${result.missingStubs.join(', ')}`);
   if (result.unusedStubs.length > 0) lines.push(`Unused stubs: ${result.unusedStubs.join(', ')}`);
   if (result.summary) lines.push(`Summary: ${result.summary}`);
   return lines.join('\n');
+}
+
+/** The part of a trace entry its first line renders: identity, status and reason. */
+export type DryRunTraceSummary = Pick<DryRunTraceEntry, 'nodeId' | 'nodeType' | 'state'> & {
+  readonly iteration?: number;
+  readonly reason?: string;
+};
+
+/**
+ * What a failed fixture publishes per node: identity, status and the engine's own reason,
+ * never resolved text, outputs or skip conditions, which can carry input values. A failed
+ * node's reason is its diagnostic, which the fixture reports in `nodeFailures`.
+ */
+export function summarizeTraceEntry(entry: DryRunTraceEntry): DryRunTraceSummary {
+  return {
+    nodeId: entry.nodeId,
+    nodeType: entry.nodeType,
+    state: entry.state,
+    ...(entry.iteration ? { iteration: entry.iteration } : {}),
+    ...(entry.state !== 'failed' && entry.reason ? { reason: entry.reason } : {}),
+  };
+}
+
+/** One trace entry's status line; `workflow test` prints these under a failed fixture. */
+export function formatDryRunTraceLine(entry: DryRunTraceSummary): string {
+  const suffix = entry.reason ? ` — ${entry.reason}` : '';
+  const iteration = entry.iteration ? ` [iteration ${String(entry.iteration)}]` : '';
+  return `${entry.state.toUpperCase().padEnd(9)} ${entry.nodeId} (${entry.nodeType})${iteration}${suffix}`;
+}
+
+function formatDryRunTraceEntry(entry: DryRunTraceEntry): string[] {
+  const reason =
+    entry.state === 'skipped' ? `${entry.reason} (${formatSkipCause(entry.cause)})` : entry.reason;
+  const lines = [formatDryRunTraceLine({ ...entry, reason })];
+  if (entry.state === 'skipped' && entry.diagnostic)
+    lines.push(`  diagnostic: ${entry.diagnostic}`);
+  if (entry.resolution) lines.push(...formatDryRunResolution(entry.resolution));
+  if (entry.session) {
+    const dropped = entry.session.dropped ? ` (dropped ${entry.session.dropped.join(', ')})` : '';
+    lines.push(`  session: continues ${entry.session.continues}${dropped}`);
+  }
+  if (entry.resolvedText) lines.push(`  resolved: ${entry.resolvedText}`);
+  if (entry.attentionAsk) lines.push(`  ask: ${JSON.stringify(entry.attentionAsk)}`);
+  if (entry.output !== undefined) lines.push(`  output: ${entry.output}`);
+  return lines;
 }
 
 function formatDryRunResolution(resolution: DryRunResolution): string[] {

@@ -37,6 +37,7 @@ const conforming: ProviderFailureCase = {
 const settlingTurn: ProviderTurnCase = {
   name: 'background work',
   run: turn(
+    { type: 'session', sessionId: 'session-1' },
     { type: 'result', sessionId: 'session-1' },
     { type: 'state_update', state: 'running' },
     { type: 'result', sessionId: 'session-1' },
@@ -344,6 +345,34 @@ describe('event vocabulary conformance', () => {
       'tool turn: rule 4, subtask t is still open at settled',
     ],
     [
+      'a session announced twice',
+      [
+        { type: 'session', sessionId: 'session-1' },
+        { type: 'session', sessionId: 'session-1' },
+        { type: 'result', sessionId: 'session-1' },
+        { type: 'settled' },
+      ],
+      'tool turn: rule 5, session is announced twice',
+    ],
+    [
+      'a session announced after a result',
+      [
+        { type: 'result', sessionId: 'session-1' },
+        { type: 'session', sessionId: 'session-1' },
+        { type: 'settled' },
+      ],
+      'tool turn: rule 5, session is announced after a result',
+    ],
+    [
+      'a result that names another session than the announced one',
+      [
+        { type: 'session', sessionId: 'session-1' },
+        { type: 'result', sessionId: 'session-2' },
+        { type: 'settled' },
+      ],
+      'tool turn: rule 5, a result names session session-2, not the announced session-1',
+    ],
+    [
       'a subtask that runs again after it completed',
       [
         { type: 'subtask', taskId: 't', status: 'started' },
@@ -368,6 +397,38 @@ describe('event vocabulary conformance', () => {
       { type: 'settled' }
     );
     expect(await checkEventVocabulary([{ name: 'tool turn', run: closed }])).toEqual([]);
+  });
+
+  test('a refused update closes a call the turn never started', async () => {
+    const declined = turn(
+      { type: 'result', sessionId: 'session-1' },
+      { type: 'tool_call_update', toolCallId: 'z', status: 'failed', refused: true },
+      { type: 'settled' }
+    );
+    expect(await checkEventVocabulary([{ name: 'tool turn', run: declined }])).toEqual([]);
+  });
+
+  test('a refusal-only call takes one update and no start afterwards', async () => {
+    const repeated = turn(
+      { type: 'tool_call_update', toolCallId: 'z', status: 'failed', refused: true },
+      { type: 'tool_call_update', toolCallId: 'z', status: 'failed', refused: true },
+      { type: 'result', sessionId: 'session-1' },
+      { type: 'settled' }
+    );
+    expect(await checkEventVocabulary([{ name: 'tool turn', run: repeated }])).toEqual([
+      expect.stringContaining('rule 2, tool call z is closed twice'),
+    ]);
+    const startedLater = turn(
+      { type: 'tool_call_update', toolCallId: 'z', status: 'failed', refused: true },
+      { type: 'tool_call', toolCallId: 'z', name: 'Bash' },
+      { type: 'tool_call_update', toolCallId: 'z', status: 'completed' },
+      { type: 'result', sessionId: 'session-1' },
+      { type: 'settled' }
+    );
+    expect(await checkEventVocabulary([{ name: 'tool turn', run: startedLater }])).toEqual([
+      expect.stringContaining('rule 2, tool call z is started after its refusal closed it'),
+      expect.stringContaining('rule 2, tool call z is closed twice'),
+    ]);
   });
 
   test('a call started after the first result may close before the next one', async () => {
@@ -708,6 +769,27 @@ describe('session fork conformance', () => {
         forkTurn: { ...forkTurn, run: turn({ type: 'result', ...result }, { type: 'settled' }) },
       })
     ).toEqual([violation]);
+  });
+
+  test('a fork whose session chunk names the source is a violation', async () => {
+    expect(
+      await runProviderConformance({
+        capabilities: forking,
+        failureCases: [conforming],
+        turns: [settlingTurn],
+        forkTurn: {
+          ...forkTurn,
+          run: turn(
+            { type: 'session', sessionId: 'session-1' },
+            { type: 'result', sessionId: 'fork-1', resumed: true },
+            { type: 'settled' }
+          ),
+        },
+      })
+    ).toEqual([
+      'fork turn: rule 5, a result names session fork-1, not the announced session-1',
+      'fork turn: the session chunk names the source session, not a fork',
+    ]);
   });
 
   test('a provider that declares sessionFork must supply a fork turn', async () => {

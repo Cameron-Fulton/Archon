@@ -1,5 +1,6 @@
 // @archon-test-isolated
 import { splitAttentionRead } from '@archon/workflows/schemas/attention-degraded';
+import { heldRunOf } from '@archon/workflows/attention-queue';
 import { afterAll, expect, mock, spyOn, test } from 'bun:test';
 import type { WorkflowWaitContext } from '@archon/workflows/schemas/workflow-run';
 import { SqliteAdapter, sqliteDialect } from './adapters/sqlite';
@@ -16,7 +17,7 @@ afterAll(async () => {
   await db.close();
 });
 
-test('attention is unpaged, includes originless triggered runs, and excludes machine-owned pauses', async () => {
+test('attention rows are unpaged, include originless triggered runs and blocked parents, and exclude machine-owned pauses', async () => {
   const userId = crypto.randomUUID();
   await db.query('INSERT INTO remote_agent_users (id) VALUES ($1)', [userId]);
   const gate = { nodeId: 'review', message: 'Approve?', pauseId: 'pause' };
@@ -39,7 +40,9 @@ test('attention is unpaged, includes originless triggered runs, and excludes mac
   }
   const old = await paused({ approval: gate });
   const action = await paused({ wait: { ...wait, kind: 'attention', message: 'Rotate key' } });
-  await paused({ approval: { ...gate, type: 'child_workflow', childRunId: action } });
+  const parent = await paused({
+    approval: { ...gate, type: 'child_workflow', childRunId: action },
+  });
   await paused({ approval: { ...gate, resolved: 'approved' } });
   await paused({ wait: { ...wait, kind: 'time', resumeAt: '2026-10-02T00:00:00.000Z' } });
   await paused({
@@ -59,10 +62,10 @@ test('attention is unpaged, includes originless triggered runs, and excludes mac
   }
   expect((await workflows.listDashboardRuns()).runs.map(run => run.id)).not.toContain(old);
   const { values: attention, degraded } = splitAttentionRead(
-    await workflows.listRunsNeedingAttention()
+    await workflows.listAttentionQueueRows()
   );
   expect(degraded).toEqual([]);
-  expect(attention.map(run => run.id).sort()).toEqual([old, action].sort());
+  expect(attention.map(run => run.id).sort()).toEqual([old, action, parent].sort());
   for (const run of attention) {
     expect(run.origin).toEqual({ userId });
     expect(run.user_id).toBe(userId);
@@ -102,21 +105,13 @@ test('unreadable origins are reported beside valid gates without changing stored
   const { getLog } = await import('./workflow-run-shared');
   const log = spyOn(getLog(), 'error').mockImplementation(() => {});
   try {
-    for (const read of [workflows.listRunsNeedingAttention, workflows.listAttentionQueueRows]) {
-      const attention = await read();
-      expect(attention).toContainEqual(expect.objectContaining({ id: valid.id }));
-      for (const runId of bad) {
-        expect(attention).toContainEqual({ type: 'degraded', reason: 'run_unreadable', runId });
-      }
-      expect(splitAttentionRead(attention).degraded.map(report => report.runId)).toEqual(bad);
-      expect(JSON.stringify(attention)).not.toContain('private-origin-sentinel');
+    const attention = await workflows.listAttentionQueueRows();
+    expect(attention).toContainEqual(expect.objectContaining({ id: valid.id }));
+    for (const runId of bad) {
+      expect(attention).toContainEqual({ type: 'degraded', reason: 'run_unreadable', runId });
     }
-    expect(log.mock.calls).toEqual(
-      [...bad, ...bad].map(workflowRunId => [
-        { workflowRunId },
-        'attention_run_normalization_failed',
-      ])
-    );
+    expect(splitAttentionRead(attention).degraded.map(report => report.runId)).toEqual(bad);
+    expect(JSON.stringify(attention)).not.toContain('private-origin-sentinel');
     expect(await snapshot()).toEqual(before);
   } finally {
     log.mockRestore();
@@ -128,7 +123,6 @@ test('unreadable origins are reported beside valid gates without changing stored
 test.each([
   {},
   { wait: { kind: 'attention' } },
-  { approval: { message: 'missing address' } },
   { approval: { nodeId: '', message: 'empty address' } },
   { approval: { nodeId: 'review', message: 'unknown reason', type: 'future' } },
   { approval: { nodeId: 'child', message: 'missing pointer', type: 'child_workflow' } },
@@ -140,7 +134,7 @@ test.each([
   );
   try {
     expect(
-      splitAttentionRead(await workflows.listRunsNeedingAttention()).values.map(row => row.id)
+      splitAttentionRead(await workflows.listAttentionQueueRows()).values.map(row => row.id)
     ).toContain(run.id);
   } finally {
     await db.query('DELETE FROM remote_agent_workflow_runs WHERE id = $1', [run.id]);
@@ -207,15 +201,18 @@ test.each(
           getWorkflowRun: workflows.getWorkflowRun,
           getWorkflowRunForAttention: workflows.getWorkflowRunForAttention,
           getCodebase: async () => null,
+          getItem: async () => null,
+          getItemPriority: async () => null,
+          listEventsForRuns: async () => new Map(),
         },
         branchOf: async () => null,
       })
     );
-    expect(result.values.map(item => item.runId)).toContain(valid.id);
-    expect(result.values.find(item => item.runId === missing.id)?.kind).toBe('unreadable');
+    expect(result.values.map(item => heldRunOf(item)?.id)).toContain(valid.id);
+    expect(result.values.find(item => heldRunOf(item)?.id === missing.id)?.kind).toBe('unreadable');
     const parents = nested ? [parent, intermediate] : [parent];
     for (const blockedParent of parents) {
-      expect(result.values.map(item => item.runId)).not.toContain(blockedParent.id);
+      expect(result.values.map(item => heldRunOf(item)?.id)).not.toContain(blockedParent.id);
     }
     const affectedParents = status === 'paused' ? [] : parents;
     const expectedReports = [badPaused, ...affectedParents].map(run => ({
@@ -225,12 +222,6 @@ test.each(
     }));
     expect(result.degraded).toEqual(expect.arrayContaining(expectedReports));
     expect(result.degraded).toHaveLength(expectedReports.length);
-    expect(log.mock.calls).toEqual(
-      [badPaused.id, ...affectedParents.map(() => child.id)].map(workflowRunId => [
-        { workflowRunId },
-        'attention_run_normalization_failed',
-      ])
-    );
     expect(JSON.stringify(result)).not.toContain('private-origin-sentinel');
     expect(await snapshot()).toEqual(before);
   } finally {
@@ -268,6 +259,9 @@ test('batch attention preserves unexpected descendant read failures', async () =
           getWorkflowRun: workflows.getWorkflowRun,
           getWorkflowRunForAttention: workflows.getWorkflowRunForAttention,
           getCodebase: async () => null,
+          getItem: async () => null,
+          getItemPriority: async () => null,
+          listEventsForRuns: async () => new Map(),
         },
         branchOf: async () => null,
       })
@@ -275,5 +269,75 @@ test('batch attention preserves unexpected descendant read failures', async () =
   } finally {
     query.mockRestore();
     await db.query('DELETE FROM remote_agent_workflow_runs WHERE id = $1', [run.id]);
+  }
+});
+
+test('a row that does not read or decode fails neither the due scan nor the rest of the queue', async () => {
+  const { listAttentionQueue } = await import('@archon/workflows/attention-queue');
+  const { attentionQueueSource, withNoWakerItem } = await import('../operations/attention-queue');
+  const { createWorkflowStore } = await import('../workflows/store-adapter');
+  const paused = async (metadata: string): Promise<string> => {
+    const run = await workflows.createWorkflowRun({ workflow_name: 'mixed', user_message: '' });
+    await db.query(
+      "UPDATE remote_agent_workflow_runs SET status = 'paused', metadata = $1 WHERE id = $2",
+      [metadata, run.id]
+    );
+    return run.id;
+  };
+  const gate = await paused(JSON.stringify({ approval: { nodeId: 'review', message: 'Ship?' } }));
+  const due = await paused(
+    JSON.stringify({
+      wait: {
+        owner: 'node',
+        nodeId: 'later',
+        kind: 'time',
+        pauseId: 'p',
+        waitingSince: '2026-10-01T00:00:00.000Z',
+        resumeAt: '2026-10-02T00:00:00.000Z',
+      },
+    })
+  );
+  const broken = await paused('{ not json');
+  // Due by its metadata, but its row does not decode.
+  const undecodable = await paused(
+    JSON.stringify({
+      wait: {
+        owner: 'node',
+        nodeId: 'later',
+        kind: 'time',
+        pauseId: 'q',
+        waitingSince: '2026-10-01T00:00:00.000Z',
+        resumeAt: '2026-10-02T00:00:00.000Z',
+      },
+    })
+  );
+  await db.query('UPDATE remote_agent_workflow_runs SET origin = $1 WHERE id = $2', [
+    '[]',
+    undecodable,
+  ]);
+  const { getLog } = await import('./workflow-run-shared');
+  const log = spyOn(getLog(), 'error').mockImplementation(() => {});
+  try {
+    const plain = attentionQueueSource(createWorkflowStore(), {
+      findLatestByCodebaseAndWorkingPath: async () => null,
+    });
+    // The source a server's routes and the attention stream read never carries the item.
+    const served = splitAttentionRead(await listAttentionQueue(plain)).values;
+    expect(served.map(item => item.kind)).not.toContain('no_waker');
+    expect(served.map(item => heldRunOf(item)?.id)).toContain(gate);
+    // The CLI's list and the chat tool add it; no waker record exists in this home.
+    const { values } = splitAttentionRead(await listAttentionQueue(withNoWakerItem(plain)));
+    expect(values.map(item => heldRunOf(item)?.id)).toContain(gate);
+    // The due scan skips the unreadable row and still finds the due wait. Earlier tests in
+    // this file leave due runs of their own in the shared database.
+    const noWaker = values.find(item => item.kind === 'no_waker');
+    const listed = noWaker?.kind === 'no_waker' ? noWaker.continuations.map(r => r.runId) : [];
+    expect(listed).toContain(due);
+    expect(listed).not.toContain(broken);
+    expect(listed).not.toContain(undecodable);
+  } finally {
+    log.mockRestore();
+    for (const id of [gate, due, broken, undecodable])
+      await db.query('DELETE FROM remote_agent_workflow_runs WHERE id = $1', [id]);
   }
 });

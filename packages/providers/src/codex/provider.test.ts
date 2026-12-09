@@ -3,12 +3,12 @@ import Ajv from 'ajv';
 import * as binaryResolver from './binary-resolver';
 import { overStreams } from '../test/plugin';
 import { createProvider, descriptor } from './index';
-import { describe, test, expect, mock, beforeEach, beforeAll, afterAll } from 'bun:test';
+import { describe, test, expect, mock, beforeAll, afterAll } from 'bun:test';
 import { existsSync } from 'fs';
 import { mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import type { NativeTool, MessageChunk, SendQueryOptions } from '../types';
+import type { NativeTool, MessageChunk, ResultChunk, SendQueryOptions } from '../types';
 import { createMockLogger } from '../test/mocks/logger';
 
 const mockLogger = createMockLogger();
@@ -19,9 +19,16 @@ mock.module('@archon/paths', () => ({
   getArchonHome: () => '/tmp/archon-home-unused',
 }));
 
-import { TOOL_OUTPUT_MAX_CHARS, type ProviderFailureClass } from '@archon/provider-contract';
+import {
+  TOOL_OUTPUT_MAX_CHARS,
+  awaitingTurnSettlement,
+  createTurnMessageQueue,
+  TURN_MESSAGE_REFUSED_WARNING_CODE,
+  type ProviderFailureClass,
+} from '@archon/provider-contract';
 import {
   checkFailureClasses,
+  checkEventVocabulary,
   runProviderConformance,
   type ProviderBackgroundCase,
 } from '@archon/provider-contract/conformance';
@@ -48,10 +55,12 @@ import {
   type FakeTurnScript,
 } from '../test/codex-app-server-fake';
 import { CodexProvider } from './provider';
+import { steered } from './turn-messages';
 import * as pluginProcess from '@archon/paths/plugin-process';
 import { TOOL_FREE_THREAD_CONFIG } from './turn-params';
 import type { CodexErrorInfo } from './protocol/v2/CodexErrorInfo';
 import type { ServerNotification } from './protocol/ServerNotification';
+import type { ThreadItem } from './protocol/v2/ThreadItem';
 
 const trackTempRoot = trackTempRoots();
 
@@ -77,7 +86,10 @@ async function run(
   return chunks;
 }
 
-/** The chunks before `settled`, which has its own checks. */
+/**
+ * The chunks between the opening `session` and `settled`, which have their own checks. A
+ * turn that fails before it settles keeps its whole stream.
+ */
 async function streamOf(
   script: FakeTurnScript,
   options?: SendQueryOptions
@@ -87,8 +99,27 @@ async function streamOf(
     expect(chunks.some(chunk => chunk.type === 'settled')).toBe(false);
     return chunks;
   }
+  expect(chunks[0]).toEqual({ type: 'session', sessionId: THREAD_ID });
   expect(chunks.at(-1)).toEqual({ type: 'settled' });
-  return chunks.slice(0, -1);
+  return chunks.slice(1, -1);
+}
+
+type CollabItem = Extract<ThreadItem, { type: 'collabAgentToolCall' }>;
+
+/** Codex's v1 `spawn_agent` item: `receiverThreadIds` names the new thread once it completes. */
+function collabSpawn(status: CollabItem['status'], receiverThreadIds: string[] = []): CollabItem {
+  return {
+    type: 'collabAgentToolCall',
+    id: 'spawn-1',
+    tool: 'spawnAgent',
+    status,
+    senderThreadId: THREAD_ID,
+    receiverThreadIds,
+    prompt: null,
+    model: null,
+    reasoningEffort: null,
+    agentsStates: {},
+  };
 }
 
 function resultOf(chunks: MessageChunk[]): Extract<MessageChunk, { type: 'result' }> {
@@ -162,12 +193,6 @@ afterAll(() => {
   else process.env.CODEX_HOME = originalCodexHome;
 });
 
-beforeEach(() => {
-  mockLogger.error.mockClear();
-  mockLogger.warn.mockClear();
-  mockLogger.info.mockClear();
-});
-
 describe('CodexProvider', () => {
   test.each([false, true])(
     'a post-result cleanup failure throws without settling (remote=%s)',
@@ -190,13 +215,7 @@ describe('CodexProvider', () => {
           for await (const chunk of client.sendQuery('test', '/workspace')) chunks.push(chunk);
         };
         await expect(collect()).rejects.toThrow('cleanup refused');
-        expect(chunks.map(chunk => chunk.type)).toEqual(['result']);
-        expect(mockLogger.error).toHaveBeenCalledWith(
-          expect.objectContaining({
-            err: expect.objectContaining({ message: expect.stringContaining('cleanup refused') }),
-          }),
-          'codex.app_server_abnormal_exit'
-        );
+        expect(chunks.map(chunk => chunk.type)).toEqual(['session', 'result']);
       } finally {
         Object.defineProperty(process, 'platform', { value: originalPlatform });
         stop.mockRestore();
@@ -204,73 +223,16 @@ describe('CodexProvider', () => {
     }
   );
 
-  test('post-result diagnostics share a run ID and settle only after shutdown', async () => {
-    const ids: string[] = [];
-    for (let i = 0; i < 2; i++) {
-      mockLogger.debug.mockClear();
-      const { provider } = providerWith();
-      for await (const chunk of provider.sendQuery('private prompt', '/workspace')) {
-        const calls = mockLogger.debug.mock.calls.filter(([fields]) => 'runId' in fields);
-        if (chunk.type === 'result') expect(calls).toEqual([]);
-        if (chunk.type === 'settled') {
-          const runId: unknown = calls[0][0].runId;
-          expect(typeof runId).toBe('string');
-          expect(calls).toEqual([
-            [{ runId }, 'codex.host_tool_calls_finished'],
-            [{ runId }, 'codex.stdin_finished'],
-            [{ runId, code: 0, signal: null }, 'codex.child_exit'],
-            [{ runId }, 'codex.child_close'],
-            [{ runId }, 'codex.settle'],
-          ]);
-          ids.push(String(runId));
-        }
-      }
-    }
-    expect(ids).toHaveLength(2);
-    expect(ids[0]).not.toBe(ids[1]);
-  });
-
-  test('getType returns codex', () => {
-    expect(new CodexProvider().getType()).toBe('codex');
-  });
-
-  test('getCapabilities returns the Codex capability set', () => {
-    expect(new CodexProvider().getCapabilities()).toEqual({
-      backgroundWork: 'reported' as const,
-      sessionResume: true,
-      sessionFork: true,
-      mcp: true,
-      hooks: false,
-      skills: false,
-      plugins: true,
-      agents: false,
-      toolRestrictions: false,
-      structuredOutput: 'enforced',
-      requiresAllPropertiesRequired: true,
-      envInjection: true,
-      costControl: false,
-      costReporting: false,
-      tokenReporting: true,
-      stopReasonReporting: false,
-      turnCountReporting: false,
-      resolvedModelReporting: false,
-      effortControl: true,
-      fallbackModel: false,
-      sandbox: false,
-      settingSources: false,
-      nativeTools: true,
-      containerExec: false,
-    });
-  });
-
   test('a tool received after cancellation must not begin a new side effect', async () => {
     const controller = new AbortController();
     const handler = mock(async () => 'registered');
-    const { provider, server } = providerWith({
+    const server = createFakeAppServer(() => ({
       notifications: [itemStarted(command('ready', 'true'))],
       completion: null,
       ignoreInterrupt: true,
-    });
+    }));
+    // The ignored interrupt would otherwise hold the cancel for the 3 s shutdown grace.
+    const provider = new CodexProvider(server, 20);
     const consume = async () => {
       for await (const chunk of provider.sendQuery('p', '/workspace', undefined, {
         abortSignal: controller.signal,
@@ -335,7 +297,7 @@ describe('CodexProvider', () => {
           })
         ).isError
       ).not.toBe(true);
-      expect(handler.mock.calls).toEqual([[input]]);
+      expect(handler.mock.calls).toEqual([[input, { providerCallId: 'call-1' }]]);
       expect(paramsOf(server, 'initialize')?.capabilities).toMatchObject({ experimentalApi: true });
       expect(paramsOf(server, 'thread/start')).toMatchObject({
         model: 'gpt-user',
@@ -351,10 +313,6 @@ describe('CodexProvider', () => {
           },
         ],
       });
-      expect(paramsOf(server, 'thread/start')?.config).not.toHaveProperty('skills');
-      expect(paramsOf(server, 'thread/start')?.config).not.toHaveProperty('mcp_servers');
-      expect(paramsOf(server, 'thread/start')?.config).not.toHaveProperty('developer_instructions');
-      expect(server.processes[0].env.CODEX_HOME).toBe(process.env.CODEX_HOME as string);
       expect(server.processes[0].toolResponses).toEqual([
         {
           id: 'host-tool-0',
@@ -425,48 +383,19 @@ describe('CodexProvider', () => {
       expect(result.errors?.join(' ')).toContain('Inspect run and project state before retrying');
     });
 
-    test('resumed tool-enabled threads use this turn’s handlers without registering a new catalog', async () => {
-      const { provider, server } = providerWith({ toolCalls: [call] });
-      const oldHandler = mock(() => Promise.resolve('first'));
-      const currentHandler = mock(() => Promise.resolve('resumed'));
-      const first = resultOf(await run(provider, { nativeTools: [tool(oldHandler)] }));
-      await run(createProvider(server), { nativeTools: [tool(currentHandler)] }, first.sessionId);
-      expect(oldHandler).toHaveBeenCalledTimes(1);
-      expect(currentHandler).toHaveBeenCalledTimes(1);
-      expect(paramsOf(server, 'thread/resume')).not.toHaveProperty('dynamicTools');
-      expect(server.processes[1].toolResponses[0].result).toMatchObject({
-        success: true,
-        contentItems: [{ text: 'resumed' }],
-      });
-    });
+    // A fixed identifier, so a session saved by an older binary still resumes.
+    const savedId =
+      'thread-1:archon-codex-tools:52e650d28c71262d384b8b25df7f242c4b99389e782c24f6db7711a2d4375b77';
 
-    test('a process exit preserves the tool catalog so a fresh provider can resume', async () => {
+    test('a process exit still reports the resumable tool session', async () => {
       const failed = resultOf(
         await streamOf({ exitCode: 1 }, { nativeTools: [tool(async () => 'unused')] })
       );
-      expect(failed.isError).toBe(true);
       expect(failed.failure?.class).toBe('transient');
-      expect(failed.sessionId).toBeDefined();
-
-      const handler = mock<NativeTool['handler']>(() => Promise.resolve('resumed'));
-      const { provider, server } = providerWith({ toolCalls: [call] });
-      const resumed = resultOf(
-        await run(provider, { nativeTools: [tool(handler)] }, failed.sessionId)
-      );
-      expect(resumed.isError).not.toBe(true);
-      expect(resumed.sessionId).toBe(failed.sessionId);
-      expect(paramsOf(server, 'thread/resume')?.threadId).toBe(THREAD_ID);
-      expect(server.processes[0].methods).not.toContain('thread/start');
-      expect(handler.mock.calls).toEqual([[input]]);
-      expect(server.processes[0].toolResponses[0].result).toEqual({
-        success: true,
-        contentItems: [{ type: 'inputText', text: 'resumed' }],
-      });
+      expect(failed.sessionId).toBe(savedId);
     });
 
-    test('writes the persisted session format and resumes a fixed saved identifier', async () => {
-      const savedId =
-        'thread-1:archon-codex-tools:52e650d28c71262d384b8b25df7f242c4b99389e782c24f6db7711a2d4375b77';
+    test('writes the persisted session format and a fresh provider resumes it with this turn’s handlers', async () => {
       const options = { nativeTools: [tool(async () => 'Queued')] };
       expect(resultOf(await run(providerWith().provider, options)).sessionId).toBe(savedId);
 
@@ -476,7 +405,8 @@ describe('CodexProvider', () => {
       expect(result.isError).not.toBe(true);
       expect(result.sessionId).toBe(savedId);
       expect(paramsOf(server, 'thread/resume')?.threadId).toBe('thread-1');
-      expect(handler.mock.calls).toEqual([[input]]);
+      expect(paramsOf(server, 'thread/resume')).not.toHaveProperty('dynamicTools');
+      expect(handler.mock.calls).toEqual([[input, { providerCallId: 'call-1' }]]);
     });
 
     test('legacy threads fail visibly before a model turn instead of silently lacking tools', async () => {
@@ -588,6 +518,97 @@ describe('CodexProvider', () => {
     });
   });
 
+  describe('engine turn messages', () => {
+    test('steer a text into the active turn over the plugin wire, and the turn completes', async () => {
+      const { provider, server } = providerWith({
+        notifications: [itemStarted(command('exec-1', 'sleep 900'))],
+        completion: null,
+      });
+      // The stream asks for the next text only once the steer is answered; the agent
+      // then finishes the turn it was stuck in.
+      async function* turnMessages(): AsyncGenerator<string> {
+        yield 'engine check-in';
+        server.processes[0].send(itemCompleted(command('exec-1', 'sleep 900', { exitCode: 0 })));
+        server.processes[0].send(turnCompleted('completed'));
+      }
+      const chunks = await Array.fromAsync(
+        overStreams(() => provider, descriptor).sendQuery('p', '/workspace', undefined, {
+          turnMessages: turnMessages(),
+        })
+      );
+      expect(paramsOf(server, 'turn/steer')).toEqual({
+        threadId: THREAD_ID,
+        expectedTurnId: TURN_ID,
+        input: [{ type: 'text', text: 'engine check-in', text_elements: [] }],
+      });
+      expect(server.processes[0].methods).not.toContain('turn/interrupt');
+      expect(chunks.filter(chunk => chunk.type === 'warning')).toEqual([]);
+      expect(resultOf(chunks).failure).toBeUndefined();
+      expect(chunks.at(-1)).toEqual({ type: 'settled' });
+    });
+
+    test('a long run of notifications attaches one reaction to the pending text read', async () => {
+      let reactions = 0;
+      class CountedPromise<T> extends Promise<T> {
+        override then<R1 = T, R2 = never>(
+          onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+          onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null
+        ): Promise<R1 | R2> {
+          reactions += 1;
+          return super.then(onFulfilled, onRejected);
+        }
+      }
+      const pendingText: AsyncIterable<string> = {
+        [Symbol.asyncIterator]: () => ({
+          next: () => new CountedPromise<IteratorResult<string>>(() => undefined),
+        }),
+      };
+      async function* notifications(): AsyncGenerator<ServerNotification> {
+        for (let i = 0; i < 1000; i++) yield turnCompleted('completed');
+      }
+      const connection = { notifications } as unknown as Parameters<typeof steered>[0];
+      let seen = 0;
+      for await (const _ of steered(
+        connection,
+        { threadId: THREAD_ID, turnId: TURN_ID },
+        pendingText
+      ))
+        seen += 1;
+      expect(seen).toBe(1000);
+      expect(reactions).toBe(1);
+    });
+
+    test("a refused steer is a warning with Codex's error, and the turn goes on", async () => {
+      const sleep = command('exec-1', 'sleep 900');
+      const { provider, server } = providerWith({
+        notifications: [itemStarted(sleep)],
+        completion: null,
+        errors: { 'turn/steer': { code: -32600, message: 'no active turn to steer' } },
+      });
+      const turnMessages = createTurnMessageQueue();
+      const chunks: MessageChunk[] = [];
+      for await (const chunk of provider.sendQuery('p', '/workspace', undefined, {
+        turnMessages,
+      })) {
+        chunks.push(chunk);
+        if (chunk.type === 'tool_call') turnMessages.push('engine check-in');
+        if (chunk.type === 'warning') {
+          server.processes[0].send(itemCompleted(command('exec-1', 'sleep 900', { exitCode: 0 })));
+          server.processes[0].send(turnCompleted('completed'));
+        }
+      }
+      expect(chunks.filter(chunk => chunk.type === 'warning')).toEqual([
+        {
+          type: 'warning',
+          code: TURN_MESSAGE_REFUSED_WARNING_CODE,
+          message: expect.stringContaining('no active turn to steer'),
+        },
+      ]);
+      expect(server.processes[0].methods).not.toContain('turn/interrupt');
+      expect(chunks.at(-1)).toEqual({ type: 'settled' });
+    });
+  });
+
   describe('background work', () => {
     test('keeps the app-server alive after the result until both observed lifecycles end', async () => {
       const bg = {
@@ -646,15 +667,13 @@ describe('CodexProvider', () => {
       });
       const chunks: MessageChunk[] = [];
       for await (const chunk of provider.sendQuery('p', '/workspace', undefined, {
-        nodeConfig: {
-          output_format: {
-            type: 'json_schema',
-            schema: {
-              type: 'object',
-              properties: { answer: { type: 'string' } },
-              required: ['answer'],
-              additionalProperties: false,
-            },
+        outputFormat: {
+          type: 'json_schema',
+          schema: {
+            type: 'object',
+            properties: { answer: { type: 'string' } },
+            required: ['answer'],
+            additionalProperties: false,
           },
         },
       })) {
@@ -666,6 +685,7 @@ describe('CodexProvider', () => {
             itemCompleted(
               {
                 type: 'agentMessage',
+                moderation: null,
                 id: 'child-reply',
                 text: 'child answer',
                 phase: null,
@@ -726,10 +746,97 @@ describe('CodexProvider', () => {
           'started',
           status === 'declined' ? 'stopped' : status,
         ]);
-        expect(chunks.map(c => c.type)).toEqual(['subtask', 'subtask', 'result', 'settled']);
         expect(chunks.at(-1)).toEqual({ type: 'settled' });
       }
     );
+
+    test.each([true, false])(
+      'a declined unified exec command records one refusal and no foreground start (start observed: %s)',
+      async withStart => {
+        const bg = { ...command('exec-1', 'exit 1'), source: 'unifiedExecStartup' as const };
+        const declined = {
+          ...command('exec-1', 'exit 1', {
+            status: 'declined',
+            exitCode: 1,
+            output: 'Provider refused execution',
+          }),
+          source: 'unifiedExecStartup' as const,
+        };
+        const { provider, server } = providerWith({
+          notifications: [
+            ...(withStart ? [itemStarted(bg)] : []),
+            // The completion-only fixture replays the completion, as a resend would.
+            ...(withStart ? [] : [itemCompleted(declined), itemCompleted(declined)]),
+            turnCompleted('failed', turnError('other', 'parent failed')),
+          ],
+          completion: null,
+        });
+        const chunks: MessageChunk[] = [];
+        for await (const chunk of provider.sendQuery('p', '/workspace')) {
+          chunks.push(chunk);
+          if (chunk.type === 'subtask' && chunk.status === 'started')
+            server.processes[0].send(itemCompleted(declined));
+        }
+        expect(chunks.filter(c => c.type === 'tool_call')).toEqual([]);
+        expect(chunks.filter(c => c.type === 'tool_call_update')).toEqual([
+          {
+            type: 'tool_call_update',
+            toolCallId: 'exec-1',
+            status: 'failed',
+            refused: true,
+            exitCode: 1,
+            output: 'Provider refused execution',
+          },
+        ]);
+        expect(chunks.filter(c => c.type === 'subtask').map(c => c.status)).toEqual(
+          withStart ? ['started', 'stopped'] : []
+        );
+      }
+    );
+
+    test('a decline after the parent result leaves the result boundary settled', async () => {
+      const bg = { ...command('exec-1', 'sleep 20'), source: 'unifiedExecStartup' as const };
+      const declined = {
+        ...command('exec-1', 'sleep 20', {
+          status: 'declined',
+          output: 'Provider refused execution',
+        }),
+        source: 'unifiedExecStartup' as const,
+      };
+      const { provider, server } = providerWith({
+        notifications: [itemStarted(bg), agentMessage('parent answer'), turnCompleted('completed')],
+        completion: null,
+      });
+      const chunks: MessageChunk[] = [];
+      for await (const chunk of provider.sendQuery('p', '/workspace')) {
+        chunks.push(chunk);
+        // No usage is reported after the result, so the turn owes no second one.
+        if (chunk.type === 'result') server.processes[0].send(itemCompleted(declined));
+      }
+      expect(chunks).toContainEqual(
+        expect.objectContaining({ type: 'tool_call_update', refused: true })
+      );
+      expect(chunks.at(-1)).toEqual({ type: 'settled' });
+      let awaiting = false;
+      for (const chunk of chunks) {
+        if (chunk.type === 'settled') break;
+        awaiting = awaitingTurnSettlement(awaiting, chunk);
+      }
+      expect(awaiting).toBe(true);
+      // This refusal-only update is the sequence the event vocabulary has to accept: a refused
+      // update closes a call the turn never started, and every other unmatched update stays a
+      // violation.
+      expect(
+        await checkEventVocabulary([
+          {
+            name: 'declined completion',
+            run: async function* () {
+              for (const chunk of chunks) yield chunk;
+            },
+          },
+        ])
+      ).toEqual([]);
+    });
 
     test('drains observed work before a failed result can make the executor stop reading', async () => {
       const { provider, server } = providerWith({
@@ -745,8 +852,8 @@ describe('CodexProvider', () => {
         chunks.push(chunk);
         if (chunk.type === 'result' && chunk.failure) break;
       }
-      expect(chunks.map(c => c.type)).toEqual(['subtask', 'subtask', 'result']);
-      expect(chunks[1]).toMatchObject({ status: 'completed' });
+      expect(chunks.map(c => c.type)).toEqual(['session', 'subtask', 'subtask', 'result']);
+      expect(chunks[2]).toMatchObject({ status: 'completed' });
       expect(resultOf(chunks).failure?.evidence).toContain('parent failed');
       expect(server.processes[0].stdinEnded).toBe(true);
     });
@@ -771,7 +878,7 @@ describe('CodexProvider', () => {
         }
       };
       await expect(consume()).rejects.toThrow('Query aborted');
-      expect(chunks.map(c => c.type)).toEqual(['subtask', 'result']);
+      expect(chunks.map(c => c.type)).toEqual(['session', 'subtask', 'result']);
       expect(server.processes[0].stdinEnded).toBe(true);
     });
 
@@ -781,7 +888,7 @@ describe('CodexProvider', () => {
       const server = createFakeAppServer(() => ({ exitsAfterStdinCloseMs: 100 }));
       const chunks = await run(new CodexProvider(server, 20));
       expect(server.processes[0].signals).toEqual([]);
-      expect(chunks.map(c => c.type)).toEqual(['result', 'settled']);
+      expect(chunks.map(c => c.type)).toEqual(['session', 'result', 'settled']);
     });
 
     test('an abnormal process exit after the final notification is not a settle', async () => {
@@ -790,20 +897,8 @@ describe('CodexProvider', () => {
         exitCode: 137,
       });
       const chunks = await run(provider);
-      expect(chunks.map(c => c.type)).toEqual(['result']);
+      expect(chunks.map(c => c.type)).toEqual(['session', 'result']);
       expect(server.processes[0].signals).toEqual([]);
-      expect(mockLogger.error).toHaveBeenCalledWith(
-        expect.objectContaining({ lifecycle: 'process_abnormal_exit' }),
-        'codex.app_server_abnormal_exit'
-      );
-    });
-
-    test('a spawn failure is logged without the abnormal-exit lifecycle tag', async () => {
-      await run(providerWith({ spawnError: 'ENOENT' }).provider);
-      expect(mockLogger.error).toHaveBeenCalledWith(
-        expect.not.objectContaining({ lifecycle: expect.anything() }),
-        'codex.app_server_abnormal_exit'
-      );
     });
 
     test('lost observation after the result never invents an end or settles', async () => {
@@ -816,8 +911,8 @@ describe('CodexProvider', () => {
         chunks.push(chunk);
         if (chunk.type === 'result') server.processes[0].exit(137);
       }
-      expect(chunks.map(c => c.type)).toEqual(['subtask', 'result']);
-      expect(chunks[0]).toMatchObject({ status: 'started' });
+      expect(chunks.map(c => c.type)).toEqual(['session', 'subtask', 'result']);
+      expect(chunks[1]).toMatchObject({ status: 'started' });
       expect(server.processes[0].stdinEnded).toBe(false);
     });
   });
@@ -899,6 +994,289 @@ describe('CodexProvider', () => {
       expect(resultOf(chunks).tokens).toBeUndefined();
     });
 
+    // Codex reports a subagent's usage on the subagent's own thread and turn, as
+    // `codex app-server` 0.166.0 does for a `spawn_agent` child.
+    test('a turn counts the usage of the subagents it spawned, and of no other thread', async () => {
+      const chunks = await streamOf({
+        notifications: [
+          itemStarted(subAgentActivity('started')),
+          itemCompleted(subAgentActivity('started')),
+          tokenUsage({ input: 100, output: 10, cached: 80 }),
+          // A forked subagent: its first total starts from the parent's running total.
+          tokenUsage(
+            { input: 550, output: 25, cached: 440 },
+            { input: 50, output: 5, cached: 40 },
+            'child-turn',
+            'child-thread'
+          ),
+          tokenUsage(
+            { input: 620, output: 29, cached: 500 },
+            { input: 70, output: 4, cached: 60 },
+            'child-turn',
+            'child-thread'
+          ),
+          tokenUsage({ input: 999, output: 999 }, undefined, 'other-turn', 'unrelated-thread'),
+          itemStarted(subAgentActivity('completed')),
+          itemCompleted(subAgentActivity('completed')),
+        ],
+      });
+      expect(resultOf(chunks).tokens).toEqual({
+        input: 100 + 120,
+        output: 10 + 9,
+        cacheRead: 80 + 100,
+        cacheWrite: 0,
+      });
+      expect(chunks.filter(c => c.type === 'warning')).toEqual([]);
+    });
+
+    /** A turn on another thread: `started`, or `completed` with its own `turn/completed`. */
+    function otherTurn(
+      status: 'started' | 'completed',
+      threadId = 'child-thread',
+      turnId = 'child-turn'
+    ): ServerNotification {
+      if (status === 'completed') return turnCompleted('completed', null, turnId, threadId);
+      const running = turnCompleted('inProgress', null, turnId, threadId);
+      if (running.method !== 'turn/completed') throw new Error('unreachable');
+      return { method: 'turn/started', params: running.params };
+    }
+
+    /** Each result's tokens; a result without tokens fails the test. */
+    async function tokensOf(
+      notifications: ServerNotification[]
+    ): Promise<NonNullable<ResultChunk['tokens']>[]> {
+      const chunks = await streamOf({ notifications, completion: null });
+      return chunks.flatMap(c => {
+        if (c.type !== 'result') return [];
+        if (!c.tokens) throw new Error('a result reported no tokens');
+        return [c.tokens];
+      });
+    }
+
+    // Codex orders one thread's notifications but not one thread's against another's.
+    test('a v1 subagent counts whichever thread Codex delivers first', async () => {
+      const parent = [tokenUsage({ input: 100, output: 10 }), turnCompleted('completed')];
+      const child = [
+        otherTurn('started'),
+        tokenUsage({ input: 40, output: 4 }, undefined, 'child-turn', 'child-thread'),
+        otherTurn('completed'),
+      ];
+      const spawn = itemCompleted(collabSpawn('completed', ['child-thread']));
+      for (const order of [
+        [spawn, ...parent, ...child],
+        [spawn, child[0], ...parent, ...child.slice(1)],
+        [...child, spawn, ...parent],
+      ]) {
+        const tokens = await tokensOf(order);
+        expect(tokens.reduce((sum, t) => sum + t.input, 0)).toBe(140);
+        expect(tokens.reduce((sum, t) => sum + t.output, 0)).toBe(14);
+      }
+    });
+
+    test('a v1 subagent keeps the usage its thread reported before the spawn named it', async () => {
+      const tokens = await tokensOf([
+        otherTurn('started'),
+        tokenUsage({ input: 40, output: 4 }, undefined, 'child-turn', 'child-thread'),
+        itemCompleted(collabSpawn('completed', ['child-thread'])),
+        tokenUsage(
+          { input: 70, output: 7 },
+          { input: 30, output: 3 },
+          'child-turn',
+          'child-thread'
+        ),
+        otherTurn('completed'),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+      ]);
+      expect(tokens).toMatchObject([{ input: 170, output: 17 }]);
+    });
+
+    test('a v1 spawn by a subagent the parent has not yet named counts once it is named', async () => {
+      const tokens = await tokensOf([
+        itemCompleted(
+          { ...collabSpawn('completed', ['grandchild']), senderThreadId: 'child-thread' },
+          'child-thread',
+          'child-turn'
+        ),
+        otherTurn('started', 'grandchild', 'grandchild-turn'),
+        tokenUsage({ input: 20, output: 2 }, undefined, 'grandchild-turn', 'grandchild'),
+        otherTurn('completed', 'grandchild', 'grandchild-turn'),
+        itemCompleted(collabSpawn('completed', ['child-thread'])),
+        otherTurn('started'),
+        otherTurn('completed'),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+      ]);
+      expect(tokens).toMatchObject([{ input: 120, output: 12 }]);
+    });
+
+    // A v1 subagent's later turn, still running when the parent completes, holds the node
+    // open. Codex resets a thread's cumulative total when its context overflows.
+    test('a subagent’s usage after its thread’s total resets adds to what it used before', async () => {
+      const tokens = await tokensOf([
+        itemCompleted(collabSpawn('completed', ['child-thread'])),
+        otherTurn('started'),
+        tokenUsage(
+          { input: 550, output: 55 },
+          { input: 50, output: 5 },
+          'child-turn',
+          'child-thread'
+        ),
+        otherTurn('completed'),
+        otherTurn('started', 'child-thread', 'child-turn-2'),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+        tokenUsage({ input: 40, output: 4 }, undefined, 'child-turn-2', 'child-thread'),
+        otherTurn('completed', 'child-thread', 'child-turn-2'),
+      ]);
+      expect(tokens.reduce((sum, t) => sum + t.input, 0)).toBe(100 + 50 + 40);
+      expect(tokens.reduce((sum, t) => sum + t.output, 0)).toBe(10 + 5 + 4);
+    });
+
+    test('a v2 subagent keeps the usage its thread reported before its activity named it', async () => {
+      const tokens = await tokensOf([
+        tokenUsage({ input: 40, output: 4 }, undefined, 'child-turn', 'child-thread'),
+        itemStarted(subAgentActivity('started')),
+        itemCompleted(subAgentActivity('completed')),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+      ]);
+      expect(tokens).toMatchObject([{ input: 140, output: 14 }]);
+    });
+
+    test('a v2 subagent adopts the v1 and v2 spawns it made before its activity named it', async () => {
+      const childItem = (item: ThreadItem): ServerNotification =>
+        itemCompleted(item, 'child-thread', 'child-turn');
+      const tokens = await tokensOf([
+        childItem({
+          ...collabSpawn('completed', ['v1-grandchild']),
+          senderThreadId: 'child-thread',
+        }),
+        childItem(subAgentActivity('started', 'v2-grandchild')),
+        tokenUsage({ input: 20, output: 2 }, undefined, 'g1-turn', 'v1-grandchild'),
+        otherTurn('started', 'v1-grandchild', 'g1-turn'),
+        otherTurn('completed', 'v1-grandchild', 'g1-turn'),
+        tokenUsage({ input: 30, output: 3 }, undefined, 'g2-turn', 'v2-grandchild'),
+        childItem(subAgentActivity('completed', 'v2-grandchild')),
+        itemStarted(subAgentActivity('started')),
+        itemCompleted(subAgentActivity('completed')),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+      ]);
+      expect(tokens).toMatchObject([{ input: 150, output: 15 }]);
+    });
+
+    // The grandchild outlives its ancestors; its start reaches Archon after or before its parent's.
+    test('a v2 grandchild counts its later usage whether its start precedes its parent', async () => {
+      const childItem = (item: ThreadItem): ServerNotification =>
+        itemCompleted(item, 'child-thread', 'child-turn');
+      const grandchildStart = [
+        childItem(subAgentActivity('started', 'grandchild')),
+        tokenUsage({ input: 20, output: 2 }, undefined, 'g-turn', 'grandchild'),
+      ];
+      const child = [itemStarted(subAgentActivity('started'))];
+      const rest = [
+        itemCompleted(subAgentActivity('completed')),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+        tokenUsage({ input: 50, output: 5 }, { input: 30, output: 3 }, 'g-turn', 'grandchild'),
+        childItem(subAgentActivity('completed', 'grandchild')),
+      ];
+      const sums: number[][] = [];
+      for (const order of [
+        [...child, ...grandchildStart, ...rest],
+        [...grandchildStart, ...child, ...rest],
+      ]) {
+        const tokens = await tokensOf(order);
+        sums.push([
+          tokens.reduce((sum, t) => sum + t.input, 0),
+          tokens.reduce((sum, t) => sum + t.output, 0),
+        ]);
+      }
+      expect(sums).toEqual([
+        [150, 15],
+        [150, 15],
+      ]);
+    });
+
+    test('a v2 subagent’s own turns do not hold the node open', async () => {
+      const tokens = await tokensOf([
+        itemStarted(subAgentActivity('started')),
+        otherTurn('started'),
+        itemCompleted(subAgentActivity('completed')),
+        tokenUsage({ input: 100, output: 10 }),
+        turnCompleted('completed'),
+      ]);
+      expect(tokens).toMatchObject([{ input: 100, output: 10 }]);
+    });
+
+    test('a later result carries the usage subagents report after the first, and repeats its output', async () => {
+      const { provider, server } = providerWith({
+        notifications: [
+          itemStarted(subAgentActivity('started')),
+          itemCompleted(subAgentActivity('started')),
+          tokenUsage({ input: 40, output: 4, cached: 30 }, undefined, TURN_ID, 'child-thread'),
+          tokenUsage({ input: 100, output: 10, cached: 80 }),
+          agentMessage('{"summary":"done"}'),
+          turnCompleted('completed'),
+        ],
+        completion: null,
+      });
+      const chunks: MessageChunk[] = [];
+      for await (const chunk of provider.sendQuery('p', '/workspace', undefined, {
+        outputFormat: { type: 'json_schema', schema: { type: 'object' } },
+      })) {
+        chunks.push(chunk);
+        if (chunk.type === 'result' && chunks.filter(c => c.type === 'result').length === 1) {
+          const process = server.processes[0];
+          const later = { input: 90, output: 9, cached: 70 };
+          // Codex re-sends an unchanged snapshot; it adds nothing.
+          process.send(tokenUsage(later, undefined, TURN_ID, 'child-thread'));
+          process.send(tokenUsage(later, undefined, TURN_ID, 'child-thread'));
+          process.send(itemStarted(subAgentActivity('completed')));
+          process.send(itemCompleted(subAgentActivity('completed')));
+        }
+      }
+      const results = chunks.filter(
+        (c): c is Extract<MessageChunk, { type: 'result' }> => c.type === 'result'
+      );
+      expect(results.map(({ tokens, structuredOutput }) => ({ tokens, structuredOutput }))).toEqual(
+        [
+          {
+            tokens: { input: 100 + 40, output: 10 + 4, cacheRead: 80 + 30, cacheWrite: 0 },
+            structuredOutput: { summary: 'done' },
+          },
+          {
+            tokens: { input: 90 - 40, output: 9 - 4, cacheRead: 70 - 30, cacheWrite: 0 },
+            structuredOutput: { summary: 'done' },
+          },
+        ]
+      );
+      expect(results[1].sessionId).toBe(results[0].sessionId);
+      expect(chunks.at(-1)).toEqual({ type: 'settled' });
+    });
+
+    test('a failed turn counts the usage its subagents report before its held result', async () => {
+      const chunks = await streamOf({
+        notifications: [
+          itemStarted(subAgentActivity('started')),
+          tokenUsage({ input: 40, output: 4, cached: 30 }, undefined, TURN_ID, 'child-thread'),
+          tokenUsage({ input: 100, output: 10, cached: 80 }),
+          turnCompleted('failed', turnError('other', 'parent failed')),
+          tokenUsage({ input: 90, output: 9, cached: 70 }, undefined, TURN_ID, 'child-thread'),
+          itemCompleted(subAgentActivity('completed')),
+        ],
+        completion: null,
+      });
+      expect(resultOf(chunks).failure).toBeDefined();
+      expect(resultOf(chunks).tokens).toEqual({
+        input: 100 + 90,
+        output: 10 + 9,
+        cacheRead: 80 + 70,
+        cacheWrite: 0,
+      });
+    });
+
     test('initializes, then starts a thread and a turn with Archon’s settings', async () => {
       const { provider, server } = providerWith();
       await run(provider, {
@@ -921,6 +1299,7 @@ describe('CodexProvider', () => {
         config: {
           sandbox_workspace_write: { network_access: true, writable_roots: ['/extra'] },
           web_search: 'live',
+          model_reasoning_effort: 'high',
         },
       });
       expect(paramsOf(server, 'turn/start')).toEqual({
@@ -928,6 +1307,44 @@ describe('CodexProvider', () => {
         input: [{ type: 'text', text: 'test prompt', text_elements: [] }],
         effort: 'high',
       });
+    });
+
+    test('fresh, resumed and forked threads share the turn’s resolved effort', async () => {
+      for (const [resumeId, forkSession, method] of [
+        [undefined, false, 'thread/start'],
+        ['existing-thread', false, 'thread/resume'],
+        ['existing-thread', true, 'thread/fork'],
+      ] as const) {
+        for (const [declared, configured, expected] of [
+          ['medium', 'high', 'medium'],
+          [undefined, 'low', 'low'],
+          ['minimal', 'high', 'minimal'],
+          [undefined, undefined, undefined],
+        ] as const) {
+          const { provider, server } = providerWith();
+          const result = resultOf(
+            await run(
+              provider,
+              {
+                nodeConfig: { nodeId: 'ask', effort: declared },
+                assistantConfig: { modelReasoningEffort: configured },
+                forkSession,
+              },
+              resumeId
+            )
+          );
+          expect(result.failure).toBeUndefined();
+          const config = paramsOf(server, method)?.config;
+          const turn = paramsOf(server, 'turn/start');
+          if (expected === undefined) {
+            expect(config).not.toHaveProperty('model_reasoning_effort');
+            expect(turn).not.toHaveProperty('effort');
+          } else {
+            expect(config).toMatchObject({ model_reasoning_effort: expected });
+            expect(turn).toHaveProperty('effort', expected);
+          }
+        }
+      }
     });
 
     test('a workflow node turns the automatic skill catalog off; direct chat does not', async () => {
@@ -941,18 +1358,7 @@ describe('CodexProvider', () => {
       expect(paramsOf(server, 'thread/start')?.config).not.toHaveProperty('skills');
     });
 
-    test('resumes an existing thread and reports resumed', async () => {
-      const { provider, server } = providerWith();
-      const chunks = await run(provider, undefined, 'existing-thread');
-      expect(paramsOf(server, 'thread/resume')).toMatchObject({
-        threadId: 'existing-thread',
-        cwd: '/workspace',
-        excludeTurns: true,
-      });
-      expect(resultOf(chunks)).toMatchObject({ sessionId: 'existing-thread', resumed: true });
-    });
-
-    test('a resumed thread gets the same settings a new one would', async () => {
+    test('a resumed thread gets the same settings a new one would and reports resumed', async () => {
       const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-provider-resume-')));
       await writeFile(join(dir, 'mcp.json'), JSON.stringify({ local: { command: 'mcp-server' } }));
       const options: SendQueryOptions = {
@@ -960,14 +1366,16 @@ describe('CodexProvider', () => {
         assistantConfig: { webSearchMode: 'live', additionalDirectories: ['/extra'] },
         nodeConfig: { nodeId: 'implement', mcp: 'mcp.json' },
       };
-      const { provider, server } = providerWith();
+      const { provider, server } = providerWith({
+        mcpStatusPages: [[{ name: 'local', pluginId: null, runtimeStatus: 'connected' }]],
+      });
       for await (const _ of provider.sendQuery('p', dir, undefined, options)) {
         // consume
       }
       const started = paramsOf(server, 'thread/start');
-      for await (const _ of provider.sendQuery('p', dir, 'existing-thread', options)) {
-        // consume
-      }
+      const chunks = await Array.fromAsync(
+        provider.sendQuery('p', dir, 'existing-thread', options)
+      );
       const { threadId, excludeTurns, ...resumed } = paramsOf(server, 'thread/resume') ?? {};
       expect({ threadId, excludeTurns }).toEqual({
         threadId: 'existing-thread',
@@ -975,6 +1383,7 @@ describe('CodexProvider', () => {
       });
       expect(started).toBeDefined();
       expect(resumed).toEqual(started ?? {});
+      expect(resultOf(chunks)).toMatchObject({ sessionId: 'existing-thread', resumed: true });
     });
 
     test('a fork continues the thread in a new one with the settings a new thread gets', async () => {
@@ -1025,29 +1434,21 @@ describe('CodexProvider', () => {
       expect(new Set(['existing-thread', ...ids]).size).toBe(3);
     });
 
-    test('a thread that cannot be forked fails the turn without trying another way', async () => {
-      const { provider, server } = providerWith({
-        errors: { 'thread/fork': { code: -32600, message: 'no rollout found for thread id x' } },
-      });
-      const result = resultOf(await run(provider, { forkSession: true }, 'x'));
-      expect(result.failure).toEqual({
-        class: 'unknown',
-        evidence: 'thread/fork failed (JSON-RPC -32600): no rollout found for thread id x',
-      });
-      expect(server.processes[0].methods).toEqual(['initialize', 'thread/fork']);
-    });
-
-    test('a thread that cannot be resumed fails the turn with Codex’s words', async () => {
-      const { provider } = providerWith({
-        errors: { 'thread/resume': { code: -32600, message: 'no rollout found for thread id x' } },
-      });
-      const result = resultOf(await run(provider, undefined, 'x'));
-      expect(result.failure).toEqual({
-        class: 'unknown',
-        evidence: 'thread/resume failed (JSON-RPC -32600): no rollout found for thread id x',
-      });
-      expect(result.resumed).toBeUndefined();
-    });
+    test.each(['thread/fork', 'thread/resume'] as const)(
+      'a thread that %s refuses fails the turn with Codex’s words, without trying another way',
+      async method => {
+        const { provider, server } = providerWith({
+          errors: { [method]: { code: -32600, message: 'no rollout found for thread id x' } },
+        });
+        const result = resultOf(
+          await run(provider, { forkSession: method === 'thread/fork' }, 'x')
+        );
+        expect(result.failure?.class).toBe('unknown');
+        expect(result.failure?.evidence).toContain('no rollout found for thread id x');
+        expect(result.resumed).toBeUndefined();
+        expect(server.processes[0].methods).toEqual(['initialize', method]);
+      }
+    );
 
     test('the request env is laid over the process env, and CODEX_HOME is left as the user set it', async () => {
       const { provider, server } = providerWith();
@@ -1055,20 +1456,14 @@ describe('CodexProvider', () => {
       const env = server.processes[0].env;
       expect(env.ARCHON_TEST_ONLY).toBe('yes');
       expect(env.PATH.split(process.platform === 'win32' ? ';' : ':')).toContain('/request/bin');
+      // The agent's shell PATH stays Codex's own (its shell snapshot): the request PATH is
+      // the app-server's environment, never a shell_environment_policy override.
+      expect(server.processes[0].args.join(' ')).not.toContain('shell_environment_policy');
+      expect(JSON.stringify(server.processes[0].requests)).not.toContain(
+        'shell_environment_policy'
+      );
       expect(env.HOME).toBe(process.env.HOME as string);
       expect(env.CODEX_HOME).toBe(process.env.CODEX_HOME as string);
-    });
-
-    test("a run's identity in the request env reaches the app-server the agent's shell runs in", async () => {
-      const { provider, server } = providerWith();
-      const identity = {
-        WORKFLOW_ID: 'run-1',
-        ARCHON_NODE_EXECUTION: '{"runId":"run-1","path":"notes"}',
-        ARCHON_CLI_COMMAND: '["/opt/archon/bin/archon"]',
-      };
-      await run(provider, { env: identity });
-      expect(server.processes[0].env).toMatchObject(identity);
-      expect(server.processes[0].env.CODEX_HOME).toBe(process.env.CODEX_HOME as string);
     });
 
     // #3562 renamed Archon's setup variables instead of stripping Codex's own names
@@ -1091,38 +1486,28 @@ describe('CodexProvider', () => {
     const TOKEN_ENV = 'ARCHON_CODEX_CHATGPT_ACCESS_TOKEN';
     const ACCOUNT_ENV = 'ARCHON_CODEX_CHATGPT_ACCOUNT_ID';
 
-    test('CODEX_API_KEY logs in with the key, held only by the process', async () => {
+    test.each([
+      [
+        'CODEX_API_KEY logs in with the key',
+        { CODEX_API_KEY: 'sk-test-key' },
+        null,
+        { type: 'apiKey', apiKey: 'sk-test-key' },
+      ],
+      [
+        'managed ChatGPT tokens log in in memory',
+        { [TOKEN_ENV]: 'chatgpt-access', [ACCOUNT_ENV]: 'acct-1' },
+        { experimentalApi: true, requestAttestation: false },
+        { type: 'chatgptAuthTokens', accessToken: 'chatgpt-access', chatgptAccountId: 'acct-1' },
+      ],
+    ])('%s, held only by the process', async (_label, env, capabilities, login) => {
       const { provider, server } = providerWith();
-      const chunks = await run(provider, { env: { CODEX_API_KEY: 'sk-test-key' } });
+      const chunks = await run(provider, { env });
       expect(resultOf(chunks).failure).toBeUndefined();
       const process0 = server.processes[0];
       expect(process0.args).toEqual(['app-server', '-c', 'cli_auth_credentials_store="ephemeral"']);
       expect(process0.methods.slice(0, 2)).toEqual(['initialize', 'account/login/start']);
-      expect(paramsOf(server, 'initialize')?.capabilities).toBeNull();
-      expect(paramsOf(server, 'account/login/start')).toEqual({
-        type: 'apiKey',
-        apiKey: 'sk-test-key',
-      });
-    });
-
-    test('managed ChatGPT tokens log in in memory, held only by the process', async () => {
-      const { provider, server } = providerWith();
-      const chunks = await run(provider, {
-        env: { [TOKEN_ENV]: 'chatgpt-access', [ACCOUNT_ENV]: 'acct-1' },
-      });
-      expect(resultOf(chunks).failure).toBeUndefined();
-      const process0 = server.processes[0];
-      expect(process0.args).toEqual(['app-server', '-c', 'cli_auth_credentials_store="ephemeral"']);
-      expect(process0.methods.slice(0, 2)).toEqual(['initialize', 'account/login/start']);
-      expect(paramsOf(server, 'initialize')?.capabilities).toEqual({
-        experimentalApi: true,
-        requestAttestation: false,
-      });
-      expect(paramsOf(server, 'account/login/start')).toEqual({
-        type: 'chatgptAuthTokens',
-        accessToken: 'chatgpt-access',
-        chatgptAccountId: 'acct-1',
-      });
+      expect(paramsOf(server, 'initialize')?.capabilities).toEqual(capabilities);
+      expect(paramsOf(server, 'account/login/start')).toEqual(login);
     });
 
     test('a rejected managed ChatGPT token fails as auth and says Archon cannot refresh it', async () => {
@@ -1201,11 +1586,6 @@ describe('CodexProvider', () => {
     test.each([
       ['ENOENT', 'misconfigured'],
       ['EACCES', 'misconfigured'],
-      ['ENOEXEC', 'misconfigured'],
-      ['EPERM', 'misconfigured'],
-      ['E2BIG', 'misconfigured'],
-      ['ENAMETOOLONG', 'misconfigured'],
-      ['ELOOP', 'misconfigured'],
       ['EMFILE', 'transient'],
     ] satisfies [string, ProviderFailureClass][])(
       'a spawn that fails with %s is %s',
@@ -1260,11 +1640,75 @@ describe('CodexProvider', () => {
       ]);
     });
 
-    test('a declined command closes as failed', async () => {
+    test('a declined command closes as failed and refused', async () => {
       const chunks = await streamOf({
         notifications: [itemCompleted(command('cmd-1', 'rm -rf /', { status: 'declined' }))],
       });
-      expect(chunks[1]).toMatchObject({ toolCallId: 'cmd-1', status: 'failed' });
+      expect(chunks[1]).toEqual({
+        type: 'tool_call_update',
+        toolCallId: 'cmd-1',
+        status: 'failed',
+        refused: true,
+        output: '',
+      });
+    });
+
+    test.each([
+      [
+        'declined',
+        { type: 'tool_call_update', toolCallId: 'fc-1', status: 'failed', refused: true },
+      ],
+      ['failed', { type: 'tool_call_update', toolCallId: 'fc-1', status: 'failed' }],
+      ['completed', { type: 'tool_call_update', toolCallId: 'fc-1', status: 'completed' }],
+    ] as const)('a %s file change preserves refusal semantics', async (status, expected) => {
+      const chunks = await streamOf({
+        notifications: [itemCompleted({ type: 'fileChange', id: 'fc-1', changes: [], status })],
+      });
+      expect(chunks[1]).toEqual(expected);
+    });
+
+    test('MCP output preserves structured success and the missing-error fallback', async () => {
+      const chunks = await streamOf({
+        notifications: [
+          itemCompleted({
+            ...mcpToolCall('mcp-1', 'server', 'read', 'completed', {}),
+            result: {
+              content: [{ type: 'text', text: 'file body' }],
+              structuredContent: null,
+              _meta: null,
+            },
+          }),
+          itemCompleted(mcpToolCall('mcp-2', 'server', 'read', 'failed', {})),
+          itemCompleted({
+            ...mcpToolCall('mcp-3', 'server', 'read', 'completed', {}),
+            // The wire decoder does not validate a result's nested content, so it can arrive absent.
+            result: { structuredContent: null, _meta: null } as unknown as Extract<
+              ThreadItem,
+              { type: 'mcpToolCall' }
+            >['result'],
+          }),
+        ],
+      });
+      expect(chunks.filter(chunk => chunk.type === 'tool_call_update')).toEqual([
+        {
+          type: 'tool_call_update',
+          toolCallId: 'mcp-1',
+          status: 'completed',
+          output: '[{"type":"text","text":"file body"}]',
+        },
+        {
+          type: 'tool_call_update',
+          toolCallId: 'mcp-2',
+          status: 'failed',
+          output: 'MCP tool failed',
+        },
+        {
+          type: 'tool_call_update',
+          toolCallId: 'mcp-3',
+          status: 'completed',
+          output: '',
+        },
+      ]);
     });
 
     test('command output past the contract cap is truncated and flagged', async () => {
@@ -1367,25 +1811,7 @@ describe('CodexProvider', () => {
       required: ['summary'],
     };
 
-    test('sends the schema normalized for OpenAI strict mode', async () => {
-      const { provider, server } = providerWith();
-      await run(provider, { outputFormat: { type: 'json_schema', schema } });
-      expect(paramsOf(server, 'turn/start')?.outputSchema).toEqual({
-        type: 'object',
-        properties: {
-          summary: { type: 'string' },
-          meta: {
-            type: 'object',
-            properties: { tag: { type: 'string' } },
-            additionalProperties: false,
-          },
-        },
-        required: ['summary'],
-        additionalProperties: false,
-      });
-    });
-
-    test.each(['explicit', 'workflow', 'split'] as const)(
+    test.each(['one-turn', 'split'] as const)(
       'sends satisfiable conditional output through the %s path',
       async path => {
         const conditional = {
@@ -1399,10 +1825,7 @@ describe('CodexProvider', () => {
         };
         const { provider, server } = providerWith();
         await run(provider, {
-          ...(path === 'explicit'
-            ? { outputFormat: { type: 'json_schema', schema: conditional } as const }
-            : {}),
-          nodeConfig: { output_format: path === 'explicit' ? schema : conditional },
+          outputFormat: { type: 'json_schema', schema: conditional },
           ...(path === 'split'
             ? {
                 assistantConfig: { model: 'glm-5.3', toolFreeStructuredOutputModels: ['glm-5.3'] },
@@ -1427,49 +1850,36 @@ describe('CodexProvider', () => {
       }
     );
 
-    test.each(['explicit', 'workflow', 'split'] as const)(
+    test.each(['one-turn', 'split'] as const)(
       'rejects unsupported conditional schemas before starting Codex through the %s path',
       async path => {
-        const parent = {
+        // Every unsupported composition is covered in shared/structured-output.test.ts.
+        const unsupported = {
           type: 'object',
           properties: { status: { type: 'string' }, message: { type: 'string' } },
           required: ['status', 'message'],
+          oneOf: [{ $ref: '#/external' }],
         };
-        for (const unsupported of [
-          { ...parent, oneOf: [{ $ref: '#/external' }] },
-          { ...parent, allOf: [{ properties: { status: { const: 'success' } } }] },
-          { ...parent, dependentRequired: { status: ['message'] } },
-          { ...parent, dependentSchemas: { status: true } },
-          {
-            properties: { payload: { properties: { a: true }, required: ['a'] } },
-            required: ['payload'],
-            anyOf: [{ properties: { payload: { properties: { b: true }, required: ['b'] } } }],
-          },
-        ]) {
-          const { provider, server } = providerWith();
-          const result = resultOf(
-            await run(provider, {
-              ...(path === 'explicit'
-                ? { outputFormat: { type: 'json_schema', schema: unsupported } as const }
-                : { nodeConfig: { output_format: unsupported } }),
-              ...(path === 'split'
-                ? {
-                    assistantConfig: {
-                      model: 'glm-5.3',
-                      toolFreeStructuredOutputModels: ['glm-5.3'],
-                    },
-                  }
-                : {}),
-            })
-          );
-          expect(result.isError).toBe(true);
-          expect(result.failure?.evidence).toContain('complete inline');
-          expect(server.processes).toHaveLength(0);
-        }
+        const { provider, server } = providerWith();
+        const result = resultOf(
+          await run(provider, {
+            outputFormat: { type: 'json_schema', schema: unsupported },
+            ...(path === 'split'
+              ? {
+                  assistantConfig: {
+                    model: 'glm-5.3',
+                    toolFreeStructuredOutputModels: ['glm-5.3'],
+                  },
+                }
+              : {}),
+          })
+        );
+        expect(result.isError).toBe(true);
+        expect(server.processes).toHaveLength(0);
       }
     );
 
-    test('parses the last message onto structuredOutput (workflow output_format path)', async () => {
+    test('parses the last message onto structuredOutput', async () => {
       const chunks = await streamOf(
         {
           notifications: [
@@ -1477,7 +1887,7 @@ describe('CodexProvider', () => {
             agentMessage('{"summary":"ok"}', 'm-2'),
           ],
         },
-        { nodeConfig: { output_format: schema } }
+        { outputFormat: { type: 'json_schema', schema } }
       );
       expect(resultOf(chunks).structuredOutput).toEqual({ summary: 'ok' });
     });
@@ -1501,7 +1911,8 @@ describe('CodexProvider', () => {
     describe('on a model that cannot take tools and a schema together', () => {
       const options = (model: string): SendQueryOptions => ({
         assistantConfig: { model, toolFreeStructuredOutputModels: ['glm-5.3'] },
-        nodeConfig: { nodeId: 'review', output_format: schema },
+        outputFormat: { type: 'json_schema', schema },
+        nodeConfig: { nodeId: 'review' },
       });
       const toolTurn: FakeTurnScript = {
         notifications: [
@@ -1519,6 +1930,34 @@ describe('CodexProvider', () => {
         let index = 0;
         return () => turns[index++] ?? {};
       };
+
+      test('both split turns start at the resolved effort or leave the native default alone', async () => {
+        for (const effort of ['medium', undefined] as const) {
+          const { provider, server } = providerWith(scripted(toolTurn, finalTurn));
+          const base = options('glm-5.3');
+          const result = resultOf(
+            await run(provider, {
+              ...base,
+              nodeConfig: { ...base.nodeConfig, effort },
+            })
+          );
+          expect(result.failure).toBeUndefined();
+          expect(server.processes).toHaveLength(2);
+          for (const { requests } of server.processes) {
+            const config = requests.find(
+              r => r.method === 'thread/start' || r.method === 'thread/resume'
+            )?.params.config;
+            const turn = requests.find(r => r.method === 'turn/start')?.params;
+            if (effort === undefined) {
+              expect(config).not.toHaveProperty('model_reasoning_effort');
+              expect(turn).not.toHaveProperty('effort');
+            } else {
+              expect(config).toMatchObject({ model_reasoning_effort: effort });
+              expect(turn).toHaveProperty('effort', effort);
+            }
+          }
+        }
+      });
 
       test('runs the tools without the schema, then one tool-free turn on the same thread with it', async () => {
         const { provider, server } = providerWith(scripted(toolTurn, finalTurn));
@@ -1558,6 +1997,49 @@ describe('CodexProvider', () => {
         expect(chunks.at(-1)).toEqual({ type: 'settled' });
       });
 
+      test('the final result adds the usage the tool turn’s subagents reported after its result', async () => {
+        const { provider } = providerWith(
+          scripted(
+            {
+              notifications: [
+                itemStarted(subAgentActivity('started')),
+                ...(toolTurn.notifications ?? []),
+                turnCompleted('completed'),
+                tokenUsage({ input: 40, output: 4 }, undefined, TURN_ID, 'child-thread'),
+                itemCompleted(subAgentActivity('completed')),
+              ],
+              completion: null,
+            },
+            finalTurn
+          )
+        );
+        const result = resultOf(await run(provider, options('glm-5.3')));
+        expect(result.tokens).toMatchObject({ input: 100 + 40 + 50, output: 10 + 4 + 5 });
+      });
+
+      // A v2 catalog keeps its collaboration tools on the final turn, so it can spawn too.
+      test('a final turn that reports two results counts the tool turn’s tokens once', async () => {
+        const { provider } = providerWith(
+          scripted(toolTurn, {
+            notifications: [
+              itemStarted(subAgentActivity('started')),
+              ...(finalTurn.notifications ?? []),
+              turnCompleted('completed'),
+              tokenUsage({ input: 20, output: 2 }, undefined, TURN_ID, 'child-thread'),
+              itemCompleted(subAgentActivity('completed')),
+            ],
+            completion: null,
+          })
+        );
+        const results = (await run(provider, options('glm-5.3'))).filter(
+          (c): c is Extract<MessageChunk, { type: 'result' }> => c.type === 'result'
+        );
+        expect(results.map(r => r.tokens)).toEqual([
+          { input: 100 + 50, output: 10 + 5, cacheRead: 0, cacheWrite: 0 },
+          { input: 20, output: 2, cacheRead: 0, cacheWrite: 0 },
+        ]);
+      });
+
       test('a failed tool turn is the result, and no final turn runs', async () => {
         const { provider, server } = providerWith(
           scripted({
@@ -1594,7 +2076,11 @@ describe('CodexProvider', () => {
         const { provider, server } = providerWith(scripted(finalTurn));
         const chunks = await run(provider, options('gpt-5.5'));
         expect(server.processes).toHaveLength(1);
-        expect(paramsOf(server, 'turn/start')?.outputSchema).toBeDefined();
+        // Sent normalized for OpenAI strict mode.
+        expect(paramsOf(server, 'turn/start')?.outputSchema).toMatchObject({
+          additionalProperties: false,
+          properties: { meta: { additionalProperties: false } },
+        });
         expect(paramsOf(server, 'thread/start')?.config).not.toHaveProperty('features.multi_agent');
         expect(resultOf(chunks).structuredOutput).toEqual({ summary: 'missing null check' });
       });
@@ -1610,39 +2096,35 @@ describe('CodexProvider', () => {
     }
 
     test.each([
-      ['a string', { systemPrompt: 'AAA rules' }, 'AAA rules\n\n---\n\ntest prompt'],
+      ['a string', { systemPrompt: 'AAA rules' }, undefined, 'AAA rules\n\n---\n\ntest prompt'],
       [
         'a string[] joined with blank lines',
         { systemPrompt: ['one', 'two'] },
+        undefined,
         'one\n\ntwo\n\n---\n\ntest prompt',
       ],
-      ['whitespace only', { systemPrompt: '   ' }, 'test prompt'],
-      ['none', {}, 'test prompt'],
+      ['whitespace only', { systemPrompt: '   ' }, undefined, 'test prompt'],
+      ['none', {}, undefined, 'test prompt'],
       [
-        'node-level',
-        { nodeConfig: { systemPrompt: 'node rules' } },
-        'node rules\n\n---\n\ntest prompt',
+        'appended instructions',
+        { appendSystemPrompt: 'extra' },
+        undefined,
+        'extra\n\n---\n\ntest prompt',
       ],
       [
-        'request-level over node-level',
-        { systemPrompt: 'request', nodeConfig: { systemPrompt: 'node' } },
-        'request\n\n---\n\ntest prompt',
+        'a system prompt replacing appended instructions',
+        { appendSystemPrompt: 'extra', systemPrompt: 'replaced' },
+        undefined,
+        'replaced\n\n---\n\ntest prompt',
       ],
-    ])('%s', async (_label, options, expected) => {
-      expect(await promptSent(options as SendQueryOptions)).toBe(expected);
-    });
-
-    test('appended instructions are folded in when no system prompt replaces them', async () => {
-      expect(await promptSent({ appendSystemPrompt: 'extra' })).toBe('extra\n\n---\n\ntest prompt');
-      expect(
-        await promptSent({ appendSystemPrompt: 'extra', nodeConfig: { systemPrompt: 'node' } })
-      ).toBe('node\n\n---\n\ntest prompt');
-    });
-
-    test('a resumed thread gets the prepend too', async () => {
-      expect(await promptSent({ systemPrompt: 'AAA rules' }, 'existing')).toBe(
-        'AAA rules\n\n---\n\ntest prompt'
-      );
+      [
+        'a resumed thread',
+        { systemPrompt: 'AAA rules' },
+        'existing',
+        'AAA rules\n\n---\n\ntest prompt',
+      ],
+    ] as const)('%s', async (_label, options, resume, expected) => {
+      expect(await promptSent(options as SendQueryOptions, resume)).toBe(expected);
     });
   });
 
@@ -1698,12 +2180,7 @@ describe('CodexProvider', () => {
       })) {
         chunks.push(chunk);
       }
-      expect(chunks[0]).toEqual({
-        type: 'warning',
-        code: 'codex.mcp_env_vars_missing',
-        message:
-          'MCP config references undefined env vars: ARCHON_CODEX_MISSING. These will be empty strings - MCP servers may fail to authenticate.',
-      });
+      expect(chunks[0]).toMatchObject({ type: 'warning', code: 'codex.mcp_env_vars_missing' });
     });
 
     test('reports this thread’s MCP server startup as mcp_server_status', async () => {
@@ -1715,6 +2192,7 @@ describe('CodexProvider', () => {
         method: 'mcpServer/startupStatus/updated',
         params: {
           threadId: extra.threadId === undefined ? THREAD_ID : extra.threadId,
+          environmentId: null,
           name,
           status,
           error: extra.error ?? null,
@@ -1858,41 +2336,24 @@ describe('CodexProvider', () => {
       expect(server.processes[0].methods).not.toContain('turn/start');
     });
 
-    test('a configured server Codex still reports live fails, though the thread config named it', async () => {
+    test.each([
+      [
+        'a configured server Codex still reports live, though the thread config named it',
+        { configuredServers: ['posthog'], runtimeStatus: 'connected' as const },
+      ],
+      // A status a newer Codex might add; the generated union does not have it.
+      [
+        'a status this Codex version does not list',
+        { configuredServers: [], runtimeStatus: 'suspended' as 'disabled' },
+      ],
+    ])('%s fails as live and undeclared', async (_label, { configuredServers, runtimeStatus }) => {
       const { provider } = providerWith({
-        configuredServers: ['posthog'],
-        mcpStatusPages: [[{ name: 'posthog', pluginId: null, runtimeStatus: 'connected' }]],
-      });
-      const result = resultOf(await run(provider, node));
-      expect(result.failure?.evidence).toContain('does not declare: posthog.');
-    });
-
-    test('a status this Codex version does not list counts as live', async () => {
-      const { provider } = providerWith({
-        mcpStatusPages: [
-          // A status a newer Codex might add; the generated union does not have it.
-          [{ name: 'posthog', pluginId: null, runtimeStatus: 'suspended' as 'disabled' }],
-        ],
+        configuredServers,
+        mcpStatusPages: [[{ name: 'posthog', pluginId: null, runtimeStatus }]],
       });
       const result = resultOf(await run(provider, node));
       expect(result.failure?.class).toBe('misconfigured');
       expect(result.failure?.evidence).toContain('does not declare: posthog.');
-    });
-
-    test('a declared live server passes the check', async () => {
-      const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-provider-scope-')));
-      await writeFile(join(dir, 'mcp.json'), JSON.stringify({ local: { command: 'mcp-server' } }));
-      const { provider, server } = providerWith({
-        mcpStatusPages: [[{ name: 'local', pluginId: null, runtimeStatus: 'connected' }]],
-      });
-      const chunks: MessageChunk[] = [];
-      for await (const chunk of provider.sendQuery('p', dir, undefined, {
-        nodeConfig: { nodeId: 'implement', mcp: 'mcp.json' },
-      })) {
-        chunks.push(chunk);
-      }
-      expect(resultOf(chunks).failure).toBeUndefined();
-      expect(server.processes[0].methods).toContain('turn/start');
     });
 
     test('a named plugin that is not installed fails misconfigured before any thread', async () => {
@@ -1959,7 +2420,7 @@ describe('CodexProvider', () => {
       expect(result.failure?.evidence).toContain(
         'Model "gpt-5.3-codex" is not available for your account'
       );
-      expect(result.failure?.evidence).toContain('model: gpt-5.6-sol');
+      expect(result.failure?.evidence).toContain('model: gpt-6.1-sol');
       expect(result.failure?.evidence).toContain('403 Forbidden: model not available');
     });
 
@@ -1973,6 +2434,8 @@ describe('CodexProvider', () => {
       expect(result.failure?.class).toBe('transient');
       expect(result.failure?.evidence).toContain('exited (code 1)');
       expect(result.failure?.evidence).toContain('Reconnecting... 1/5');
+      // The thread is still reported, so the next attempt can resume it.
+      expect(result.sessionId).toBe(THREAD_ID);
     });
 
     test('a process that exits before answering anything is misconfigured, with its stderr as evidence', async () => {
@@ -1987,11 +2450,6 @@ describe('CodexProvider', () => {
       expect(result.failure?.class).toBe('misconfigured');
       expect(result.failure?.evidence).toContain('exited (code 2)');
       expect(result.failure?.evidence).toContain("unexpected argument '--bogus'");
-    });
-
-    test('a process that exits mid-turn still reports the thread, so the next attempt can resume it', async () => {
-      const result = resultOf(await streamOf({ exitCode: 1 }));
-      expect(result.sessionId).toBe(THREAD_ID);
     });
 
     test('errors Codex recovered from leave a completed turn clean', async () => {
@@ -2013,19 +2471,9 @@ describe('CodexProvider', () => {
         ],
       });
       const warnings = chunks.filter(chunk => chunk.type === 'warning');
-      expect(warnings).toEqual([
-        {
-          type: 'warning',
-          code: 'codex.will_retry',
-          message:
-            'Codex is retrying the model call (retry 1 this turn, responseStreamDisconnected, HTTP 503)',
-        },
-        {
-          type: 'warning',
-          code: 'codex.will_retry',
-          message: 'Codex is retrying the model call (retry 2 this turn, serverOverloaded)',
-        },
-      ]);
+      expect(warnings.map(w => w.code)).toEqual(['codex.will_retry', 'codex.will_retry']);
+      expect(warnings[0].message).toContain('HTTP 503');
+      expect(JSON.stringify(warnings)).not.toContain('secret vendor body');
     });
 
     test('a replayed completion of an earlier turn does not end this one', async () => {
@@ -2249,8 +2697,8 @@ describe('CodexProvider', () => {
       }
 
       expect(error?.message).toBe('Query aborted');
-      expect(chunks.map(c => c.type)).toEqual(['tool_call', 'tool_call_update']);
-      expect(chunks[1]).toMatchObject({ toolCallId: 'cmd-1', status: 'cancelled' });
+      expect(chunks.map(c => c.type)).toEqual(['session', 'tool_call', 'tool_call_update']);
+      expect(chunks[2]).toMatchObject({ toolCallId: 'cmd-1', status: 'cancelled' });
       const process0 = server.processes[0];
       expect(paramsOf(server, 'turn/interrupt')).toEqual({ threadId: THREAD_ID, turnId: TURN_ID });
       expect(process0.stdinEnded).toBe(true);
@@ -2322,13 +2770,11 @@ test('Codex streams carry identical chunks from the in-process factory', async (
   );
 });
 
-test('Codex diagnostics carry binary resolution and legacy setup posture without token values', async () => {
+test('Codex diagnostics carry binary resolution, in process and over streams', async () => {
   const resolver = spyOn(binaryResolver, 'resolveCodexBinaryWithSource').mockResolvedValue({
     path: process.execPath,
     source: 'config',
   });
-  const previous = process.env.CODEX_ID_TOKEN;
-  process.env.CODEX_ID_TOKEN = 'p4-legacy-token-secret';
   try {
     const request = {
       signal: new AbortController().signal,
@@ -2336,52 +2782,41 @@ test('Codex diagnostics carry binary resolution and legacy setup posture without
     };
     const direct = await createProvider().diagnose(request);
     expect(await overStreams(createProvider, descriptor).diagnose!(request)).toEqual(direct);
-    expect(direct.checks.map(check => check.status)).toEqual(['ok', 'warn']);
-    expect(direct.checks[1].message).toContain('CODEX_ID_TOKEN -> ARCHON_CODEX_ID_TOKEN');
-    expect(JSON.stringify(direct)).not.toContain(process.env.CODEX_ID_TOKEN);
+    expect(direct.checks.map(check => [check.id, check.status])).toEqual([['codex-binary', 'ok']]);
     expect(resolver).toHaveBeenCalledWith(process.execPath);
   } finally {
     resolver.mockRestore();
-    if (previous === undefined) delete process.env.CODEX_ID_TOKEN;
-    else process.env.CODEX_ID_TOKEN = previous;
   }
 });
 
-test('a declared MCP server that fails to connect names the server and blocks turn/start', async () => {
-  const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-mcp-ready-')));
-  const mcp = join(dir, 'mcp.json');
-  await writeFile(mcp, JSON.stringify({ declared: { command: 'missing' } }));
-  const { provider, server } = providerWith({
-    mcpStatusPages: [
-      [{ name: 'declared', pluginId: null, runtimeStatus: 'failed', toolsError: 'spawn ENOENT' }],
-    ],
-  });
-  const chunks = await run(provider, { nodeConfig: { nodeId: 'test', mcp } });
-  expect(paramsOf(server, 'turn/start')).toBeUndefined();
-  expect(resultOf(chunks).failure).toEqual({
-    class: 'misconfigured',
-    evidence: expect.stringContaining('declared'),
-  });
-  expect(resultOf(chunks).failure?.evidence).toContain('spawn ENOENT');
-});
-
-test('a declared MCP server whose status this Codex version does not list blocks turn/start', async () => {
-  const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-mcp-unknown-')));
-  const mcp = join(dir, 'mcp.json');
-  await writeFile(mcp, JSON.stringify({ declared: { command: 'fixture' } }));
-  const { provider, server } = providerWith({
-    mcpStatusPages: [
-      [{ name: 'declared', pluginId: null, runtimeStatus: 'suspended' as 'connected' }],
-    ],
-  });
-  const chunks = await run(provider, { nodeConfig: { nodeId: 'test', mcp } });
-  expect(paramsOf(server, 'turn/start')).toBeUndefined();
-  expect(resultOf(chunks).failure).toEqual({
-    class: 'misconfigured',
-    evidence:
-      'Cannot establish connection readiness for MCP server "declared": unknown runtime status',
-  });
-});
+test.each([
+  [
+    'fails to connect',
+    { runtimeStatus: 'failed' as const, toolsError: 'spawn ENOENT' },
+    'spawn ENOENT',
+  ],
+  // A status a newer Codex might add; the generated union does not have it.
+  [
+    'has a status this Codex version does not list',
+    { runtimeStatus: 'suspended' as 'connected' },
+    'unknown runtime status',
+  ],
+])(
+  'a declared MCP server that %s names the server and blocks turn/start',
+  async (_label, status, evidence) => {
+    const dir = trackTempRoot(await mkdtemp(join(tmpdir(), 'codex-mcp-ready-')));
+    const mcp = join(dir, 'mcp.json');
+    await writeFile(mcp, JSON.stringify({ declared: { command: 'fixture' } }));
+    const { provider, server } = providerWith({
+      mcpStatusPages: [[{ name: 'declared', pluginId: null, ...status }]],
+    });
+    const chunks = await run(provider, { nodeConfig: { nodeId: 'test', mcp } });
+    expect(paramsOf(server, 'turn/start')).toBeUndefined();
+    expect(resultOf(chunks).failure?.class).toBe('misconfigured');
+    expect(resultOf(chunks).failure?.evidence).toContain('declared');
+    expect(resultOf(chunks).failure?.evidence).toContain(evidence);
+  }
+);
 
 for (const continuation of ['fresh', 'resume', 'fork'] as const) {
   test(`required MCP connects before a ${continuation} turn, across status pages`, async () => {

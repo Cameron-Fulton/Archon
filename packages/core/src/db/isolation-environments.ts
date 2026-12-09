@@ -1,14 +1,8 @@
-import { ISOLATION_ENV_ID_METADATA_KEY } from '@archon/workflows/schemas/run-metadata';
 /**
  * Database operations for isolation environments
  */
 import { getRegisteredPlatformPolicies } from '../platforms/registry';
 import { pool, getDialect, getDatabaseType } from './connection';
-import {
-  type WorkflowRunStatus,
-  TERMINAL_WORKFLOW_STATUSES,
-  RESUMABLE_WORKFLOW_STATUSES,
-} from '@archon/workflows/schemas/workflow-run';
 import {
   WORKTREE_REGISTRATION_ID,
   WORKTREE_REMOVAL_OWNER,
@@ -16,21 +10,26 @@ import {
   WorktreeRemovalInProgressError,
 } from '@archon/isolation/types';
 import type {
+  CheckoutRemoval,
+  CheckoutRemovalLease,
   IsolationEnvironmentRow,
   IsolationWorkflowType,
   IIsolationStore,
   CreateEnvironmentParams,
 } from '@archon/isolation';
 import { createLogger } from '@archon/paths';
+import { normalizeMetadata } from './workflow-run-normalization';
+import { emptyMetadataStoredAs, observedMetadataJson } from '@archon/isolation/types';
 import {
   currentProcessOwner,
   isOwnerProvablyGone,
   parseProcessOwner,
 } from '@archon/paths/process-owner';
 import { toHydratedTimestamp } from './timestamps';
-import { readWorkflowRunStatus } from './workflow-run-status';
 import { assertAbsoluteDefaultCwd } from './codebase-path';
 import { ACTIVE_CONTAINER_ENVIRONMENT_PREDICATE } from './isolation-environment-predicates';
+import { readCheckoutHolders, SETTLEABLE_WORKFLOW_STATUSES } from './isolation-env-users';
+import { sqlInList } from './sql-in-list';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -45,11 +44,12 @@ function getLog(): ReturnType<typeof createLogger> {
  * dialect. SQLite stores `metadata` as TEXT (a JSON string, `JSON.stringify`'d
  * on write) while Postgres returns a parsed JSONB object — so the raw SQLite row
  * hands back a STRING, which makes the typed `Record<string, unknown>` a lie on
- * SQLite. That lie once leaked a container during Phase B smoke testing:
+ * SQLite. That lie once leaked a container:
  * `destroy()` read `metadata.containerName` off the string as `undefined` and
  * silently skipped `docker rm`. Parsing here at the store boundary makes the type
- * TRUE, so no downstream reader has to re-guard the shape. A corrupt string is
- * logged and normalized to `{}` — the read stays resilient (one bad row must not
+ * TRUE, so no downstream reader has to re-guard the shape. A stored value that is not
+ * an object (corrupt text, JSON null, an array) is logged and normalized to `{}` — the
+ * read stays resilient (one bad row must not
  * break `isolation list`/cleanup for all rows), while the destructive path
  * (container `destroy()`) still throws loudly when the resulting object lacks the
  * fields it needs. The same boundary hydrates `created_at`: SQLite stores it as
@@ -59,16 +59,27 @@ function getLog(): ReturnType<typeof createLogger> {
  * re-anchoring. Mirrors `normalizeWorkflowRun` in workflows.ts.
  */
 function normalizeEnvironmentRow<T extends IsolationEnvironmentRow>(row: T): T {
-  if (typeof row.metadata === 'string') {
-    try {
-      row.metadata = JSON.parse(row.metadata) as Record<string, unknown>;
-    } catch (err) {
-      getLog().warn({ envId: row.id, err: err as Error }, 'db.isolation_env_metadata_parse_failed');
-      row.metadata = {};
-    }
+  const stored: unknown = row.metadata;
+  row.metadata = normalizeMetadata(stored, { envId: row.id });
+  // {} also stands for every stored value that is not an object; registration checks need
+  // which. Text that does not parse records nothing, so such a row is never proven unchanged.
+  if (Object.keys(row.metadata).length === 0) {
+    const parsed = parsedStoredMetadata(stored);
+    if (parsed !== undefined) row.metadata = emptyMetadataStoredAs(parsed.value);
   }
   if (typeof row.created_at === 'string') row.created_at = toHydratedTimestamp(row.created_at);
   return row;
+}
+
+/** The stored metadata as a JSON value (SQL NULL as null); undefined for unparseable text. */
+function parsedStoredMetadata(stored: unknown): { value: unknown } | undefined {
+  if (typeof stored !== 'string' || getDatabaseType() !== 'sqlite')
+    return { value: stored ?? null };
+  try {
+    return { value: JSON.parse(stored) as unknown };
+  } catch {
+    return undefined;
+  }
 }
 
 type EnvironmentWithCodebasePath = IsolationEnvironmentRow & {
@@ -235,35 +246,15 @@ export async function create(env: CreateEnvironmentParams): Promise<IsolationEnv
  */
 export async function updateStatus(
   id: string,
-  status: IsolationEnvironmentRow['status'],
-  observed?: IsolationEnvironmentRow
+  status: IsolationEnvironmentRow['status']
 ): Promise<void> {
-  const predicate = observed ? observedRegistrationPredicate(observed, 3) : undefined;
   const result = await pool.query(
-    `UPDATE remote_agent_isolation_environments SET status = $1 WHERE id = $2${
-      predicate
-        ? ` AND status = 'destroyed'${predicate.sql}
-      AND NOT EXISTS (
-        SELECT 1 FROM remote_agent_isolation_environments replacement
-        WHERE replacement.codebase_id = $${3 + predicate.params.length}
-          AND replacement.workflow_type = $${4 + predicate.params.length}
-          AND replacement.workflow_id = $${5 + predicate.params.length}
-          AND replacement.status = 'active'
-      )`
-        : ''
-    }`,
-    [
-      status,
-      id,
-      ...(predicate && observed
-        ? [...predicate.params, observed.codebase_id, observed.workflow_type, observed.workflow_id]
-        : []),
-    ]
+    "UPDATE remote_agent_isolation_environments SET status = $1 WHERE id = $2 AND provider = 'container'",
+    [status, id]
   );
   if (result.rowCount === 0) {
-    if (observed) throw new WorktreeRegistrationChangedError(id);
     throw new Error(
-      `Failed to update isolation environment status: no environment found with id '${id}'`
+      `Failed to update isolation environment status: no container environment found with id '${id}'`
     );
   }
   getLog().debug({ envId: id, status }, 'db.isolation_env_status_update_completed');
@@ -273,7 +264,10 @@ export async function updateStatus(
  * SQL that holds only while the row is still the observed worktree registration and no
  * process claims its removal. Placeholders start at `$${first}`. Older writers do not
  * rotate a registration token, so a tokenless observation is fenced with the whole
- * observed snapshot instead.
+ * observed snapshot instead. Its metadata is compared as it was stored, not as it reads
+ * (`observedMetadataJson`), as parsed JSON with SQL NULL read as JSON null, the rule
+ * `sameWorktreeRegistration` uses. An observation that does not carry what was stored never
+ * matches.
  */
 function observedRegistrationPredicate(
   observed: IsolationEnvironmentRow,
@@ -281,6 +275,7 @@ function observedRegistrationPredicate(
 ): { sql: string; params: unknown[] } {
   const $ = (offset: number): string => `$${String(first + offset)}`;
   const legacy = typeof observed.metadata[WORKTREE_REGISTRATION_ID] !== 'string';
+  const observedMetadata = legacy ? observedMetadataJson(observed) : undefined;
   const sqlite = getDatabaseType() === 'sqlite';
   const tokenSql = getDialect().jsonText('metadata', WORKTREE_REGISTRATION_ID);
   const sql = ` AND provider = 'worktree'${
@@ -296,10 +291,10 @@ function observedRegistrationPredicate(
        AND ${sqlite ? `julianday(created_at) = julianday(${$(3)})` : `date_trunc('milliseconds', created_at) = ${$(3)}::timestamptz`}
        AND ${
          sqlite
-           ? `NOT EXISTS (
+           ? `${$(4)} IS NOT NULL AND NOT EXISTS (
          WITH current_metadata AS (
            SELECT fullkey, CASE WHEN type = 'integer' THEN 'real' ELSE type END AS type, atom
-           FROM json_tree(metadata)
+           FROM json_tree(COALESCE(metadata, 'null'))
          ), observed_metadata AS (
            SELECT fullkey, CASE WHEN type = 'integer' THEN 'real' ELSE type END AS type, atom
            FROM json_tree(${$(4)})
@@ -308,7 +303,7 @@ function observedRegistrationPredicate(
          UNION ALL
          SELECT * FROM (SELECT * FROM observed_metadata EXCEPT SELECT * FROM current_metadata)
        )`
-           : `metadata = ${$(4)}::jsonb`
+           : `COALESCE(metadata, 'null'::jsonb) = ${$(4)}::jsonb`
        }
        AND codebase_id = ${$(5)} AND workflow_type = ${$(6)} AND workflow_id = ${$(7)}
        AND created_by_platform IS NOT DISTINCT FROM ${$(8)} AND created_by_user_id IS NOT DISTINCT FROM ${$(9)}`
@@ -323,7 +318,7 @@ function observedRegistrationPredicate(
     params.push(
       observed.branch_name,
       observed.created_at.toISOString(),
-      JSON.stringify(observed.metadata),
+      observedMetadata ?? null,
       observed.codebase_id,
       observed.workflow_type,
       observed.workflow_id,
@@ -367,39 +362,30 @@ async function retryPastRemovalClaim<T>(
   return write();
 }
 
-/** Mark only the observed worktree registration destroyed, never a replacement registration. */
-export async function markWorktreeDestroyed(observed: IsolationEnvironmentRow): Promise<void> {
-  const predicate = observedRegistrationPredicate(observed, 2);
-  const retired = await retryPastRemovalClaim(
-    () => getById(observed.id),
-    async () => {
-      const result = await pool.query(
-        `UPDATE remote_agent_isolation_environments SET status = 'destroyed'
-         WHERE id = $1${predicate.sql}`,
-        [observed.id, ...predicate.params]
-      );
-      return result.rowCount === 1 ? result : undefined;
-    }
-  );
-  if (!retired) throw new WorktreeRegistrationChangedError(observed.id);
-  getLog().debug({ envId: observed.id }, 'db.isolation_env_worktree_destroyed');
-}
-
 /**
- * Claim the observed registration with a committed metadata record naming this process,
- * run `remove` with no transaction open, then retire the registration if `remove`
- * resolved after calling `markDestroyed`, or release the claim otherwise. While the claim
- * is held, replacement upserts, adoption, other retirement and run activation in that
- * checkout refuse. A claim whose process died is released by the next writer that meets it.
+ * The checkout lease's removal on the database; see IIsolationStore.withCheckoutRemoval.
+ * The claim is a committed metadata record naming this process, and `remove` runs with
+ * no transaction open. A claim whose process died is released by the next writer that
+ * meets it (retryPastRemovalClaim).
  */
-export async function withWorktreeRegistration<T>(
+export async function withCheckoutRemoval<T>(
   observed: IsolationEnvironmentRow,
+  lease: CheckoutRemovalLease,
   remove: (markDestroyed: () => Promise<void>) => Promise<T>
-): Promise<T> {
+): Promise<CheckoutRemoval<T>> {
   await claimRemoval(observed);
   let retire = false;
   let result: T;
   try {
+    // Read inside the claim: a holder that committed before it is seen here, and the
+    // starts the claim fences refuse after it.
+    const { holder } = lease.force
+      ? { holder: null }
+      : await readCheckoutHolders(observed.id, { release: lease.release });
+    if (holder) {
+      await settleRemovalClaim(observed.id, false);
+      return { kind: 'held', holder };
+    }
     result = await remove(async () => {
       retire = true;
     });
@@ -410,7 +396,7 @@ export async function withWorktreeRegistration<T>(
     throw error;
   }
   await settleRemovalClaim(observed.id, retire);
-  return result;
+  return { kind: 'claimed', result };
 }
 
 async function claimRemoval(observed: IsolationEnvironmentRow): Promise<void> {
@@ -420,7 +406,7 @@ async function claimRemoval(observed: IsolationEnvironmentRow): Promise<void> {
     async () => {
       const result = await pool.query(
         `UPDATE remote_agent_isolation_environments
-         SET metadata = ${getDialect().jsonMerge('metadata', 2)}
+         SET metadata = ${claimMetadataSql(2)}
          WHERE id = $1 AND status = 'active'${predicate.sql}`,
         [
           observed.id,
@@ -432,6 +418,20 @@ async function claimRemoval(observed: IsolationEnvironmentRow): Promise<void> {
     }
   );
   if (!claimed) throw new WorktreeRegistrationChangedError(observed.id);
+}
+
+/**
+ * The removal claim's metadata write. Stored metadata that is not an object reads as {},
+ * so the claim replaces it with the owner instead of merging: PostgreSQL's `||` would make
+ * an array with no top-level owner, which the settle step and other writers cannot see.
+ * This is the one exception to "stored metadata is not rewritten": reads never write, but
+ * this claim may replace a non-object value, and a removal that fails then leaves {}. Every
+ * reader already reads that value as {}, so nothing a reader sees is lost.
+ */
+function claimMetadataSql(param: number): string {
+  const sqlite = getDatabaseType() === 'sqlite';
+  const isObject = sqlite ? "json_type(metadata) = 'object'" : "jsonb_typeof(metadata) = 'object'";
+  return `CASE WHEN ${isObject} THEN ${getDialect().jsonMerge('metadata', param)} ELSE $${String(param)}${sqlite ? '' : '::jsonb'} END`;
 }
 
 /** Drop this process's claim, retiring the registration in the same write when asked. */
@@ -489,106 +489,9 @@ export async function countActiveByCodebase(codebaseId: string): Promise<number>
   return parseInt(result.rows[0]?.count ?? '0', 10);
 }
 
-/**
- * A run releases its environment unconditionally only once it can never claim it
- * again: terminal AND not resumable. Derived rather than hand-listed so a new
- * resumable status keeps its pin automatically.
- */
-const UNCLAIMABLE_WORKFLOW_STATUSES = TERMINAL_WORKFLOW_STATUSES.filter(
-  status => !RESUMABLE_WORKFLOW_STATUSES.includes(status)
-);
-
-/**
- * Terminal but resumable ('failed'). Such a run pins its environment until a
- * cleanup sweep settles its outcome (see FailedRunRelease). A paused run is
- * resumable but not terminal, so it always pins.
- */
-const SETTLEABLE_WORKFLOW_STATUSES = TERMINAL_WORKFLOW_STATUSES.filter(status =>
-  RESUMABLE_WORKFLOW_STATUSES.includes(status)
-);
-
 /** Whether a claiming run's lock is one a cleanup sweep can release. */
 export function isSettleableRunStatus(status: string): boolean {
   return (SETTLEABLE_WORKFLOW_STATUSES as readonly string[]).includes(status);
-}
-
-/**
- * When a cleanup sweep stops counting a failed run as a lock: once its outcome is
- * settled (the branch merged or its PR closed), or once the run has been inactive
- * longer than the sweep's stale window. The run row itself is never touched.
- */
-export type FailedRunRelease = { kind: 'settled' } | { kind: 'stale'; staleDays: number };
-
-/**
- * Find a workflow run that still owns an environment — the one signal that pins an
- * env for cleanup. Historical conversation rows are data, not locks: every
- * CLI-launched run leaves one behind, so counting references pinned every
- * environment forever (#2868).
- *
- * "Owns" means the run can still act on the estate: it is running, pending or
- * paused, or it failed and remains resumable. With `release`, a failed run whose
- * outcome the caller has settled no longer owns it; every other claimable run
- * still does, whatever else shares the environment.
- *
- * Run metadata, conversation links, and same-codebase checkout paths all pin
- * estate. Creation proof governs deletion, while any claimable user blocks it.
- * `excludeRunId` leaves out a run that is still claimable while it decides about
- * its own environment.
- */
-export async function getLiveRunOwningEnv(
-  envId: string,
-  release?: FailedRunRelease,
-  excludeRunId?: string
-): Promise<{ id: string; status: WorkflowRunStatus } | null> {
-  const postgres = getDatabaseType() === 'postgresql';
-  const dialect = getDialect();
-  const envIdExtract = dialect.jsonText('r.metadata', ISOLATION_ENV_ID_METADATA_KEY);
-  // UUID identifiers must compare as text so $1 has one type across metadata,
-  // conversation links, and environment associations.
-  const conversationEnvMatch = postgres ? 'c.isolation_env_id::text' : 'c.isolation_env_id';
-  // Placeholders follow the status lists' lengths so a new status extends an IN
-  // list without a hand-edited parameter position.
-  const params: unknown[] = [envId];
-  const placeholders = (values: readonly unknown[]): string =>
-    values.map(value => `$${String(params.push(value))}`).join(', ');
-  const unclaimable = placeholders(UNCLAIMABLE_WORKFLOW_STATUSES);
-  let releaseFilter = '';
-  if (release) {
-    const settleable = placeholders(SETTLEABLE_WORKFLOW_STATUSES);
-    if (release.kind === 'settled') {
-      releaseFilter = `AND r.status NOT IN (${settleable})`;
-    } else {
-      // The run's own clock: a failed run's completed_at is when it failed. SQLite's
-      // datetime() normalizes either stored text format; a NULL or unparseable time
-      // keeps the lock.
-      const coalesced = 'COALESCE(r.completed_at, r.last_activity_at, r.started_at)';
-      const lastActive = postgres ? coalesced : `datetime(${coalesced})`;
-      params.push(release.staleDays);
-      const threshold = dialect.nowMinusDays(params.length);
-      releaseFilter = `AND (r.status NOT IN (${settleable}) OR ${lastActive} IS NULL OR ${lastActive} >= ${threshold})`;
-    }
-  }
-  const exclusion =
-    excludeRunId === undefined
-      ? ''
-      : `AND ${postgres ? 'r.id::text' : 'r.id'} <> $${String(params.push(excludeRunId))}`;
-  const ownedEnvExtract = dialect.jsonText('r.metadata', 'owned_worktree.envId');
-  const result = await pool.query<{ id: string; status: string }>(
-    `SELECT r.id, r.status
-     FROM remote_agent_workflow_runs r
-     LEFT JOIN remote_agent_conversations c ON c.id = r.conversation_id
-     WHERE (r.status NOT IN (${unclaimable}))
-       ${releaseFilter}
-       ${exclusion}
-       AND (${envIdExtract} = $1 OR ${ownedEnvExtract} = $1 OR ${conversationEnvMatch} = $1
-         OR EXISTS (SELECT 1 FROM remote_agent_isolation_environments e
-           WHERE ${postgres ? 'e.id::text' : 'e.id'} = $1 AND e.codebase_id = r.codebase_id AND e.working_path = r.working_path))
-     ORDER BY r.started_at DESC
-     LIMIT 1`,
-    params
-  );
-  const row = result.rows[0];
-  return row ? { id: row.id, status: readWorkflowRunStatus(row.id, row.status) } : null;
 }
 
 /**
@@ -605,8 +508,9 @@ export async function findStaleEnvironments(
   const ageBasedIds = getRegisteredPlatformPolicies()
     .filter(policy => policy.workspaceRetention === 'age-based')
     .map(policy => policy.id);
+  const params: unknown[] = [staleDays, staleDays];
   const retentionFilter = ageBasedIds.length
-    ? `AND e.created_by_platform IN (${ageBasedIds.map((_, index) => `$${index + 3}`).join(', ')})`
+    ? `AND e.created_by_platform IN (${sqlInList(params, ageBasedIds)})`
     : 'AND 1 = 0';
 
   const result = await pool.query<EnvironmentWithCodebasePath>(
@@ -622,7 +526,7 @@ export async function findStaleEnvironments(
            AND conv.last_activity_at > ${staleActivityThreshold}
        )
        AND e.created_at < ${staleCreationThreshold}`,
-    [staleDays, staleDays, ...ageBasedIds]
+    params
   );
   return result.rows.map(normalizeEnvironmentWithCodebase);
 }
@@ -693,7 +597,7 @@ export async function listByCodebaseWithAge(
  * List active CONTAINER isolation environments (folder-project container backend),
  * newest first, with the codebase name and age in days. This inventory serves
  * both listing and cleanup. Listing's environment-ID run match is display-only;
- * cleanup separately checks wider ownership via {@link getLiveRunOwningEnv}.
+ * cleanup separately reads its holders through readCheckoutHolders.
  */
 export async function listActiveContainerEnvironments(): Promise<
   readonly (IsolationEnvironmentRow & {
@@ -726,8 +630,9 @@ export function createIsolationStore(): IIsolationStore {
     create: (env: CreateEnvironmentParams) => create(env),
     updateStatus,
     updateMetadata,
-    markWorktreeDestroyed,
-    withWorktreeRegistration,
+    readCheckoutHolder: async (envId, options) =>
+      (await readCheckoutHolders(envId, options)).holder,
+    withCheckoutRemoval,
     countActiveByCodebase,
   };
 }

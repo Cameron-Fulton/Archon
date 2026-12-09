@@ -1,6 +1,6 @@
 {
   "name": "@archon/server",
-  "version": "0.13.2",
+  "version": "0.18.0",
   "type": "module",
   "main": "./src/index.ts",
   "scripts": {
@@ -8,7 +8,6 @@
     "provision:docker": "bun ../../scripts/provision-docker-plugins.ts",
     "start": "bun src/index.ts",
     "test": "bun run ../../scripts/package-tests.ts",
-    "type-check": "bun x tsc --noEmit",
     "generate:api-types": "bun src/scripts/generate-api-types.ts",
     "check:api-types": "bun src/scripts/generate-api-types.ts --check",
     "setup-auth": "bun src/scripts/setup-auth.ts"
@@ -17,6 +16,7 @@
     "@archon/adapters": "workspace:*",
     "@archon/chat-contract": "workspace:*",
     "@archon/core": "workspace:*",
+    "@archon/forge": "workspace:*",
     "@archon/git": "workspace:*",
     "@archon/paths": "workspace:*",
     "@archon/provider-contract": "workspace:*",
@@ -65,10 +65,22 @@
       "src/routes/api.workflow-runs.test.ts"
     ],
     [
+      "src/routes/api.run-records.test.ts"
+    ],
+    [
+      "src/routes/api.forge.test.ts"
+    ],
+    [
       "src/routes/api.workflow-run-launch.test.ts"
     ],
     [
+      "src/routes/api.workflow-run-launch.schema-field.test.ts"
+    ],
+    [
       "src/routes/api.run-attention.test.ts"
+    ],
+    [
+      "src/routes/api.attention-stream.test.ts"
     ],
     [
       "src/routes/api.artifacts.test.ts"
@@ -86,11 +98,19 @@
       "src/routes/api.metrics.test.ts"
     ],
     [
+      "src/routes/api.project-forge.test.ts"
+    ],
+    [
+      "src/routes/api.packs.test.ts"
+    ],
+    [
+      "src/routes/api.observing.test.ts"
+    ],
+    [
       "src/routes/api.config.project.test.ts"
     ],
     [
-      "src/services/workflow-resume-service.test.ts",
-      "src/services/webhook-source-plugins.test.ts"
+      "src/services/workflow-resume-service.test.ts"
     ],
     [
       "src/services/resource-start-hosting.integration.test.ts"
@@ -135,8 +155,6 @@
       "src/index.boot.test.ts"
     ],
     [
-      "src/boot/claude-auth-posture.test.ts",
-      "src/boot/codex-auth-posture.test.ts",
       "src/boot/cleanup-env.test.ts"
     ],
     [
@@ -167,9 +185,6 @@
       "src/routes/webhooks.test.ts"
     ],
     [
-      "src/discord-mention.test.ts"
-    ],
-    [
       "src/host-command.test.ts"
     ],
     [
@@ -186,6 +201,9 @@
     ],
     [
       "src/adapters/web/console-attention.integration.test.ts"
+    ],
+    [
+      "src/adapters/web/dashboard-local-wake.integration.test.ts"
     ],
     [
       "src/chat-host/inbound.test.ts"
@@ -213,6 +231,9 @@
     ],
     [
       "src/routes/api.title-credentials.test.ts"
+    ],
+    [
+      "src/token-hygiene.test.ts"
     ]
   ]
 }

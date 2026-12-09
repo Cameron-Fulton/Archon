@@ -8,46 +8,54 @@
  * - Content blocks are typed via inline assertions for clarity
  *
  * Authentication:
- * - Credentials reach the subprocess via process.env (already cleaned by
- *   stripCwdEnv) PLUS any per-request `requestOptions.env` (per-user delivered
- *   keys/subscriptions), merged LAST so it wins. `buildProviderSubprocessEnv` does NOT
- *   filter tokens. Explicit per-request credentials and Factory work-order grants
- *   own the Claude subprocess credential.
- * - CLAUDE_USE_GLOBAL_AUTH is an Archon-only boot sentinel (set for solo
- *   installs with no creds — see server/src/boot/claude-auth-posture.ts). The
- *   Claude CLI itself ignores it; it neither gates nor filters env here.
+ * - Credentials reach the subprocess via process.env (host runs only, already
+ *   cleaned by stripCwdEnv) PLUS any per-request `requestOptions.env`, merged LAST.
+ *   A delivered per-user credential (`userCredentialEnvKeys`) replaces every
+ *   install-wide Claude credential, and in Factory work-order mode the granted login
+ *   owns the subprocess credential (./credential-env.ts). `buildRequestSubprocessEnv`
+ *   logs `claude.credential_input` from that final env: what Archon handed Claude Code,
+ *   not which source Claude Code then picks (its settings or a cloud backend can
+ *   still decide).
  *
  * Binary resolution:
  * - In compiled binaries, `pathToClaudeCodeExecutable` is resolved from
  *   `CLAUDE_BIN_PATH` env or `assistants.claude.claudeBinaryPath` config;
  *   see ./binary-resolver.ts. In dev mode the resolver returns undefined
  *   and the SDK picks its bundled per-platform native binary (Mach-O/ELF/PE
- *   from `@anthropic-ai/claude-agent-sdk-<platform>` optional dep). Pre-0.2.x
- *   SDKs shipped `cli.js` in the package and dev mode resolved that JS file;
- *   the SDK switched to native binaries in the 0.2.x series. See
- *   `shouldPassNoEnvFile` for the implications on the `--no-env-file` flag.
+ *   from `@anthropic-ai/claude-agent-sdk-<platform>` optional dep). See
+ *   `shouldPassNoEnvFile` for the `--no-env-file` flag.
  */
-import type { CredentialStatus, ProviderDiagnostics } from '@archon/provider-contract';
+import type {
+  CredentialStatus,
+  ProviderCredentialInput,
+  ProviderDiagnostics,
+} from '@archon/provider-contract';
 import {
   query,
   type Options,
   type HookCallback,
   type PostToolUseFailureHookInput,
   type PostToolUseHookInput,
-  type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
+import { createQueryInput } from './query-input';
 import type {
   IAgentProvider,
   SendQueryOptions,
   MessageChunk,
   ProviderCapabilities,
 } from '../types';
-import { sessionPreview, truncateToolOutput } from '@archon/provider-contract';
+import { sessionPreview, systemPromptText, truncateToolOutput } from '@archon/provider-contract';
 import { parseClaudeConfig, resolveSettingSources } from './config';
 import { CLAUDE_CAPABILITIES } from './capabilities';
 import { buildContainerSpawn } from './container-spawn';
 import { checkClaudeNativeAuth } from './native-auth';
-import { buildClaudeSubprocessEnv, managedClaudeSettings } from './credential-env';
+import {
+  buildClaudeSubprocessEnv,
+  CLOUD_SELECTOR_KEYS,
+  COMPETING_AUTH_KEYS,
+  deliveredClaudeCredential,
+  managedClaudeSettings,
+} from './credential-env';
 import { resolveClaudeBinaryPath, resolveClaudeBinaryWithSource } from './binary-resolver';
 import { ClassifiedProviderError } from '../shared/failure';
 import { buildArchonMcpServer, ARCHON_TOOL_SERVER } from './native-tools';
@@ -61,12 +69,18 @@ import {
 import { withResumedOutcome, resumedOutcome } from '../shared/resumed';
 import { closeOpenToolCalls } from '../shared/tool-calls';
 import { diagnoseBinary } from '../shared/binary-diagnostics';
-import { buildPluginListCommand, readClaudePluginIds, withPluginScopeCheck } from './plugins';
+import {
+  buildPluginListCommand,
+  type PluginScope,
+  readClaudePluginInventory,
+  withPluginScopeCheck,
+} from './plugins';
 import type { SETTING_SOURCES } from '@archon/paths/skills';
 import { ClaudeFirstEventTimeoutError, thrownErrorChunks } from './failure';
-import { applyNodeConfig, isWorkflowNode } from './node-config';
+import { applyNodeConfig } from './node-config';
 import { requireMcpConnections } from '../mcp/readiness';
 import { streamClaudeMessages, type ToolResultEntry } from './stream';
+import { holdTurnEndWhileSubtasksRun, OpenSubtasks } from './structured-output-hold';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -75,23 +89,35 @@ function getLog(): ReturnType<typeof createLogger> {
   return cachedLog;
 }
 
+/**
+ * Logs the credential input in the final subprocess env: key names only, never values.
+ * The fields are the contract's `ProviderCredentialInput`, so the event crosses the
+ * provider process boundary to the host log.
+ */
+function logCredentialInput(env: NodeJS.ProcessEnv, delivered: string | undefined): void {
+  // Names every forwarded key; which one Claude Code uses is its precedence, not Archon's.
+  const credentialKeys = delivered
+    ? [delivered]
+    : [...COMPETING_AUTH_KEYS, ...CLOUD_SELECTOR_KEYS].filter(key => env[key]);
+  const credentialInput: ProviderCredentialInput = delivered
+    ? 'delivered'
+    : credentialKeys.length > 0
+      ? 'forwarded'
+      : 'none';
+  getLog().info({ credentialInput, credentialKeys }, 'claude.credential_input');
+}
+
 export function buildRequestSubprocessEnv(
   requestOptions: SendQueryOptions | undefined
 ): NodeJS.ProcessEnv {
+  // A delivered per-user credential, or in work-order mode the Factory's granted login, is
+  // bound here and replaces every other credential (./credential-env.ts).
   const env = buildClaudeSubprocessEnv(requestOptions);
-  if (requestOptions?.execContext?.kind !== 'container') {
-    const authMode =
-      managedClaudeSettings(env) ||
-      process.env.CLAUDE_CODE_OAUTH_TOKEN ||
-      process.env.CLAUDE_API_KEY
-        ? 'explicit'
-        : 'global';
-    getLog().info(
-      { authMode },
-      authMode === 'global' ? 'using_global_auth' : 'using_explicit_tokens'
-    );
-  }
-  // Ask Claude Code to report recognized startup refusals as structured results.
+  logCredentialInput(env, deliveredClaudeCredential(requestOptions));
+  // Without this, Claude Code reports some refusals to start (an invalid proxy URL, for
+  // one) only on stderr and exits 1, which reads as a crashed process and is retried.
+  // With it, every refusal with a known cause also ends in an error result carrying
+  // `startup_failure_reason`, which classifyClaudeErrorResult turns into a failure class.
   env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = '1';
   return env;
 }
@@ -104,14 +130,21 @@ export function buildRequestSubprocessEnv(
  * brings its own `systemPrompt`, and a chat turn's append lists the codebases
  * and workflows as they are now.
  */
-export function withPerRequestSystemPrompt(
-  systemPrompt: Options['systemPrompt']
-): Options['systemPrompt'] {
-  if (systemPrompt === undefined) return undefined;
-  if (typeof systemPrompt === 'string' || Array.isArray(systemPrompt)) {
-    return { type: 'custom', prompt: systemPrompt, snapshot: false };
+function claudeSystemPrompt(requestOptions: SendQueryOptions | undefined): Options['systemPrompt'] {
+  if (requestOptions?.systemPrompt !== undefined) {
+    return {
+      type: 'custom',
+      prompt: systemPromptText(requestOptions.systemPrompt),
+      snapshot: false,
+    };
   }
-  return { ...systemPrompt, snapshot: false };
+  const { appendSystemPrompt } = requestOptions ?? {};
+  return {
+    type: 'preset',
+    preset: 'claude_code',
+    ...(appendSystemPrompt !== undefined ? { append: appendSystemPrompt } : {}),
+    snapshot: false,
+  };
 }
 
 function getFirstEventTimeoutMs(): number {
@@ -221,14 +254,9 @@ const BUN_JS_EXTENSIONS = ['.js', '.mjs', '.cjs'] as const;
  * its env autoload. For native Claude Code binaries the flag is meaningless
  * and, worse, gets handed to the binary which rejects unknown options.
  *
- * The dev-mode `cliPath === undefined` path used to imply "JS executable"
- * because the SDK shipped `cli.js` inside its package. SDK 0.2.x switched
- * to per-platform native binaries (e.g. `@anthropic-ai/claude-agent-sdk-darwin-arm64/claude`),
- * so dev mode now resolves to a native executable and the historical
- * `undefined → true` heuristic is unsafe. Only return `true` when we have
- * an explicit Bun-runnable JS path (`.js`/`.mjs`/`.cjs`) — i.e. when the
- * operator pointed Archon at a legacy Bun/Node-runnable cli script.
- * Otherwise return `false`.
+ * Dev mode (`cliPath === undefined`) resolves to the SDK's native binary, so
+ * only an explicit Bun-runnable JS path (`.js`/`.mjs`/`.cjs`) the operator
+ * pointed Archon at returns `true`.
  *
  * Safety: target-repo `.env` leaks are prevented by `stripCwdEnv()` in
  * `@archon/paths` (#1067), which deletes CWD `.env` keys from
@@ -256,6 +284,7 @@ function buildBaseClaudeOptions(
   controller: AbortController,
   stderrLines: string[],
   toolResultQueue: ToolResultEntry[],
+  openSubtasks: OpenSubtasks,
   env: NodeJS.ProcessEnv,
   cliPath: string | undefined,
   settingSources: (typeof SETTING_SOURCES)[number][]
@@ -309,13 +338,7 @@ function buildBaseClaudeOptions(
       : {}),
     permissionMode: 'bypassPermissions',
     allowDangerouslySkipPermissions: true,
-    systemPrompt: requestOptions?.systemPrompt ?? {
-      type: 'preset',
-      preset: 'claude_code',
-      ...(requestOptions?.appendSystemPrompt !== undefined
-        ? { append: requestOptions.appendSystemPrompt }
-        : {}),
-    },
+    systemPrompt: claudeSystemPrompt(requestOptions),
     settingSources,
     // Opt into the SDK's hook lifecycle frames so that tool-scoped hooks
     // (PreToolUse / PostToolUse / Stop / etc.) reach the workflow audit
@@ -325,7 +348,12 @@ function buildBaseClaudeOptions(
     // enables (`hook_progress`) falls through — it is only emitted for
     // async hooks, which Archon does not register today.
     includeHookEvents: true,
-    hooks: buildToolCaptureHooks(toolResultQueue),
+    hooks: {
+      ...buildToolCaptureHooks(toolResultQueue),
+      ...(requestOptions?.outputFormat !== undefined
+        ? { Stop: [holdTurnEndWhileSubtasksRun(openSubtasks)] }
+        : {}),
+    },
     stderr: collectStderr(stderrLines, stderrSecrets),
   };
 }
@@ -493,26 +521,12 @@ function maskSecretStart(text: string, secrets: readonly string[]): string {
   return text;
 }
 
+/** Keeps and logs one finished stderr line, already redacted by the caller. */
 function reportStderrLine(stderrLines: string[], output: string): void {
   if (!output) return;
   stderrLines.push(output);
-
-  const isError =
-    output.toLowerCase().includes('error') ||
-    output.toLowerCase().includes('fatal') ||
-    output.toLowerCase().includes('failed') ||
-    output.toLowerCase().includes('exception') ||
-    output.includes('at ') ||
-    output.includes('Error:');
-
-  const isInfoMessage =
-    output.includes('Spawning Claude Code') ||
-    output.includes('--output-format') ||
-    output.includes('--permission-mode');
-
-  if (isError && !isInfoMessage) {
-    getLog().error({ stderr: output }, 'subprocess_error');
-  }
+  // One fixed level: stderr is prose, and a failed turn already carries it as evidence.
+  getLog().debug({ stderr: output }, 'subprocess_stderr');
 }
 
 // ─── Tool Capture Hooks ──────────────────────────────────────────────────
@@ -568,23 +582,34 @@ function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hoo
   };
 }
 
-/** The per-query state the SDK options write into. */
+/** The per-query state the SDK options write into or read. */
 interface QueryRun {
   controller: AbortController;
   stderrLines: string[];
   toolResultQueue: ToolResultEntry[];
+  openSubtasks: OpenSubtasks;
 }
 
 /**
  * The SDK options for one query: base options, the node's config, delivered
  * credentials, native tools and the resume target. Yields the node config's warnings.
+ * Returns the plugin scope the session must be checked against when the node
+ * config applied one (a workflow node).
  */
 async function* buildQueryOptions(
   cwd: string,
   resumeSessionId: string | undefined,
   requestOptions: SendQueryOptions | undefined,
   run: QueryRun
-): AsyncGenerator<MessageChunk, { options: Options; env: NodeJS.ProcessEnv; mcpNames: string[] }> {
+): AsyncGenerator<
+  MessageChunk,
+  {
+    options: Options;
+    env: NodeJS.ProcessEnv;
+    mcpNames: string[];
+    pluginScope: PluginScope | undefined;
+  }
+> {
   const isContainerRun = requestOptions?.execContext?.kind === 'container';
   const assistantDefaults = parseClaudeConfig(requestOptions?.assistantConfig ?? {});
 
@@ -612,11 +637,13 @@ async function* buildQueryOptions(
     run.controller,
     run.stderrLines,
     run.toolResultQueue,
+    run.openSubtasks,
     env,
     resolvedCliPath,
     [...settingSources]
   );
 
+  let pluginScope: PluginScope | undefined;
   if (requestOptions?.nodeConfig) {
     const skillSearch = {
       env,
@@ -624,13 +651,13 @@ async function* buildQueryOptions(
       includeUser: !isContainerRun && settingSources.includes('user'),
       isContainer: isContainerRun,
     };
-    const nodeConfigWarnings = await applyNodeConfig(
+    const applied = await applyNodeConfig(
       options,
       requestOptions.nodeConfig,
       cwd,
       skillSearch,
       () =>
-        readClaudePluginIds(
+        readClaudePluginInventory(
           buildPluginListCommand({
             cliPath: resolvedCliPath,
             cwd,
@@ -639,7 +666,8 @@ async function* buildQueryOptions(
           })
         )
     );
-    for (const warning of nodeConfigWarnings) {
+    pluginScope = applied.pluginScope;
+    for (const warning of applied.warnings) {
       yield { type: 'warning', ...warning };
     }
   }
@@ -651,7 +679,6 @@ async function* buildQueryOptions(
       ...managedSettings,
     };
   }
-  options.systemPrompt = withPerRequestSystemPrompt(options.systemPrompt);
 
   const mcpNames = Object.keys(options.mcpServers ?? {});
   if (requestOptions?.nativeTools && requestOptions.nativeTools.length > 0) {
@@ -664,7 +691,7 @@ async function* buildQueryOptions(
     registerNativeTools(options, requestOptions.nativeTools);
   }
   setResumeTarget(options, cwd, resumeSessionId, requestOptions?.forkSession);
-  return { options, env, mcpNames };
+  return { options, env, mcpNames, pluginScope };
 }
 
 /**
@@ -696,45 +723,6 @@ function setResumeTarget(
   } else {
     getLog().debug({ cwd }, 'starting_new_session');
   }
-}
-
-function trackSubtask(
-  openSubtaskIds: Set<string>,
-  chunk: Extract<MessageChunk, { type: 'subtask' }>
-): void {
-  if (chunk.status === 'started' || chunk.status === 'running') openSubtaskIds.add(chunk.taskId);
-  else openSubtaskIds.delete(chunk.taskId);
-}
-
-function createQueryInput(
-  prompt: string,
-  resumeSessionId: string | undefined,
-  signal: AbortSignal
-): {
-  messages: AsyncGenerator<SDKUserMessage>;
-  admit: () => void;
-  close: () => void;
-} {
-  const admission = Promise.withResolvers<boolean>();
-  const closed = Promise.withResolvers<void>();
-  async function* messages(): AsyncGenerator<SDKUserMessage> {
-    if (!(await admission.promise) || signal.aborted) return;
-    yield {
-      type: 'user',
-      message: { role: 'user', content: prompt },
-      parent_tool_use_id: null,
-      session_id: resumeSessionId ?? '',
-    };
-    await closed.promise;
-  }
-  return {
-    messages: messages(),
-    admit: () => admission.resolve(true),
-    close: () => {
-      admission.resolve(false);
-      closed.resolve();
-    },
-  };
 }
 
 /**
@@ -835,7 +823,7 @@ export class ClaudeProvider implements IAgentProvider {
     let resultReported = false;
     let closeInput: (() => void) | undefined;
     let preparedQuery: ReturnType<typeof query> | undefined;
-    const openSubtaskIds = new Set<string>();
+    const openSubtasks = new OpenSubtasks();
     let callEnvSecrets: string[] = [];
     let callLoginValues: string[] = [];
 
@@ -844,7 +832,7 @@ export class ClaudeProvider implements IAgentProvider {
         throw new Error('Query aborted');
       }
       const toolResultQueue: ToolResultEntry[] = [];
-      const { options, env, mcpNames } = yield* buildQueryOptions(
+      const { options, env, mcpNames, pluginScope } = yield* buildQueryOptions(
         cwd,
         resumeSessionId,
         requestOptions,
@@ -852,12 +840,18 @@ export class ClaudeProvider implements IAgentProvider {
           controller,
           stderrLines,
           toolResultQueue,
+          openSubtasks,
         }
       );
       callEnvSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
       callLoginValues = claudeLoginValues(env);
 
-      const input = createQueryInput(prompt, resumeSessionId, controller.signal);
+      const input = createQueryInput(
+        prompt,
+        resumeSessionId,
+        controller.signal,
+        requestOptions?.turnMessages
+      );
       closeInput = input.close;
       controller.signal.addEventListener('abort', closeInput, { once: true });
       const spendBaseline = await readSessionSpendBaseline(resumeSessionId, {
@@ -878,10 +872,9 @@ export class ClaudeProvider implements IAgentProvider {
         yield* awaitMcpReadiness(rawEvents, mcpNames, controller, firstEventTimeoutMs, diagnostics);
       }
       input.admit();
-      const nodeConfig = requestOptions?.nodeConfig;
       const events = withFirstMessageTimeout(
-        isWorkflowNode(nodeConfig)
-          ? withPluginScopeCheck(rawEvents, nodeConfig.plugins ?? [])
+        pluginScope
+          ? withPluginScopeCheck(rawEvents, pluginScope, requestOptions?.nodeConfig?.nodeId)
           : rawEvents,
         controller,
         firstEventTimeoutMs,
@@ -906,7 +899,7 @@ export class ClaudeProvider implements IAgentProvider {
           isContainerRun,
         });
         if (chunk.type === 'result') resultReported = true;
-        else if (chunk.type === 'subtask') trackSubtask(openSubtaskIds, chunk);
+        else if (chunk.type === 'subtask') openSubtasks.track(chunk);
         // What the agent and its commands print (tool output, text, results) can carry the bound
         // login, which an agent's command can read from its parent's environment: every chunk is
         // redacted against the call's credential values before Archon stores or shows it.
@@ -926,7 +919,7 @@ export class ClaudeProvider implements IAgentProvider {
         stderr: stderrLines.join('\n'),
         hostCwd,
         resultReported,
-        subtasksOpen: openSubtaskIds.size > 0,
+        subtasksOpen: openSubtasks.size > 0,
       });
     } finally {
       closeInput?.();

@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, expect, test as bunTest } from 'bun:test';
-import { link, mkdir, mkdtemp, symlink } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { removeTempTree, skipCompiledBinaryTests } from '@archon/paths/test-utils';
-import { discoverPlugins } from './discovery';
+import { discoverPlugins, executableName } from './discovery';
 import { compileDiscoveryPlugin } from './fixtures/compile-discovery-plugin';
 import { dispatchForge } from './dispatch';
 import { runForgeReadConformance } from './outbound-conformance';
@@ -167,4 +167,55 @@ test('discovers and runs an independently installed executable outside the sourc
   } finally {
     await removeTempTree(root);
   }
+});
+
+test('a file on PATH contributes no plugins and never fails discovery', async () => {
+  // A PATH entry that is a regular file, such as a binary exported into PATH in place of
+  // its directory, is skipped: one such entry must not fail every forge operation.
+  const root = await mkdtemp(join(tmpdir(), 'forge-discovery-file-'));
+  try {
+    const healthy = join(root, 'healthy');
+    await mkdir(healthy);
+    await link(compiledFixture, join(healthy, `archon-forge-healthy${exe}`));
+    const pathEntry = join(root, 'not-a-dir');
+    await writeFile(pathEntry, '#!/bin/sh\nexit 0\n');
+    const discovery = await discoverPlugins({
+      config: { pluginDirs: [healthy], scanPath: true },
+      env: { PATH: [pathEntry, healthy].join(delimiter) },
+    });
+    expect(discovery.byHost.has('healthy.example')).toBe(true);
+  } finally {
+    await removeTempTree(root);
+  }
+});
+
+test('a configured plugin directory that cannot be read fails discovery and names it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'forge-discovery-file-'));
+  try {
+    const notADirectory = join(root, 'not-a-dir');
+    await writeFile(notADirectory, '');
+    await expect(
+      discoverPlugins({ config: { pluginDirs: [notADirectory], scanPath: false }, env: {} })
+    ).rejects.toThrow(notADirectory);
+  } finally {
+    await removeTempTree(root);
+  }
+});
+
+bunTest('an executable name installs the plugin it names, or is skipped', () => {
+  const kelvin = '\u212A'; // KELVIN SIGN: Unicode lowercasing turns it into ASCII `k`.
+  const cases: [string, NodeJS.Platform, string | undefined][] = [
+    ['archon-forge-github', 'linux', 'github'],
+    ['archon-forge-GitHub', 'linux', 'github'],
+    ['archon-forge-x.exe', 'linux', 'x'],
+    ['archon-forge-GitHub.EXE', 'win32', 'github'],
+    ['archon-forge-github', 'win32', undefined],
+    [`archon-forge-${kelvin}`, 'linux', undefined],
+    [`archon-forge-${kelvin}.exe`, 'win32', undefined],
+    ['archon-forge-bad_name', 'linux', undefined],
+    ['archon-forge-.exe', 'linux', undefined],
+    ['forge-github', 'linux', undefined],
+  ];
+  for (const [entry, platform, name] of cases)
+    expect([entry, platform, executableName(entry, platform)]).toEqual([entry, platform, name]);
 });

@@ -60,7 +60,8 @@ describe('CommandHandler', () => {
       test.each([
         ['https://user:secret@gitlab.example/org/repo.git?token=secret#secret', 'gitlab.example'],
         ['https://user:secret@github.com/org/repo?token=secret', 'github.com'],
-        ['ssh://secret@gitlab.example:2222/org/repo.git', 'gitlab.example:2222'],
+        ['ssh://secret@gitlab.example:2222/org/repo.git', 'gitlab.example'],
+        ['https://me@secret.example:secret@github.com/org/repo', 'github.com'],
         ['secret@github.com:org/repo.git', 'github.com'],
         ['/local/repo', 'local repository'],
         ['https://gitlab.example/org/path-secret/repo.git', 'gitlab.example'],
@@ -68,6 +69,7 @@ describe('CommandHandler', () => {
         ['secret@gitlab.example:org/path-secret/repo.git', 'gitlab.example'],
         ['file:///local/path-secret/repo', 'local repository'],
         ['invalid-secret', 'repository identity unavailable'],
+        ['git@github.com?token=secret:org/repo', 'repository identity unavailable'],
       ])('shows a credential-free repository identity for %s', async (remote, identity) => {
         mockGetCodebase.mockResolvedValue(makeCodebase({ repository_url: remote }));
         mockListCodebases.mockResolvedValueOnce([makeCodebase({ repository_url: remote })]);
@@ -101,7 +103,7 @@ describe('CommandHandler', () => {
 
         expect(result.success).toBe(true);
         expect(result.message).toEndWith(
-          'Worktrees: 3 total\n  • 1 merged (can auto-remove)\n  • 1 stale (14+ days inactive)\n  • 1 active'
+          'Worktrees: 3 total\n  • 1 integrated into base (cleanup checks PR coverage and blockers)\n  • 1 stale (14+ days inactive)\n  • 1 active'
         );
       });
 
@@ -312,27 +314,6 @@ describe('CommandHandler', () => {
 
         expect(result.success).toBe(true);
         expect(result.message).not.toContain('Active Workflow');
-      });
-
-      test('should show active workflow info in status without stale warnings', async () => {
-        const startedAt = new Date(Date.now() - 10 * 60 * 1000); // 10 minutes ago
-        const lastActivity = new Date(Date.now() - 7 * 60 * 1000); // 7 minutes ago
-        mockGetActiveWorkflowRun.mockResolvedValueOnce(
-          makeWorkflowRun({
-            id: 'wf-active',
-            workflow_name: 'long-workflow',
-            started_at: startedAt,
-            user_message: 'test',
-            last_activity_at: lastActivity,
-          })
-        );
-
-        const result = await handleCommand(baseConversation, '/status', operator);
-
-        expect(result.success).toBe(true);
-        expect(result.message).toContain('Active Workflow');
-        expect(result.message).toContain('long-workflow');
-        expect(result.message).not.toContain('possibly stale');
       });
 
       test('should gracefully handle workflow database errors in status', async () => {

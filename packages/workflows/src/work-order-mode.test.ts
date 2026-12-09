@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import {
   buildAiNodeEnvironment,
   buildExecNodeEnvironment,
+  hostCliEnvironment,
   hostWorkOrderMode,
   type ExecNodeEnvironmentContext,
   type NodeExecutionIdentity,
@@ -48,6 +49,10 @@ const executionIdentity: NodeExecutionIdentity = {
   attempt: { id: 'att-1', startedAt: '2026-10-16T00:00:00.000Z' },
 };
 
+// A container run: its CLI bag is an empty command and no search path, so no shim is written.
+const containerExec = { kind: 'container', containerId: 'runner' } as const;
+const containerCliEnv = (): Record<string, string> => hostCliEnvironment(containerExec, {});
+
 const shellContext = (inputs?: Record<string, unknown>): ShellInputContext => ({
   workflowRun: {
     id: 'run-1',
@@ -79,7 +84,7 @@ describe('host ARCHON_WORK_ORDER_MODE environment enforcement', () => {
     const node: DagNode = { id: 'check', kind: 'exec', runtime: 'sh', script: 'true' };
     const env = buildNodeShellEnvironment(
       node,
-      shellContext({ work_order_mode: 'false' }),
+      { ...shellContext({ work_order_mode: 'false' }), execContext: containerExec },
       { ARCHON_WORK_ORDER_MODE: '0', OTHER_VAR: 'kept' },
       baseExecContext
     );
@@ -95,10 +100,10 @@ describe('host ARCHON_WORK_ORDER_MODE environment enforcement', () => {
     process.env.ARCHON_WORK_ORDER_MODE = 'true';
     const repoEnvVars = { ARCHON_WORK_ORDER_MODE: '0', CUSTOM: 'value' };
     // Mirrors agent.ts / loop.ts where aiNodeEnvironment spreads after nodeOptions.env,
-    // and container runs pass cliCommand = undefined.
+    // and container runs pass hostCliEnvironment's empty-command bag.
     const mergedContainerEnv: Record<string, string> = {
       ...repoEnvVars,
-      ...buildAiNodeEnvironment(executionIdentity, undefined),
+      ...buildAiNodeEnvironment(executionIdentity, containerCliEnv()),
     };
     expect(mergedContainerEnv.ARCHON_WORK_ORDER_MODE).toBe('1');
     expect(mergedContainerEnv.ARCHON_CLI_COMMAND).toBe('');
@@ -109,14 +114,14 @@ describe('host ARCHON_WORK_ORDER_MODE environment enforcement', () => {
     delete process.env.ARCHON_WORK_ORDER_MODE;
     const execEnv = buildExecNodeEnvironment({ ...baseExecContext, inputEnvKeys: [] });
     expect(execEnv).not.toHaveProperty('ARCHON_WORK_ORDER_MODE');
-    const aiEnv = buildAiNodeEnvironment(executionIdentity, undefined);
+    const aiEnv = buildAiNodeEnvironment(executionIdentity, containerCliEnv());
     expect(aiEnv).not.toHaveProperty('ARCHON_WORK_ORDER_MODE');
 
     process.env.ARCHON_WORK_ORDER_MODE = 'bogus';
     expect(() => buildExecNodeEnvironment({ ...baseExecContext, inputEnvKeys: [] })).toThrow(
       'ARCHON_WORK_ORDER_MODE must be'
     );
-    expect(() => buildAiNodeEnvironment(executionIdentity, undefined)).toThrow(
+    expect(() => buildAiNodeEnvironment(executionIdentity, containerCliEnv())).toThrow(
       'ARCHON_WORK_ORDER_MODE must be'
     );
   });

@@ -10,12 +10,14 @@ import type { ResolvedWorkflowPolicy } from './schemas/run-config';
  */
 import type {
   CredentialStatus,
+  ProviderDefaults,
+  ProviderDescriptor,
   ProviderRegistry,
   StoredCredentialKind,
 } from '@archon/provider-contract';
 import type { IWorkflowStore, WorkflowStoreKind } from './store';
 import type { ModelReasoningEffort, WebSearchMode } from './schemas';
-import type { AttentionOption } from './schemas/wait-node';
+import { OTHER_ATTENTION_OPTION, type AttentionOption } from './schemas/wait-node';
 import {
   describeAttentionRecommendation,
   legacyOccurrenceStep,
@@ -24,16 +26,21 @@ import {
 } from './schemas/workflow-run';
 import type { WorktreeDisposition } from './schemas/terminal-record';
 import type {
+  AsksCheckout,
+  LinkedRunEndedStart,
+  SourceReceiptAcceptance,
+} from './schemas/resource-start';
+import type { RunCompletedOutcome } from './schemas';
+import type { JsonValue } from './output-ref';
+import type { OutcomeForm } from './completed-outcome';
+import type {
   IAgentProvider,
-  MessageChunk,
   ProviderChunk,
   ProviderEvent,
-  TokenUsage,
   SendQueryOptions,
-  NodeConfig,
   ProviderDefaultsMap,
-  ProviderCapabilities,
 } from '@archon/provider-contract';
+import type { UserAiPrefsLayer } from './base-ai-profile';
 import type { RawAliasesConfig, RawTiersConfig } from './model-validation';
 import type {
   WorkflowRunConfigLayer,
@@ -49,20 +56,6 @@ export const MANAGED_PROVIDER_CREDENTIAL_RELATIVE_PATHS = [
   PI_AUTH_JSON_RELATIVE_PATH,
 ] as const;
 
-// Re-export provider types so existing workflow engine consumers don't break
-export type {
-  IAgentProvider,
-  MessageChunk,
-  TokenUsage,
-  SendQueryOptions,
-  NodeConfig,
-  ProviderDefaultsMap,
-  ProviderCapabilities,
-};
-
-// Backwards compat alias — deprecated, prefer direct import from @archon/provider-contract
-export type WorkflowTokenUsage = TokenUsage;
-
 // ---------------------------------------------------------------------------
 // Platform message metadata
 // ---------------------------------------------------------------------------
@@ -73,10 +66,25 @@ export interface WorkflowMessageMetadata {
     | 'workflow_status'
     | 'workflow_dispatch_status'
     | 'isolation_context'
-    | 'workflow_result';
+    | 'workflow_result'
+    /** Marks where a chat reply the operator stopped was cut off. */
+    | 'chat_interrupted';
   segment?: 'new' | 'auto';
   workflowDispatch?: { workerConversationId: string; workflowName: string };
   workflowResult?: { workflowName: string; runId: string };
+  /**
+   * The message relays an agent node's own text, which the engine also records as
+   * `agent_message_chunk` provider events under `stepName`. A reader that shows those
+   * events can leave the message out instead of drawing the text twice. Engine notices,
+   * warnings and failures never carry it.
+   */
+  nodeText?: { stepName: string };
+  /**
+   * Every other engine send carries this instead of `nodeText`: the workflow engine stamps
+   * it on each message it sends, so a reader that finds either key knows the run marks its
+   * relays, and that an unmarked message is not one.
+   */
+  engineNotice?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -107,12 +115,23 @@ export interface IWorkflowPlatform {
    * core command handler parses, `/workflow <command>`.
    */
   formatWorkflowCommand?(command: string): string;
+  /**
+   * Optional: how an operator types the chat command `/workflow <command>` on this
+   * surface, when that differs from `formatWorkflowCommand`. Absent means the two are the
+   * same, as on Slack, whose `/archon-workflow` forwards to chat. The CLI differs: its
+   * workflow spelling is a native `archon workflow` route, whose arguments are not always
+   * the chat command's.
+   */
+  formatWorkflowChatCommand?(command: string): string;
   sendStructuredEvent?(conversationId: string, event: PlatformStructuredEvent): Promise<void>;
   emitRetract?(conversationId: string): Promise<void>;
 }
 
 /** The part of a surface that decides how an operator types a workflow command there. */
-export type WorkflowCommandSurface = Pick<IWorkflowPlatform, 'formatWorkflowCommand'>;
+export type WorkflowCommandSurface = Pick<
+  IWorkflowPlatform,
+  'formatWorkflowCommand' | 'formatWorkflowChatCommand'
+>;
 
 /**
  * Spell a workflow command (`cancel <id>`) the way the surface rendering the message
@@ -122,6 +141,26 @@ export type WorkflowCommandSurface = Pick<IWorkflowPlatform, 'formatWorkflowComm
 export function spellWorkflowCommand(surface: WorkflowCommandSurface, command: string): string {
   return surface.formatWorkflowCommand?.(command) ?? `/workflow ${command}`;
 }
+
+/**
+ * Spell the chat command `/workflow <command>` for the surface rendering the message.
+ * Chat help and usage list chat commands, so they use this rather than the workflow
+ * spelling, which on the CLI names a native route.
+ */
+export function spellWorkflowChatCommand(surface: WorkflowCommandSurface, command: string): string {
+  return surface.formatWorkflowChatCommand?.(command) ?? spellWorkflowCommand(surface, command);
+}
+
+/**
+ * How an operator types a workflow command in the CLI. The CLI's platform adapter, its
+ * renderers, and every other surface that prints a CLI command (the attention text the
+ * server serves) share this one spelling rather than each restating it.
+ */
+export const CLI_WORKFLOW_SURFACE: Required<WorkflowCommandSurface> = {
+  formatWorkflowCommand: command => `archon workflow ${command}`,
+  // `archon chat` takes chat commands in the chat grammar.
+  formatWorkflowChatCommand: command => spellWorkflowCommand({}, command),
+};
 
 /**
  * The notice for a run released because this host could not read its source (#4209).
@@ -157,7 +196,7 @@ export function attentionAnswerLines(
   surface: WorkflowCommandSurface,
   attention: Pick<
     Extract<RunAttention, { kind: 'attention' }>,
-    'runId' | 'form' | 'options' | 'occurrence' | 'recommendation'
+    'runId' | 'form' | 'options' | 'other' | 'occurrence' | 'recommendation'
   >
 ): string[] {
   const { runId, options, recommendation } = attention;
@@ -187,7 +226,9 @@ export function attentionAnswerLines(
         ...recommended,
         ...options.map(
           option =>
-            `${choice(option)}: ${does(option)}${command(`respond ${runId} ${option.id} [text]`)}`
+            `${choice(option)}: ${does(option)}${command(
+              `respond ${runId} ${option.id} ${attention.other === true && option.id === OTHER_ATTENTION_OPTION.id ? '<text>' : '[text]'}`
+            )}`
         ),
       ];
     case 'multi_select':
@@ -266,10 +307,47 @@ export interface StoredProviderCredential {
 
 export type ReleaseVerificationImages = (runId: string, containerEnvId: string) => Promise<void>;
 
+/** What the engine knows about a run at the moment it completes with an outcome. */
+export interface RunEndedFacts {
+  run: WorkflowRun;
+  /** The input names the ended workflow declares: its `inputs:` and its pack's settings. */
+  declaredInputs: readonly string[];
+  /** The form of the declared outcome, so a binding can be checked against it. */
+  outcomeForm: OutcomeForm;
+  outcome: RunCompletedOutcome;
+  /**
+   * The run's result: the value its terminal record holds as `returns` (see
+   * `recordedReturn`), undefined when the record has none.
+   */
+  result: JsonValue | undefined;
+  /** The run's own inputs, as `$INPUTS` saw them. */
+  inputs: Readonly<Record<string, JsonValue>>;
+}
+
+/** What the engine knows about a top-level run on an item at the moment it fails. */
+export interface RunFailedFacts {
+  run: WorkflowRun;
+  /** The input names the failed workflow declares: its `inputs:` and its pack's settings. */
+  declaredInputs: readonly string[];
+  /** The run's own inputs, as `$INPUTS` saw them. */
+  inputs: Readonly<Record<string, JsonValue>>;
+  /** Which failure of the run this is, from 1: a run resumed and failed again fails anew. */
+  failure: number;
+}
+
+/**
+ * The starts a completion causes: receipts for the ended run's own item, and linked
+ * starts the completing write resolves against the items linked to it.
+ */
+export interface RunEndedStarts {
+  receipts: readonly SourceReceiptAcceptance[];
+  linked: readonly LinkedRunEndedStart[];
+}
+
 export interface WorkflowDeps {
   /**
-   * Host cleanup after terminal execution; retains live writers and returns non-fatal warnings.
-   * Container cleanup requires a supplied effect or an explicitly bound host resource owner.
+   * Releases a terminal run's recorded verification images; retains live writers and returns
+   * non-fatal warnings. Container cleanup requires a supplied effect or a bound resource owner.
    */
   releaseRunResources?: (
     runId: string,
@@ -277,6 +355,37 @@ export interface WorkflowDeps {
   ) => Promise<void | string[]>;
   providers: ProviderRegistry;
   store: IWorkflowStore;
+  /**
+   * Optional: the starts a run's completion causes (run-ended bindings), as receipts and
+   * linked starts the completing write accepts in its own transaction. Absent, a
+   * completion causes none.
+   * It throws when a binding it must read is unreadable or invalid, and the run then
+   * fails naming the reason, so a completion never silently drops its hand-off.
+   */
+  runEndedStarts?: (ended: RunEndedFacts) => Promise<RunEndedStarts>;
+  /**
+   * Optional: the starts a run's failure causes (run-failed bindings), as receipts the
+   * failing write accepts in its own transaction. Absent, a failure causes none. A failure is
+   * never held back by its hand-off: when a binding cannot be read, the run fails without
+   * starts and the reason is reported.
+   */
+  runFailedStarts?: (failed: RunFailedFacts) => Promise<readonly SourceReceiptAcceptance[]>;
+  /**
+   * Optional: the checkout a run that completes leaving asks hands an asks-settled binding
+   * with `checkout: "asking-run"`, or leaving waits that a wake binding its pack declares
+   * with `checkout: "waiting-run"` follows (`waits`), read before the completing write,
+   * which records it on the run for the start that follows, and keeps the run's worktree
+   * for it. Undefined when the run leaves only asks and no such binding matches it.
+   * It throws when a binding it must read is unreadable, and the run then fails naming
+   * the reason, as for `runEndedStarts`.
+   */
+  asksCheckout?: (run: WorkflowRun, left: { waits: boolean }) => Promise<AsksCheckout | undefined>;
+  /**
+   * Optional: refuse a run before it starts when a run-ended binding its end could fire
+   * is broken (a missing stage, an undeclared outcome or input), and likewise an
+   * asks-settled binding its asks could fire. Throws the reason.
+   */
+  checkRunEndedBindings?: (run: WorkflowRun) => Promise<void>;
   /**
    * Optional: release the worktree a completed run created. `assess` runs before the
    * completion write and its result goes into the terminal record; it returns null when
@@ -299,15 +408,26 @@ export interface WorkflowDeps {
   /** Restore a previously sealed run-owned config layer during continuation. */
   unsealRunConfig?: (metadata: WorkflowRunConfigMetadata) => WorkflowRunConfigLayer;
   /**
+   * Read the provider defaults a run recorded, possibly written by a newer binary: drop the
+   * keys the provider refuses as unknown, refuse anything else as `run` does, and return the
+   * rest as recorded. Absent, the defaults must pass `run` whole, so a run recorded by a
+   * newer binary with a provider key this one does not know is refused.
+   */
+  readRecordedProviderDefaults?: (
+    provider: ProviderDescriptor,
+    defaults: ProviderDefaults
+  ) => ProviderDefaults;
+  /**
    * Optional: GitHub App mode. Absent in PAT mode / when not configured: the
    * subprocess inherits whatever GITHUB_TOKEN already lives on `process.env`
    * (the legacy behaviour), so solo installs see zero functional change.
    */
   githubApp?: {
     /**
-     * Resolve an installation token for (owner, repo), refreshed transparently
-     * from the cache. Injected as GH_TOKEN/GITHUB_TOKEN so `gh` and `git push`
-     * inside worktrees authenticate. Must throw on resolution failure so
+     * Resolve an installation token for (owner, repo), limited to the repositories the
+     * install config lets that project reach, refreshed transparently from the cache.
+     * Injected as GH_TOKEN/GITHUB_TOKEN so `gh` and `git push` inside worktrees
+     * authenticate. Must throw on resolution failure so
      * execution fails before a node can use another credential.
      */
     resolveInstallationToken: (owner: string, repo: string) => Promise<string>;
@@ -317,6 +437,13 @@ export interface WorkflowDeps {
      * on PATH. Throws when installation fails.
      */
     installCliShim: () => string;
+    /**
+     * Whether the install config lists repositories for the folder project `_folder/<slug>`.
+     * A folder project without an entry gets no GitHub credential.
+     */
+    folderHasTokenReach: (slug: string) => Promise<boolean>;
+    /** Install Archon's git credential helper script; returns its path. Throws on failure. */
+    installCredentialHelper: () => string;
   };
   /**
    * Optional: resolve the originating user's personal GitHub token (decrypted,
@@ -334,16 +461,13 @@ export interface WorkflowDeps {
    * token policy is a no-op and subprocesses keep inheriting `process.env`.
    */
   isPerUserGitHubEnabled?: () => boolean;
-  /**
-   * Optional: whether per-user AI-provider credentials are active for this
-   * install (TOKEN_ENCRYPTION_KEY set; independent of the GitHub App). When
-   * false/absent, no per-user provider env is injected and chats/runs keep
-   * the shared process-global keys.
-   */
-  isPerUserProviderKeysEnabled?: () => boolean;
   /** Where stored per-user credentials live; `files` uses only native provider authentication. */
   credentialStore?: WorkflowStoreKind;
-  /** The user's stored credential for `vendor`, or `undefined` when none is stored. */
+  /**
+   * The user's stored credential for `vendor`, or `undefined` when none is stored.
+   * A host without this port holds no stored credentials; preflight leaves its
+   * providers to authenticate natively.
+   */
   getUserProviderCredential?: (
     userId: string,
     vendor: string
@@ -376,12 +500,8 @@ export interface WorkflowDeps {
    * seams (executor + chat orchestrator) — the deep execution path only ever
    * sees the resolved profile.
    *
-   * Must never throw — return `{}` on any failure so model resolution falls
-   * back to install-wide config exactly as before.
+   * Throws when they cannot be read or are not valid. A start that resolves a model
+   * through them is then refused, never run on install-wide config.
    */
-  getUserAiPrefs?: (userId: string) => Promise<{
-    tiers?: RawTiersConfig;
-    aliases?: RawAliasesConfig;
-    defaultProvider?: string;
-  }>;
+  getUserAiPrefs?: (userId: string) => Promise<UserAiPrefsLayer>;
 }

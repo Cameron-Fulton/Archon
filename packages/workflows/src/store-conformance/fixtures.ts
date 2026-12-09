@@ -1,6 +1,24 @@
 import { expect } from 'bun:test';
-import type { AttentionAnswerWrite, GateResolutionEvent, IWorkflowStore } from '../store';
-import type { ApprovalContext, WorkflowWaitContext, WorkflowRun } from '../schemas/workflow-run';
+import type {
+  AttentionAnswerWrite,
+  GateResolutionEvent,
+  IWorkflowStore,
+  RunOwnerLease,
+} from '../store';
+import type {
+  ApprovalContext,
+  ToolCallAttention,
+  WorkflowWaitContext,
+  WorkflowRun,
+} from '../schemas/workflow-run';
+
+/**
+ * A live-owner lease for tests that drive a store directly. The one test-side cast: only
+ * core's `startRunLiveOwner` mints a real one, and the store reads nothing but these two.
+ */
+export function testRunOwnerLease(runId: string, { held = true } = {}): RunOwnerLease {
+  return { runId, isHeld: () => held } as RunOwnerLease;
+}
 
 // Host records referenced by the port's inputs must exist in relational targets.
 export const CONFORMANCE_CODEBASE_ID = '00000000-0000-4000-8000-000000003643';
@@ -28,6 +46,23 @@ export const attentionWait: Extract<WorkflowWaitContext, { kind: 'attention' }> 
   form: 'select',
   options: [{ id: 'use-main' }, { id: 'use-dev' }],
 };
+/** A call the engine raised as stalled on `streamId`. */
+export const stalledCall = (
+  streamId: string,
+  call: Partial<ToolCallAttention> = {}
+): ToolCallAttention => ({
+  streamId,
+  nodeId: 'inspect',
+  provider: 'codex',
+  toolCallId: 'call-1',
+  name: 'shell',
+  title: 'find / -name zod',
+  startedAt: '2026-12-07T02:30:00.000Z',
+  lastProgressAt: '2026-12-07T02:36:00.000Z',
+  raisedAt: '2026-12-07T03:06:00.000Z',
+  thresholdMs: 1_800_000,
+  ...call,
+});
 export const answeredAttention = (
   answer: string,
   pause: Extract<WorkflowWaitContext, { kind: 'attention' }> = attentionWait
@@ -37,10 +72,15 @@ export const answeredAttention = (
   answeredVia: 'cli',
   answeredAt: '2026-01-01T00:05:00.000Z',
 });
-export const attentionAnswer = (decision: string, pauseId = 'ask-1'): AttentionAnswerWrite => ({
+export const attentionAnswer = (
+  decision: string,
+  pauseId = 'ask-1',
+  answeredBy?: AttentionAnswerWrite['answeredBy']
+): AttentionAnswerWrite => ({
   pauseId,
   answer: { decision, text: '' },
   answeredVia: 'cli',
+  ...(answeredBy === undefined ? {} : { answeredBy }),
   answeredAt: '2026-01-01T00:05:00.000Z',
 });
 export const schedule = {

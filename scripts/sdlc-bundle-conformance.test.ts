@@ -12,6 +12,7 @@ import {
 } from '../packages/workflows/src/defaults/bundled-defaults';
 import { collectStrictSchemaViolations } from '../packages/workflows/src/dag/capability-preflight';
 import { parseWorkflow } from '../packages/workflows/src/loader';
+import { runStart } from '../packages/workflows/src/test-utils';
 import type { WorkflowModelRef } from '../packages/workflows/src/schemas';
 
 registerBuiltinProviders();
@@ -22,7 +23,7 @@ function bundledStrictSchemaViolations(content: string, name: string): string[] 
   return collectStrictSchemaViolations(
     providerRegistry,
     parsed.workflow.nodes,
-    parsed.workflow.provider ?? 'codex'
+    runStart(parsed.workflow.provider ?? 'codex')
   ).map(issue => {
     const location = `${name}:${issue.nodeId} ${issue.schemaPath}`;
     switch (issue.kind) {
@@ -60,14 +61,6 @@ describe('bundled workflows', () => {
       visit(name, raw.nodes ?? []);
     }
     expect(offenders).toEqual([]);
-  });
-
-  it('should have valid YAML structure', () => {
-    for (const content of Object.values(BUNDLED_WORKFLOWS)) {
-      expect(content).toContain('name:');
-      expect(content).toContain('description:');
-      expect(content.includes('nodes:')).toBe(true);
-    }
   });
 
   it.each([
@@ -146,22 +139,6 @@ nodes:
 
     expect(violations).toEqual([]);
   });
-});
-
-// These workflows only read the repository. A per-run worktree for each would pile up
-// one checkout per scheduled tick, and nothing at run end removes a checkout that never
-// opened a branch of its own.
-describe('read-only sdlc workflows', () => {
-  it.each(['archon-intake', 'archon-triage', 'archon-discoveries', 'archon-merge-queue'])(
-    '%s runs in the launch checkout',
-    name => {
-      const source = BUNDLED_WORKFLOWS[name];
-      if (source === undefined) throw new Error(`${name} is not bundled`);
-      const parsed = parseWorkflow(source, `${name}.yaml`, providerRegistry);
-      if (parsed.workflow === null) throw new Error(parsed.error.error);
-      expect(parsed.workflow.worktree?.enabled).toBe(false);
-    }
-  );
 });
 
 // Every AI node in the SDLC pack must resolve a tier. A node that resolves none

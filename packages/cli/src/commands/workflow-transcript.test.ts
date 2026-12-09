@@ -40,6 +40,7 @@ describe('workflowLogsCommand', () => {
     adopted_from_run_id: null,
     output_root: projectRoot,
     checkout_baseline: null,
+    files_retired_at: null,
   });
 
   const stdoutText = (): string =>
@@ -113,6 +114,7 @@ describe('workflowLogsCommand', () => {
       ...run('completed'),
       output_root: '/previous/archon/home/workspaces/acme/widget',
       checkout_baseline: null,
+      files_retired_at: null,
     });
     (codebaseDb.getCodebase as ReturnType<typeof mock>).mockResolvedValueOnce({
       id: 'cb-1',
@@ -242,7 +244,12 @@ describe('workflowLogsCommand', () => {
         stdout_tail: 'ok\n',
         stderr_tail: 'bad\nworse\n',
       },
-      { type: 'node_error', step: 'lint', error: 'exit 2' },
+      {
+        type: 'node_error',
+        step: 'lint',
+        error: 'exit 2',
+        execution: { lifecycle: { status: 'failed', error: 'exit 2', failureKind: 'exec_failed' } },
+      },
       {
         type: 'node_skipped',
         step: 'docs',
@@ -257,6 +264,31 @@ describe('workflowLogsCommand', () => {
         step: 'review-gate',
         decision: 'reject',
         content: 'two things:\nfix the test',
+      },
+      {
+        type: 'stall_message',
+        step: 'ci',
+        stall_message: {
+          sent: true,
+          sender: 'engine',
+          provider: 'codex',
+          count: 1,
+          limit: 2,
+          open: [],
+          text: 'Archon engine check-in.\nStill open.',
+        },
+      },
+      {
+        type: 'stall_message',
+        step: 'ci',
+        stall_message: {
+          sent: false,
+          reason: 'provider_refused',
+          provider: 'codex',
+          count: 1,
+          limit: 2,
+          error: 'no active turn',
+        },
       },
       { type: 'workflow_resume', workflow_name: 'fix-issue' },
       { type: 'workflow_error', error: 'lint failed' },
@@ -296,7 +328,7 @@ describe('workflowLogsCommand', () => {
         '  stderr:',
         '    bad',
         '    worse',
-        '[lint] Failed: exit 2',
+        '[lint] Failed (exec_failed): exit 2',
         "[docs] Skipped (condition: $x == 'y')",
         '[old] Skipped (when_condition)',
         '[review-gate] Waiting (approval)',
@@ -304,6 +336,10 @@ describe('workflowLogsCommand', () => {
         '[review-gate] Gate: reject',
         '  two things:',
         '  fix the test',
+        '[ci] engine sent the stalled session a message (1 of 2):',
+        '  Archon engine check-in.',
+        '  Still open.',
+        "[ci] provider codex refused the engine's message (1 of 2): no active turn",
         '[workflow] Resumed fix-issue',
         '[workflow] Failed: lint failed',
         '[workflow] Completed',
@@ -311,6 +347,46 @@ describe('workflowLogsCommand', () => {
       ].join('\n')
     );
     expect(stderrText()).toBe('');
+  });
+
+  it('renders a refused tool with its provider reason', async () => {
+    const workflowDb = await import('@archon/core/db/workflows');
+    const envelope = {
+      type: 'provider_event',
+      workflow_id: 'run-1',
+      ts: '2026-10-03T00:00:00.000Z',
+      step: 'build',
+      attemptId: 'a1',
+      observedAt: '2026-10-03T00:00:00.000Z',
+    };
+    const rows = [
+      { ...envelope, seq: 0, event: { type: 'tool_call', toolCallId: 'denied-id', name: 'Bash' } },
+      {
+        ...envelope,
+        seq: 1,
+        event: {
+          type: 'tool_call_update',
+          toolCallId: 'denied-id',
+          status: 'failed',
+          refused: true,
+          output: 'Provider policy denied this call',
+        },
+      },
+    ];
+    writeFileSync(transcriptPath, `${rows.map(row => JSON.stringify(row)).join('\n')}\n`);
+    (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce(run('completed'));
+    expect(
+      await workflowLogsCommand(
+        createTestWorkflowHost(),
+        run('completed').id,
+        false,
+        undefined,
+        'text'
+      )
+    ).toBe(0);
+    expect(stdoutText()).toContain('refused: Bash');
+    expect(stdoutText()).toContain('Provider policy denied this call');
+    expect(stdoutText()).not.toContain('failed: Bash');
   });
 
   it('renders provider events under their node, naming each tool call in its outcome', async () => {

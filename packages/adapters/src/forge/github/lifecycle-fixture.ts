@@ -17,6 +17,9 @@ interface PullState {
   state: 'open' | 'closed';
   draft: boolean;
   merged?: boolean;
+  created_at: string;
+  merged_at: string | null;
+  closed_at: string | null;
   user?: { id: number; login: string } | null;
   head: { ref: string; sha: string; repo: { full_name: string } | null };
   base: { ref: string; sha: string };
@@ -31,6 +34,9 @@ export function pull(overrides: Partial<PullState> = {}): PullState {
     body: 'A body',
     state: 'open',
     draft: true,
+    created_at: '2026-11-01T09:00:00Z',
+    merged_at: null,
+    closed_at: null,
     head: { ref: 'feature', sha: 'headsha', repo: { full_name: 'archon/test' } },
     base: { ref: 'dev', sha: 'basesha' },
     ...overrides,
@@ -46,6 +52,8 @@ export function fakeGitHub(
     pull?: PullState;
     comments?: { id: number; body: string }[];
     lose?: boolean;
+    /** How the pull request stores a body it is sent; verbatim when absent. */
+    store?: (body: string) => string;
     status?: (url: string, method: string) => number | undefined;
     network?: (url: string, method: string) => boolean;
   } = {}
@@ -115,6 +123,13 @@ export function fakeGitHub(
     }
     return json(state);
   };
+  // The REST update carries either a new body or a new state.
+  const updatePull = (init?: RequestInit) => {
+    const update = JSON.parse(String(init?.body)) as Partial<PullState>;
+    if (update.body != null && options.store) update.body = options.store(update.body);
+    if (!options.lose) Object.assign(state, update);
+    return json(state);
+  };
   const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = String(input);
     const method = init?.method ?? 'GET';
@@ -144,12 +159,7 @@ export function fakeGitHub(
       });
     }
     if (url.includes('/pulls?')) return json([state]);
-    if (url.includes('/pulls/7')) {
-      if (method === 'PATCH' && !options.lose) {
-        state.body = JSON.parse(String(init?.body)).body as string;
-      }
-      return json(state);
-    }
+    if (url.includes('/pulls/7')) return method === 'PATCH' ? updatePull(init) : json(state);
     if (url.endsWith('/pulls') && method === 'POST') {
       return createPull(init);
     }
@@ -157,6 +167,9 @@ export function fakeGitHub(
   };
   return { fetch, state, comments, calls };
 }
+
+/** When the merge fixture's pull request reads back as merged. */
+export const MERGED_AT = '2026-11-20T09:30:00Z';
 
 export function mergeGitHub(
   options: {
@@ -168,9 +181,14 @@ export function mergeGitHub(
     supplementalMissing?: boolean;
     mergedFalse?: boolean;
     readFailed?: boolean;
+    /** Merged before the request, by hand. */
+    alreadyMerged?: boolean;
+    /** The forge reports no merge time for the merged pull request. */
+    noMergeTime?: boolean;
   } = {}
 ) {
-  let wrote = false;
+  let wrote = options.alreadyMerged ?? false;
+  const mergedAt = options.noMergeTime ? null : MERGED_AT;
   const writes: unknown[] = [];
   const mergePull = (init: RequestInit) => {
     writes.push(JSON.parse(String(init.body)));
@@ -194,7 +212,13 @@ export function mergeGitHub(
     }
     if (wrote && options.readFailed) return json({}, 500);
     return json({
-      ...pull({ draft: false, merged: wrote, state: wrote ? 'closed' : 'open' }),
+      ...pull({
+        draft: false,
+        merged: wrote,
+        state: wrote ? 'closed' : 'open',
+        merged_at: wrote ? mergedAt : null,
+        closed_at: wrote ? MERGED_AT : null,
+      }),
       head: {
         ref: 'feature',
         sha: options.stale || (wrote && options.mismatch) ? 'other' : 'headsha',
@@ -212,12 +236,15 @@ export function rerunGitHub(
     check?: Record<string, unknown>;
     run?: Record<string, unknown>;
     oldAttempt?: boolean;
+    /** How many reads after the rerun still show the old attempt before the new one appears. */
+    staleReads?: number;
     failureGroup?: string;
     failureStatus?: number;
     readFailed?: boolean;
   } = {}
 ) {
   const posted: string[] = [];
+  let staleReads = options.staleReads ?? 0;
   const postRerun = (runId: string) => {
     posted.push(runId);
     if (options.failureGroup === runId) {
@@ -252,7 +279,7 @@ export function rerunGitHub(
       id: Number(runId),
       head_sha: 'headsha',
       check_suite_id: Number(runId),
-      run_attempt: posted.includes(runId) && !options.oldAttempt ? 2 : 1,
+      run_attempt: posted.includes(runId) && !options.oldAttempt && staleReads-- <= 0 ? 2 : 1,
       status: 'completed',
       conclusion: 'failure',
       ...options.run,

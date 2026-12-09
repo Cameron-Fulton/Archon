@@ -1,19 +1,31 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
-    "noEmit": true,
+    // Root scripts are never imported by a package, so they need no declarations and are
+    // not composite; `incremental` still lets `tsc -b` skip them when nothing changed.
+    "composite": false,
     "declaration": false,
-    "declarationMap": false,
-    "sourceMap": false,
+    "emitDeclarationOnly": false,
+    "noEmit": true,
+    "incremental": true,
+    // The scripts import package and pack sources by relative path.
+    "rootDir": "..",
     "types": ["bun-types"],
     // Cross-package tests import web modules that touch browser globals through
     // transitive imports, so this project needs DOM in `lib`.
     "lib": ["ES2022", "DOM"],
-    // `node-ref-parity.test.ts` imports the web builder's `when:` grammar to run it
-    // against the engine's. That module resolves its own imports through the web
-    // package's `@/` alias, so this project needs the same mapping to follow it.
+    // Cross-package tests import web modules that resolve their own imports through
+    // the web package's `@/` alias, so this project needs the same mapping to follow them.
     "paths": {
-      "@/*": ["../packages/web/src/*"]
+      "@/*": ["../packages/web/src/*"],
+      // sdk-boundary-conformance.ts compares SDK-free copies with the provider SDKs, which
+      // only @archon/providers depends on. These resolve their declarations from there.
+      "@anthropic-ai/claude-agent-sdk": [
+        "../packages/providers/node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts"
+      ],
+      "@earendil-works/pi-ai/oauth": [
+        "../packages/providers/node_modules/@earendil-works/pi-ai/dist/oauth.d.ts"
+      ]
     },
     // Tests here import SDLC pack modules, which import each other with `.ts`
     // extensions (pack scripts run under Bun with no build step).
@@ -22,7 +34,15 @@
   "include": [
     "*.ts",
     "fixtures/*.ts",
+    "bench/*.ts",
+    "../packages/script-api/src/archon-script.d.ts",
     "../packages/workflows/src/defaults/text-imports.d.ts",
     "../packages/core/src/sql-text-imports.d.ts"
+  ],
+  "references": [
+    { "path": "../packages/core" },
+    { "path": "../packages/git" },
+    { "path": "../packages/paths" },
+    { "path": "../packages/providers" }
   ]
 }

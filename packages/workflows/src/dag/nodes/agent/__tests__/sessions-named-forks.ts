@@ -298,6 +298,7 @@ export function registerNamedForkTests(fixture: ReturnType<typeof setupAddressab
         node_id: 'consumer',
         scope_key: 'conv-dag',
         provider: 'claude',
+        model: null,
         provider_session_id: 'persisted-consumer-session',
         last_run_id: 'old-run',
         created_at: '2026-08-19T00:00:00Z',
@@ -439,7 +440,7 @@ export function registerNamedForkTests(fixture: ReturnType<typeof setupAddressab
     expect(store.failWorkflowRun.mock.calls.length).toBeGreaterThan(0);
   });
 
-  it('fails before provider execution on runtime mismatch or missing fork capability', async () => {
+  it('refuses at run start a reused source recorded on another provider, and a provider that cannot fork', async () => {
     mockSendQueryDag.mockImplementation(async function* () {
       yield { type: 'agent_message_chunk', text: 'must not run' };
       yield { type: 'result', sessionId: 'unexpected' };
@@ -449,6 +450,7 @@ export function registerNamedForkTests(fixture: ReturnType<typeof setupAddressab
       workflow_run_id: 'addressable-run',
       node_id: 'source',
       provider: 'pi',
+      model: null,
       provider_session_id: 'pi-source',
       created_at: '2026-08-19T00:00:00Z',
       updated_at: '2026-08-19T00:00:00Z',
@@ -464,29 +466,31 @@ export function registerNamedForkTests(fixture: ReturnType<typeof setupAddressab
       },
     ];
 
-    const mismatchStore = await fixture.runAddressableWorkflow(
-      nodes,
-      createMockStore(),
-      priorCompleted,
-      [priorSession]
+    // The reused source forks the session it recorded, so its provider is known at start.
+    await expect(
+      fixture.runAddressableWorkflow(nodes, createMockStore(), priorCompleted, [priorSession])
+    ).rejects.toThrow(
+      "Node 'consumer' cannot resume 'source': source provider 'pi' does not match resolved provider 'claude'."
     );
     expect(mockSendQueryDag).not.toHaveBeenCalled();
-    expect(mismatchStore.failWorkflowRun).toHaveBeenCalled();
-
     expect(mockGetAgentProviderDag).not.toHaveBeenCalled();
-    const capabilityStore = await fixture.runAddressableWorkflow(
-      nodes,
-      createMockStore(),
-      priorCompleted,
-      [{ ...priorSession, provider: 'claude' }],
-      withProviderCapabilities(mockProviderRegistry, 'claude', {
-        ...mockClaudeCapabilities(),
-        sessionFork: false,
-      })
+    // A provider that cannot fork is known before any node runs, so run start refuses it.
+    await expect(
+      fixture.runAddressableWorkflow(
+        nodes,
+        createMockStore(),
+        priorCompleted,
+        [{ ...priorSession, provider: 'claude' }],
+        withProviderCapabilities(mockProviderRegistry, 'claude', {
+          ...mockClaudeCapabilities(),
+          sessionFork: false,
+        })
+      )
+    ).rejects.toThrow(
+      "Node 'consumer' cannot resume 'source': resolved provider 'claude' does not support immutable session forks."
     );
     expect(mockGetAgentProviderDag).not.toHaveBeenCalled();
     expect(mockSendQueryDag).not.toHaveBeenCalled();
-    expect(capabilityStore.failWorkflowRun).toHaveBeenCalled();
   });
 
   it('fails a required source before completion when its session checkpoint cannot be saved', async () => {

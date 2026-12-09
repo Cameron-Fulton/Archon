@@ -8,7 +8,7 @@ sidebar:
   order: 1
 ---
 
-> **TL;DR**: Archon lets you control AI coding assistants (Claude Code, Codex) from your phone via Telegram, Slack, Discord, or GitHub. Think of it as a remote control for AI pair programming.
+> **TL;DR**: Archon lets you control AI coding assistants (Claude Code, Codex) from your phone via Slack or GitHub. Think of it as a remote control for AI pair programming.
 
 ---
 
@@ -32,7 +32,7 @@ sidebar:
 │                         WITH ARCHON                                 │
 │                                                                     │
 │   ┌──────────┐                       ┌──────────────────┐          │
-│   │  Phone   │ ─────Telegram────────▶│  Archon Server   │          │
+│   │  Phone   │ ─────Slack───────────▶│  Archon Server   │          │
 │   │          │     "fix issue #42"   │                  │          │
 │   └──────────┘                       │  ┌────────────┐  │          │
 │        │                             │  │Claude Code │  │          │
@@ -59,10 +59,10 @@ sidebar:
 │   USER                    ARCHON                         CODEBASE        │
 │                                                                          │
 │   ┌─────────┐            ┌─────────────────┐            ┌──────────┐    │
-│   │Telegram │            │                 │            │          │    │
-│   │  Slack  │───Message─▶│   Orchestrator  │───Claude──▶│ Git Repo │    │
-│   │ Discord │            │                 │   Code     │          │    │
-│   │ GitHub  │◀──Response─│   (routes to    │◀──────────│ (files)  │    │
+│   │  Slack  │            │                 │            │          │    │
+│   │ GitHub  │───Message─▶│   Orchestrator  │───Claude──▶│ Git Repo │    │
+│   │ Web UI  │            │                 │   Code     │          │    │
+│   │   CLI   │◀──Response─│   (routes to    │◀──────────│ (files)  │    │
 │   └─────────┘            │    AI client)   │            └──────────┘    │
 │                          └─────────────────┘                             │
 │                                                                          │
@@ -95,7 +95,8 @@ Run workflows directly from your terminal without needing the server:
 │   orchestrator do?"                                             │
 │                                                                 │
 │ 🔧 READ                                                         │
-│ Reading: packages/core/src/orchestrator/orchestrator.ts                │
+│ Reading:                                                        │
+│ packages/core/src/orchestrator/orchestrator-agent.ts            │
 │                                                                 │
 │ The orchestrator is the main entry point that routes incoming  │
 │ messages. It checks if it's a slash command, loads conversation│
@@ -113,12 +114,13 @@ Just talk to the AI like you would in Claude Code terminal:
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│ TELEGRAM CHAT                                                   │
+│ SLACK CHAT                                                      │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                 │
 │ You: What does the handleMessage function do?                   │
 │                                                                 │
-│ Archon: Looking at packages/core/src/orchestrator/orchestrator.ts...          │
+│ Archon: Looking at                                              │
+│ packages/core/src/orchestrator/orchestrator-agent.ts            │
 │                                                                 │
 │         The handleMessage function is the main entry point      │
 │         that routes incoming messages. It:                      │
@@ -127,7 +129,8 @@ Just talk to the AI like you would in Claude Code terminal:
 │         3. Routes to AI client for processing                   │
 │         4. Streams responses back to platform                   │
 │                                                                 │
-│         See: packages/core/src/orchestrator/orchestrator.ts            │
+│         See:                                                    │
+│ packages/core/src/orchestrator/orchestrator-agent.ts            │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -249,7 +252,6 @@ When you send a message, an AI "router" decides what to do:
 │   "fix this issue"          ───────▶     archon-ship                   │
 │   "review this PR"          ───────▶     archon-review                 │
 │   "what does X do?"         ───────▶     answered directly, no workflow│
-│   "update sharp"            ───────▶     archon-upkeep                 │
 │                                                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
@@ -294,11 +296,6 @@ The table below lists the key workflows in the bundled `sdlc` pack. All bundled 
 │   │                           "take this to a PR"     PR + review    │  │
 │   └─────────────────────────────────────────────────────────────────┘  │
 │                                                                         │
-│   ┌─────────────────────────────────────────────────────────────────┐  │
-│   │ archon-upkeep             "update sharp"          One dependency │  │
-│   │                           "bump X to latest"      bump + PR      │  │
-│   └─────────────────────────────────────────────────────────────────┘  │
-│                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -322,12 +319,12 @@ A quick route agent picks which specialist lenses the change earns, and `archon-
 │   ┌─────────────────────────────────────────────────────────────────┐  │
 │   │ Step 2: PARALLEL LENSES (each in a fresh session)               │  │
 │   │                                                                 │  │
-│   │   ┌──────────────┐  ┌──────────────┐                           │  │
-│   │   │ code         │  │ seams        │                           │  │
-│   │   │              │  │              │                           │  │
-│   │   │ Bugs,        │  │ Contracts    │                           │  │
-│   │   │ correctness  │  │ that drift   │                           │  │
-│   │   └──────────────┘  └──────────────┘                           │  │
+│   │   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │  │
+│   │   │ code         │  │ seams        │  │ ux           │         │  │
+│   │   │              │  │              │  │ (when a UI   │         │  │
+│   │   │ Bugs,        │  │ Contracts    │  │  changes)    │         │  │
+│   │   │ correctness  │  │ that drift   │  │ Clear, honest│         │  │
+│   │   └──────────────┘  └──────────────┘  └──────────────┘         │  │
 │   │                                                                 │  │
 │   │   ┌──────────────┐  ┌──────────────┐  ┌──────────────┐         │  │
 │   │   │ tests        │  │ errors       │  │ docs         │         │  │
@@ -371,16 +368,6 @@ Review never edits code. Fixing findings belongs to `archon-implement`, or to `a
 │                                                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
 │                                                                         │
-│   TELEGRAM                          HOW IT WORKS                        │
-│   ─────────────────────────────────────────────────────────────────    │
-│   ┌──────────────────┐              - Bot polls for messages           │
-│   │  @archon_bot     │              - Real-time streaming (default)    │
-│   │                  │              - DM the bot directly              │
-│   │  "fix issue #42" │              - Good for mobile use              │
-│   └──────────────────┘                                                  │
-│                                                                         │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
 │   SLACK                             HOW IT WORKS                        │
 │   ─────────────────────────────────────────────────────────────────    │
 │   ┌──────────────────┐              - Socket Mode (no webhooks)        │
@@ -388,17 +375,6 @@ Review never edits code. Fixing findings belongs to `archon-implement`, or to `a
 │   │                  │              - DM the bot                       │
 │   │  @archon review  │              - Good for team visibility         │
 │   │  this PR         │                                                  │
-│   └──────────────────┘                                                  │
-│                                                                         │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                         │
-│   DISCORD                           HOW IT WORKS                        │
-│   ─────────────────────────────────────────────────────────────────    │
-│   ┌──────────────────┐              - WebSocket connection             │
-│   │  #coding-help    │              - @mention to activate             │
-│   │                  │              - Thread support                   │
-│   │  @Archon what    │              - Good for communities             │
-│   │  does this do?   │                                                  │
 │   └──────────────────┘                                                  │
 │                                                                         │
 ├─────────────────────────────────────────────────────────────────────────┤
@@ -418,6 +394,8 @@ Review never edits code. Fixing findings belongs to `archon-implement`, or to `a
 ---
 
 Batch mode assembles the reply before delivery. Adapters may split long replies into multiple messages or comments.
+
+The Web UI is the fourth surface. Other chat platforms and forges can be added as community plugins; see [Publishing plugins](/guides/publishing-plugins/).
 
 ## Isolation: Git Worktrees
 
@@ -459,7 +437,7 @@ Each conversation gets its own isolated copy of the repo:
 │   ┌─────────────────────────────────────────────────────────────────┐  │
 │   │ 1. DEFAULTS (hardcoded)                                         │  │
 │   │    assistant: claude                                            │  │
-│   │    streaming.telegram: stream                                   │  │
+│   │    streaming.slack: batch                                       │  │
 │   └─────────────────────────────────────────────────────────────────┘  │
 │                              │                                          │
 │                              ▼                                          │
@@ -480,7 +458,7 @@ Each conversation gets its own isolated copy of the repo:
 │                              ▼                                          │
 │   ┌─────────────────────────────────────────────────────────────────┐  │
 │   │ 4. ENVIRONMENT VARIABLES (highest priority)                     │  │
-│   │    TELEGRAM_STREAMING_MODE=batch                                │  │
+│   │    SLACK_STREAMING_MODE=stream                                  │  │
 │   │    DEFAULT_AI_ASSISTANT=claude                                  │  │
 │   └─────────────────────────────────────────────────────────────────┘  │
 │                                                                         │

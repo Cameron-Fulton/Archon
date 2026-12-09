@@ -11,8 +11,8 @@ export {
 } from '@archon/workflows/store';
 export type {
   DashboardWorkflowRun,
-  ListDashboardRunsOptions,
   DashboardRunsResult,
+  ListedWorkflowRun,
 } from '../schemas/workflow-run';
 export {
   getWorkflowRun,
@@ -25,8 +25,6 @@ export {
   WorkflowStatusReadError,
   getActiveWorkflowRun,
   getPausedWorkflowRun,
-  STALE_PENDING_AGE_MS,
-  getActiveWorkflowRunByPath,
   findChildRuns,
   getRunAncestry,
   isRunTranscriptConversation,
@@ -36,7 +34,6 @@ export {
 export {
   getRunningWorkflows,
   listDashboardRuns,
-  listRunsNeedingAttention,
   listAttentionQueueRows,
   listWorkflowRuns,
   findOpenWorkRuns,
@@ -44,8 +41,7 @@ export {
   listNotifiedTerminalRuns,
 } from './workflow-run-lists';
 export {
-  findResumableRun,
-  findResumableRunByParentConversation,
+  listResumableRunsByParentConversation,
   resumeWorkflowRun,
   recoverCancelledFanOutRun,
   releasePausedRunSlot,
@@ -65,7 +61,6 @@ export {
   labelAttentionWait,
   signalWorkflowWait,
   type WorkflowEventSignalCandidate,
-  type WorkflowContinuationCursor,
 } from './workflow-run-waits';
 export {
   insertWorkflowRun,
@@ -77,7 +72,8 @@ export {
   cancelFanOutRun,
   cancelResumableRunsForConversation,
   releaseRunForUnreadableSource,
-  type WorkflowRunInsert,
+  pauseWorkflowRunForOperator,
+  requestOperatorPause,
 } from './workflow-run-transitions';
 export {
   updateWorkflowRun,

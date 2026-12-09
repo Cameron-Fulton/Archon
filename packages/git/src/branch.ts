@@ -1,5 +1,5 @@
 import { GitFailure } from './errors';
-import { inspectRemoteBranches } from './remote-branches';
+import { inspectRemoteDefaultBranch } from './remote-branches';
 import { createLogger } from '@archon/paths';
 import { execFileAsync } from './exec';
 import type { RepoPath, BranchName, WorktreePath } from './types';
@@ -13,8 +13,12 @@ function getLog(): ReturnType<typeof createLogger> {
 }
 
 /** Resolve the advertised remote default; never guess or use a stale cached HEAD. */
-export async function getDefaultBranch(repoPath: RepoPath, remote = 'origin'): Promise<BranchName> {
-  const result = await inspectRemoteBranches({ kind: 'local', repoPath, remote });
+export async function getDefaultBranch(
+  repoPath: RepoPath,
+  remote = 'origin',
+  env?: NodeJS.ProcessEnv
+): Promise<BranchName> {
+  const result = await inspectRemoteDefaultBranch({ kind: 'local', repoPath, remote, env });
   if (result.status === 'available' && result.defaultBranch) return result.defaultBranch;
   const reason = result.status === 'unavailable' ? result.evidence : `${remote}/HEAD is not known`;
   throw new GitFailure(
@@ -78,126 +82,20 @@ export async function getUniqueCommitCount(
 }
 
 /**
- * Checkout a branch (creating it if it doesn't exist)
- */
-export async function checkout(repoPath: RepoPath, branchName: BranchName): Promise<void> {
-  try {
-    await execFileAsync('git', ['-C', repoPath, 'checkout', branchName], {
-      timeout: 30000,
-    });
-  } catch (error) {
-    const err = error as Error & { stderr?: string };
-    const exists =
-      !isExitOne(error) ||
-      (await checkoutBranchExists(repoPath, branchName).catch((inspectionError: unknown) => {
-        getLog().debug(
-          { err: inspectionError, repoPath, branchName },
-          'checkout_ref_inspection_failed'
-        );
-        return true;
-      }));
-    if (!exists) {
-      await execFileAsync('git', ['-C', repoPath, 'checkout', '-b', branchName], {
-        timeout: 30000,
-      });
-      return;
-    }
-
-    getLog().error({ repoPath, branchName, err, stderr: err.stderr }, 'checkout_failed');
-    throw new Error(`Failed to checkout branch ${branchName}: ${err.message}`, { cause: error });
-  }
-}
-
-/** Whether `branchName` names a local commit or a remote-tracking ref a checkout could start from. */
-async function checkoutBranchExists(repoPath: RepoPath, branchName: BranchName): Promise<boolean> {
-  if (await localCommitExists(repoPath, branchName)) return true;
-  const sourceRef = `refs/heads/${branchName}`;
-  for (const remote of await listRemotes(repoPath)) {
-    for (const spec of await remoteFetchSpecs(repoPath, remote)) {
-      const destination = fetchDestination(spec, sourceRef);
-      if (destination !== undefined && (await refExists(repoPath, destination))) return true;
-    }
-  }
-  return false;
-}
-
-/** Git's plain exit 1: `rev-parse --verify --quiet` found no such ref, `config --get` no such key. */
-function isExitOne(error: unknown): boolean {
-  return error instanceof GitFailure && error.kind === 'unclassified' && error.code === 1;
-}
-
-async function localCommitExists(repoPath: RepoPath, branchName: BranchName): Promise<boolean> {
-  try {
-    await execFileAsync(
-      'git',
-      [
-        '-C',
-        repoPath,
-        'rev-parse',
-        '--verify',
-        '--quiet',
-        '--end-of-options',
-        `${branchName}^{commit}`,
-      ],
-      { timeout: 10000 }
-    );
-    return true;
-  } catch (error) {
-    if (!isExitOne(error)) throw error;
-    return false;
-  }
-}
-
-async function listRemotes(repoPath: RepoPath): Promise<string[]> {
-  const { stdout } = await execFileAsync('git', ['-C', repoPath, 'remote'], { timeout: 10000 });
-  return stdout.trim().split('\n').filter(Boolean);
-}
-
-async function remoteFetchSpecs(repoPath: RepoPath, remote: string): Promise<string[]> {
-  try {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', repoPath, 'config', '--get-all', `remote.${remote}.fetch`],
-      { timeout: 10000 }
-    );
-    return stdout.trim().split('\n');
-  } catch (error) {
-    // A remote without a fetch mapping cannot supply a checkout candidate.
-    if (isExitOne(error)) return [];
-    throw error;
-  }
-}
-
-/**
- * The local ref a fetch refspec maps `sourceRef` to, or undefined when the spec is
- * negative, malformed or does not match it. A `*` in the source matches any run of
- * characters, substituted into the destination's `*`.
- */
-function fetchDestination(spec: string, sourceRef: string): string | undefined {
-  if (spec.startsWith('^')) return undefined;
-  const [source, destination] = spec.replace(/^\+/, '').split(':');
-  if (!source || !destination) return undefined;
-  const star = source.indexOf('*');
-  if (star === -1) return source === sourceRef ? destination : undefined;
-  const prefix = source.slice(0, star);
-  const suffix = source.slice(star + 1);
-  if (
-    sourceRef.length < prefix.length + suffix.length ||
-    !sourceRef.startsWith(prefix) ||
-    !sourceRef.endsWith(suffix)
-  )
-    return undefined;
-  const matched = sourceRef.slice(prefix.length, sourceRef.length - suffix.length);
-  return destination.replace('*', matched);
-}
-
-/**
  * Removal must see untracked and submodule changes regardless of user status settings.
- * Unlike the legacy helper, command failures propagate instead of becoming dirty evidence.
+ * Unlike `hasUncommittedChanges`, command failures propagate instead of becoming dirty evidence.
+ * Strict: every untracked file is work, `worktree.copyFiles` copies included. Only merged
+ * cleanup, which has ruled out an open PR, may let untouched copies go
+ * (`readUncommittedWork` in `copy-record.ts`).
  */
 export async function hasUncommittedChangesStrict(
   workingPath: RepoPath | WorktreePath
 ): Promise<boolean> {
+  return (await readRemovalStatus(workingPath)).length > 0;
+}
+
+/** The `git status --porcelain=v1 -z` output removal judges a checkout by. */
+export async function readRemovalStatus(workingPath: RepoPath | WorktreePath): Promise<string> {
   const { stdout } = await execFileAsync(
     'git',
     [
@@ -211,7 +109,32 @@ export async function hasUncommittedChangesStrict(
     ],
     { timeout: 5 * 60 * 1000 }
   );
-  return stdout.length > 0;
+  return stdout;
+}
+
+/**
+ * Whether the checkout's index holds what a plain status cannot see: a submodule, or a
+ * skip-worktree or assume-unchanged flag that can hide edits.
+ */
+export async function hasIndexHidingChanges(
+  workingPath: RepoPath | WorktreePath
+): Promise<boolean> {
+  const { stdout } = await execFileAsync(
+    'git',
+    ['-C', workingPath, 'ls-files', '-v', '--stage', '-z'],
+    // Enough for a large checkout's full index listing: tens of MB at worst.
+    { timeout: 5 * 60 * 1000, maxBuffer: 64 * 1024 * 1024 }
+  );
+  return stdout.split('\0').some(isUnsafeIndexEntry);
+}
+
+/**
+ * Whether one `ls-files -v --stage -z` record can hide changes from a plain
+ * status: a submodule (mode `160000`), skip-worktree (`S`), or an assume-unchanged
+ * flag (a lowercase flag letter). The mode begins after the flag and a space.
+ */
+function isUnsafeIndexEntry(entry: string): boolean {
+  return entry.startsWith('160000 ', 2) || entry.startsWith('S ') || /^[a-z] /.test(entry);
 }
 
 /**
@@ -241,34 +164,6 @@ export async function hasUncommittedChanges(
     );
     return true;
   }
-}
-
-/**
- * Commit all uncommitted changes (typically workflow-generated artifacts)
- * Only commits if there are actually changes to commit
- * Returns true if commit was made, false if nothing to commit
- */
-export async function commitAllChanges(
-  workingPath: RepoPath | WorktreePath,
-  message: string
-): Promise<boolean> {
-  try {
-    if (!(await hasUncommittedChangesStrict(workingPath))) return false;
-    await execFileAsync('git', ['-C', workingPath, 'add', '-A'], { timeout: 10000 });
-    const { stdout } = await execFileAsync(
-      'git',
-      ['-C', workingPath, 'diff', '--cached', '--name-only', '-z'],
-      { timeout: 10000 }
-    );
-    if (!stdout) return false;
-    await execFileAsync('git', ['-C', workingPath, 'commit', '-m', message], { timeout: 10000 });
-  } catch (error) {
-    const err = error as Error & { stderr?: string; stdout?: string };
-    getLog().error({ workingPath, err, stderr: err.stderr }, 'commit_all_changes_failed');
-    throw new Error(`Failed to commit changes in ${workingPath}: ${err.message}`, { cause: error });
-  }
-
-  return true;
 }
 
 /**
@@ -311,8 +206,9 @@ export async function isBranchMerged(
  *   - `- <sha>` means the patch IS already in upstream (squash-merged / cherry-picked)
  *   - `+ <sha>` means the patch is NOT in upstream (genuinely unmerged)
  *
- * Returns true if every reported commit is patch-equivalent (or if there are no
- * commits to compare). Returns false if any commit is unmerged.
+ * Returns true if every reported commit is patch-equivalent and no merge commit
+ * lies outside the base history. `git cherry` omits merge commits, which can hold
+ * unpublished conflict resolutions even when every parent is already integrated.
  *
  * A confirmed non-repository returns false unless the caller requires errors
  * to surface. Other failures always propagate.
@@ -328,8 +224,13 @@ export async function isPatchEquivalent(
       timeout: 15000,
     });
     const lines = stdout.split('\n').filter(line => line.trim());
-    if (lines.length === 0) return true;
-    return lines.every(line => line.startsWith('-'));
+    if (lines.some(line => !line.startsWith('-'))) return false;
+    const { stdout: merges } = await execFileAsync(
+      'git',
+      ['-C', repoPath, 'rev-list', '--merges', '--max-count=1', branchName, `^${baseRef}`],
+      { timeout: 15000 }
+    );
+    return merges.trim().length === 0;
   } catch (error) {
     const err = error as Error & { code?: string; stderr?: string };
     if (
@@ -408,9 +309,10 @@ export async function isRevCoveredBy(
         timeout: 60000,
       });
     } catch (error) {
-      throw new Error(
+      throw new GitFailure(
+        'coverage_fetch',
         `Failed to fetch PR head ${headSha} from ${remote}: ${(error as Error).message}`,
-        { cause: error }
+        error
       );
     }
   }
@@ -454,9 +356,10 @@ async function isCommitAncestor(
   } catch (error) {
     const err = error as Error & { code?: number | string };
     if (err.code === 1 || err.code === '1') return false;
-    throw new Error(
+    throw new GitFailure(
+      'coverage_ancestry',
       `Failed to check whether ${ancestor} is an ancestor of ${descendant} at ${repoPath}: ${err.message}`,
-      { cause: error }
+      error
     );
   }
 }
@@ -580,21 +483,31 @@ export async function countCommitsAhead(
 }
 
 /**
- * Count commits reachable from `revs` (a worktree's `HEAD`, a branch ref) that no
- * remote-tracking ref reaches: the commits that exist only in this clone. Throws
- * when git cannot answer, so a caller deciding whether deletion loses work never
- * reads an error as zero.
+ * Count commits reachable from `revs` (a worktree's `HEAD`, a branch ref) that none of
+ * `tips` reaches. A tip this clone lacks covers nothing. Throws when git cannot answer,
+ * an unknown rev included, so a caller deciding whether deletion loses work never reads
+ * an error as zero.
  */
-export async function countCommitsMissingFromRemotes(
+export async function countCommitsNotReachedBy(
   workingPath: RepoPath | WorktreePath,
-  revs: readonly string[]
+  revs: readonly string[],
+  tips: readonly string[]
 ): Promise<number> {
   if (revs.length === 0) return 0;
   try {
+    // `--ignore-missing` lets a tip this clone lacks pass; it would pass an unknown rev
+    // too, so the revs are resolved first.
+    await execFileAsync(
+      'git',
+      ['-C', workingPath, 'rev-parse', ...revs.map(rev => `${rev}^{commit}`)],
+      {
+        timeout: 10000,
+      }
+    );
     const { stdout } = await execFileAsync(
       'git',
-      ['-C', workingPath, 'rev-list', '--count', ...revs, '--not', '--remotes'],
-      { timeout: 10000 }
+      ['-C', workingPath, 'rev-list', '--count', '--ignore-missing', '--stdin'],
+      { timeout: 10000, input: [...revs, '--not', ...tips].join('\n') }
     );
     return parseInt(stdout.trim(), 10);
   } catch (error) {

@@ -5,38 +5,23 @@ import type { components } from '@/lib/api.generated';
 export type ProviderInfo = components['schemas']['ProviderInfo'];
 
 export function listProviders(): Promise<ProviderInfo[]> {
-  return requestJson<components['schemas']['ProviderListResponse']>('/api/providers').then(
-    r => r.providers
-  );
+  return requestJson('/api/providers', 'get').then(r => r.providers);
 }
 
 export type PiModelInfo = components['schemas']['PiModelInfo'];
 
 /** Best-effort: the server returns `{ models: [] }` when the catalog can't load. */
 export function listPiModels(): Promise<PiModelInfo[]> {
-  return requestJson<components['schemas']['PiModelListResponse']>('/api/providers/pi/models').then(
-    r => r.models
-  );
+  return requestJson('/api/providers/pi/models', 'get').then(r => r.models);
 }
 
-export type OpencodeCredentialProvider = components['schemas']['OpencodeCredentialProvider'];
+/** The provider's own answer about its native login (CLI login, auth file or env). */
+export type CredentialStatus = components['schemas']['CredentialStatus'];
 
 /**
- * GET /api/providers/opencode/credentials — HEAVYWEIGHT: starts the embedded
- * OpenCode runtime when it isn't already up. Call only on explicit user
- * action (card "Load backends" / refresh), never on passive page load.
- * Throws HttpError 503 when the runtime is unavailable.
+ * Run an agent's own credential check. It can start the provider process, so it runs
+ * only on request; GET /api/auth/providers reports such an agent as `not_checked`.
  */
-export function listOpencodeCredentials(): Promise<OpencodeCredentialProvider[]> {
-  return requestJson<components['schemas']['OpencodeCredentialListResponse']>(
-    '/api/providers/opencode/credentials'
-  ).then(r => r.providers);
+export function checkAgentCredential(id: string): Promise<CredentialStatus> {
+  return requestJson('/api/providers/{id}/credential-check', 'post', { params: { id } });
 }
-
-/**
- * Client-side deadline for `listOpencodeCredentials` callers: booting the
- * embedded OpenCode runtime is the slow path, so give it a generous minute
- * before declaring the load hung — the user always gets a Retry escape
- * instead of a permanent "Loading…".
- */
-export const OPENCODE_LOAD_TIMEOUT_MS = 60_000;

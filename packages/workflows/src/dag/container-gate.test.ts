@@ -2,7 +2,7 @@
 import { WorkflowExecutionHandoffError } from '../engine-port';
 import * as nodeEventWrite from '../node-event-write';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { describe, it, expect, afterEach, mock, spyOn } from 'bun:test';
+import { describe, it, expect, afterEach, beforeEach, mock, spyOn } from 'bun:test';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { dagNodeSchema, isApprovalContext, isWorkflowWaitContext } from '../schemas';
 import { join } from 'path';
@@ -34,6 +34,9 @@ import {
   capturedSourceRoots,
   WorkflowSourceUnavailableError,
 } from '../workflow-source';
+import { skipFsyncInThisFile } from '../file-store/test-utils';
+
+skipFsyncInThisFile();
 
 // ---------------------------------------------------------------------------
 // Container write-back gate + suspend-on-pause (Phase C)
@@ -44,10 +47,14 @@ describe('executeDagWorkflow -- container write-back gate', () => {
   const wbTestDir = join(tmpdir(), `dag-wb-test-${Date.now()}`);
   // The executor creates `logs/` under the run's cwd, so this path becomes a real tree.
   const eventWrites: Promise<unknown>[] = [];
-  let containerProbe: ReturnType<typeof stubMissingContainer> | undefined;
+  let containerProbe: ReturnType<typeof stubMissingContainer>;
+  // Every run here uses the made-up container `cid-1`. Without this stub, the checkout probe at
+  // node start and at run end spawns a real `docker exec`, which can outlast a test's budget on CI.
+  beforeEach(() => {
+    containerProbe = stubMissingContainer();
+  });
   afterEach(async () => {
-    containerProbe?.mockRestore();
-    containerProbe = undefined;
+    containerProbe.mockRestore();
     await Promise.all(eventWrites.splice(0));
     await removeTempTree(wbTestDir);
   });
@@ -136,7 +143,7 @@ describe('executeDagWorkflow -- container write-back gate', () => {
       if (kind === 'unresolved') {
         await store.updateWorkflowRun(run.id, {
           metadata: {
-            pending_writeback: { envId: 'env-x', summary },
+            pending_writeback: { envId: 'env-x' },
             approval: { type: 'writeback', nodeId: '__writeback__', message: '' },
           },
         });
@@ -214,7 +221,6 @@ describe('executeDagWorkflow -- container write-back gate', () => {
   );
 
   async function realPauseFixture(nodes: Parameters<typeof dagOptions>[0]['workflow']['nodes']) {
-    containerProbe = stubMissingContainer();
     const store = await createFileWorkflowStore({ root: join(wbTestDir, 'store') });
     trackEventWrites(store);
     const created = await store.createWorkflowRun({ workflow_name: 'pause', user_message: '' });
@@ -759,34 +765,29 @@ describe('executeDagWorkflow -- container write-back gate', () => {
     async (overlayMode, lifecycle, expectedData) => {
       const store = createMockStore();
       const platform = createMockPlatform();
-      const execSpy = stubMissingContainer();
-      try {
-        await executeDagWorkflow(
-          dagOptions({
-            deps: createMockDeps(store),
-            platform,
-            conversationId: 'conv-created',
-            cwd: wbTestDir,
-            workflow: {
-              name: 'created',
-              nodes: [{ id: 'a', kind: 'exec', runtime: 'sh', script: 'echo hi' }],
-            },
-            workflowRun: makeWorkflowRun('created-run'),
-            ...(lifecycle === 'resumed'
-              ? { priorCompletedNodes: new Map([['a', { output: 'out' }]]) }
-              : {}),
-            execContext: CONTAINER_EXEC,
-            containerCtx: {
-              envId: 'env-x',
-              writeBack: 'approve',
-              backend: makeWritebackBackend(),
-              overlayMode,
-            },
-          })
-        );
-      } finally {
-        execSpy.mockRestore();
-      }
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          platform,
+          conversationId: 'conv-created',
+          cwd: wbTestDir,
+          workflow: {
+            name: 'created',
+            nodes: [{ id: 'a', kind: 'exec', runtime: 'sh', script: 'echo hi' }],
+          },
+          workflowRun: makeWorkflowRun('created-run'),
+          ...(lifecycle === 'resumed'
+            ? { priorCompletedNodes: new Map([['a', { output: 'out' }]]) }
+            : {}),
+          execContext: CONTAINER_EXEC,
+          containerCtx: {
+            envId: 'env-x',
+            writeBack: 'approve',
+            backend: makeWritebackBackend(),
+            overlayMode,
+          },
+        })
+      );
 
       const created = persistedEvents(store).filter(
         event => event.event_type === `container_${lifecycle}`
@@ -846,6 +847,32 @@ describe('executeDagWorkflow -- container write-back gate', () => {
     expect(writes.filter(([event]) => event.event_type === 'writeback_requested')).toHaveLength(1);
     expect(backend.suspend).toHaveBeenCalledTimes(1);
     expect(store.completeWorkflowRun).not.toHaveBeenCalled();
+  });
+
+  it('a skip-only overlay still pauses and shows the approver what will not land', async () => {
+    const backend = makeWritebackBackend({
+      finalize: mock(async () => ({
+        requiresApproval: true,
+        changeSummary: {
+          added: [],
+          modified: [],
+          deleted: [],
+          symlinks: [],
+          skipped: [{ path: 'docs/new.md', reason: 'escaping-file' }],
+          totalCount: 0,
+          truncated: false,
+        },
+      })),
+    });
+    const platform = createMockPlatform();
+    const store = await runGate({ backend, platform });
+    expect(store.pauseWorkflowRun).toHaveBeenCalledTimes(1);
+    expect(store.completeWorkflowRun).not.toHaveBeenCalled();
+    expect(
+      platform.sendMessage.mock.calls.some(([, message]) =>
+        message.includes('! `docs/new.md` (`escaping-file`)')
+      )
+    ).toBe(true);
   });
 
   it('records an undelivered pause notice when the write-back gate message cannot be sent', async () => {
@@ -1139,18 +1166,35 @@ describe('executeDagWorkflow -- container write-back gate', () => {
 
   // H1 — FAIL CLOSED. A bare `/workflow resume` (no decision) reaches the still-open
   // gate: it must RE-PAUSE, never apply.
+  // The re-raised gate shows a fresh inspection, never a summary an earlier binary
+  // persisted: an old summary listed an escaping symlink as a planned link.
   it('resume with an UNRESOLVED gate re-pauses (fail closed), does NOT apply', async () => {
-    const backend = makeWritebackBackend();
+    const backend = makeWritebackBackend({
+      finalize: mock(async () => ({
+        requiresApproval: true,
+        changeSummary: {
+          added: [],
+          modified: [],
+          deleted: [],
+          symlinks: [],
+          skipped: [{ path: 'leak', reason: 'escaping-symlink' }],
+          totalCount: 0,
+          truncated: false,
+        },
+      })),
+    });
+    const platform = createMockPlatform();
     const store = await runGate({
       backend,
+      platform,
       runMetadata: {
         pending_writeback: {
           envId: 'env-x',
           summary: {
-            added: ['x'],
+            added: [],
             modified: [],
             deleted: [],
-            symlinks: [],
+            symlinks: [{ path: 'leak', target: '/etc/passwd', escapes: true }],
             skipped: [],
             totalCount: 1,
             truncated: false,
@@ -1161,8 +1205,12 @@ describe('executeDagWorkflow -- container write-back gate', () => {
     });
     expect(backend.applyChanges).not.toHaveBeenCalled();
     expect(backend.discardChanges).not.toHaveBeenCalled();
+    expect(backend.finalize).toHaveBeenCalledTimes(1);
     expect(store.pauseWorkflowRun).toHaveBeenCalledTimes(1); // re-raised
     expect(store.completeWorkflowRun).not.toHaveBeenCalled();
+    const messages = platform.sendMessage.mock.calls.map(([, message]) => message).join('\n');
+    expect(messages).toContain('! `leak` (`escaping-symlink`)');
+    expect(messages).not.toContain('@ `leak`');
   });
 
   // H1 — a STALE run-wide approval_response from an earlier mid-DAG approval node must

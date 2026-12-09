@@ -33,19 +33,19 @@ const MD_COMPONENTS: Components = {
       return <code className={className}>{children}</code>;
     }
     return (
-      <code className="rounded bg-surface-inset px-1 py-[1px] font-mono text-[12px] text-text-primary">
+      <code className="rounded bg-surface-inset px-1 py-px font-mono text-console-12 text-text-primary">
         {children}
       </code>
     );
   },
   h1: ({ children }) => (
-    <h1 className="mt-2 mb-1.5 text-[14px] font-semibold text-text-primary">{children}</h1>
+    <h1 className="mt-2 mb-1.5 text-console-14 font-semibold text-text-primary">{children}</h1>
   ),
   h2: ({ children }) => (
-    <h2 className="mt-2 mb-1 text-[13px] font-semibold text-text-primary">{children}</h2>
+    <h2 className="mt-2 mb-1 text-console-13 font-semibold text-text-primary">{children}</h2>
   ),
   h3: ({ children }) => (
-    <h3 className="mt-1.5 mb-0.5 text-[12px] font-semibold uppercase tracking-wider text-text-secondary">
+    <h3 className="mt-1.5 mb-0.5 text-console-12 font-semibold uppercase tracking-wider text-text-secondary">
       {children}
     </h3>
   ),
@@ -58,7 +58,7 @@ const MD_COMPONENTS: Components = {
   ),
   li: ({ children }) => <li className="leading-relaxed">{children}</li>,
   pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded border border-border bg-surface-inset p-2 text-[12px] leading-relaxed">
+    <pre className="my-2 overflow-x-auto rounded border border-border bg-surface-inset p-2 text-console-12 leading-relaxed">
       {children}
     </pre>
   ),
@@ -69,8 +69,29 @@ const MD_COMPONENTS: Components = {
   ),
 };
 
+/** A message's markdown body. `log` is the run log's mono styling. */
+export function MessageMarkdown({ content, log }: { content: string; log: boolean }): ReactElement {
+  return (
+    <div
+      className={
+        log
+          ? 'max-w-none font-mono text-console-12 leading-[1.7] text-text-secondary'
+          : 'max-w-none text-console-15 leading-[1.62] text-text-primary'
+      }
+    >
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkBreaks]}
+        rehypePlugins={[rehypeHighlight]}
+        components={MD_COMPONENTS}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
 const ERROR_BLOCK = (msg: string): ReactElement => (
-  <div className="mt-2 rounded border border-error/40 bg-error/10 px-2 py-1.5 font-mono text-[12px] text-error">
+  <div className="mt-2 rounded border border-error/40 bg-error/10 px-2 py-1.5 font-mono text-console-12 text-error">
     {msg}
   </div>
 );
@@ -78,26 +99,20 @@ const ERROR_BLOCK = (msg: string): ReactElement => (
 /**
  * Direction-B chat row. Role-branched:
  *  - `user` → meta line + right-aligned outlined-magenta bubble (all lengths).
- *  - `assistant`/`system` → meta line + 30px gradient-ring avatar + soft
+ *  - `assistant` → meta line + 30px gradient-ring avatar + soft
  *    surface-elevated card containing the markdown body.
- *
- * Borders use inline `style.borderColor` because the console scope has a
- * wildcard `border-color: var(--border)` rule that would repaint Tailwind's
- * border-utility colors otherwise (see `theme.css`, mirrored in
- * `StreamCard.tsx`).
  */
 export function MessageItem({ message, variant = 'chat' }: MessageItemProps): ReactElement {
-  const kind = message.role;
   const content = message.content.trim();
   const clock = formatClock(message.timestamp);
   const log = variant === 'log';
 
-  if (kind === 'user') {
+  if (message.role === 'user') {
     return (
       <div className="flex flex-col items-end">
-        <header className="mb-2 flex flex-row-reverse items-center gap-[9px] font-mono">
+        <header className="mb-2 flex flex-row-reverse items-center gap-2.25 font-mono">
           <span
-            className="rounded px-[7px] py-[2px] text-[10px] font-bold uppercase tracking-[0.14em]"
+            className="rounded px-1.75 py-0.5 text-console-10 font-bold uppercase tracking-console-label"
             style={{
               color: 'var(--brand-magenta)',
               background: 'color-mix(in oklch, var(--brand-magenta), transparent 88%)',
@@ -108,13 +123,13 @@ export function MessageItem({ message, variant = 'chat' }: MessageItemProps): Re
           <time
             dateTime={message.timestamp}
             title={clock}
-            className="text-[11px] tracking-[0.3px] text-text-tertiary"
+            className="text-console-11 tracking-console-detail text-text-tertiary"
           >
             {clock}
           </time>
         </header>
         <div
-          className="max-w-[76%] self-end rounded-[14px_14px_4px_14px] px-[17px] py-[13px] text-[14.5px] leading-[1.5] break-words"
+          className="max-w-[76%] self-end rounded-xl rounded-br px-4.25 py-3.25 text-console-15 leading-[1.5] break-words"
           style={{
             background: 'color-mix(in oklch, var(--brand-magenta), transparent 94%)',
             border: '1px solid color-mix(in oklch, var(--brand-magenta), transparent 50%)',
@@ -129,29 +144,27 @@ export function MessageItem({ message, variant = 'chat' }: MessageItemProps): Re
     );
   }
 
-  const label = kind === 'system' ? 'System' : 'Agent';
-
   return (
     <div className="flex flex-col">
-      <header className="mb-2 flex items-center gap-[9px] font-mono">
+      <header className="mb-2 flex items-center gap-2.25 font-mono">
         <span
-          className="rounded px-[7px] py-[2px] text-[10px] font-bold uppercase tracking-[0.14em]"
+          className="rounded px-1.75 py-0.5 text-console-10 font-bold uppercase tracking-console-label"
           style={{
             color: 'var(--brand-teal)',
             background: 'color-mix(in oklch, var(--brand-teal), transparent 88%)',
           }}
         >
-          {label}
+          Agent
         </span>
         <time
           dateTime={message.timestamp}
           title={clock}
-          className="text-[11px] tracking-[0.3px] text-text-tertiary"
+          className="text-console-11 tracking-console-detail text-text-tertiary"
         >
           {clock}
         </time>
       </header>
-      <div className="flex max-w-full items-start gap-[13px]">
+      <div className="flex max-w-full items-start gap-3.25">
         {log ? null : (
           <div className="shrink-0">
             <AgentAvatar size={30} />
@@ -159,7 +172,7 @@ export function MessageItem({ message, variant = 'chat' }: MessageItemProps): Re
         )}
         <div className="min-w-0 flex-1">
           <div
-            className="rounded-[12px] border bg-[color:var(--surface-elevated)] px-4 py-[14px]"
+            className="rounded-console-12 border bg-[color:var(--surface-elevated)] px-4 py-3.5"
             style={
               log
                 ? {
@@ -169,23 +182,7 @@ export function MessageItem({ message, variant = 'chat' }: MessageItemProps): Re
                 : { borderColor: 'var(--border)' }
             }
           >
-            {content.length > 0 ? (
-              <div
-                className={
-                  log
-                    ? 'max-w-none font-mono text-[12px] leading-[1.7] text-text-secondary'
-                    : 'max-w-none text-[14.5px] leading-[1.62] text-text-primary'
-                }
-              >
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkBreaks]}
-                  rehypePlugins={[rehypeHighlight]}
-                  components={MD_COMPONENTS}
-                >
-                  {content}
-                </ReactMarkdown>
-              </div>
-            ) : null}
+            {content.length > 0 ? <MessageMarkdown content={content} log={log} /> : null}
             {message.error !== null ? ERROR_BLOCK(message.error.message) : null}
           </div>
         </div>

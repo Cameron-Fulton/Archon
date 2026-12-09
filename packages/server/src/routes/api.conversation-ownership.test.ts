@@ -5,7 +5,7 @@ import { removeTempTree } from '@archon/paths/test-utils';
 import { describe, test, expect, mock, beforeEach, afterAll, spyOn } from 'bun:test';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { SSEStreamingApi } from 'hono/streaming';
-import type { ConversationLockManager } from '@archon/core';
+import type { ConversationLockManager, HandleMessageContext } from '@archon/core';
 import * as sqlHost from '@archon/core/workflows/sql-host';
 import type { WebAdapter } from '../adapters/web';
 import { validationErrorHook } from './openapi-defaults';
@@ -44,7 +44,7 @@ mock.module('../auth', () => ({
   isWebAuthEnabled: () => false,
   getSignupMode: () => 'disabled',
   isApiGateEnabled: () => apiGateEnabled,
-  isConversationOwnershipEnforced: () => ownershipEnforced,
+  installHasDistinctUsers: () => ownershipEnforced,
 }));
 
 // `X-Archon-User: alice` resolves to `user-alice`. `usersDown` simulates the
@@ -53,10 +53,11 @@ let usersDown = false;
 let identityCalls = 0;
 let firstIdentityLookupFails = false;
 mock.module('@archon/core/db/users', () => ({
+  findUserByPlatformIdentity: mock(async () => null),
   findOrCreateUserByPlatformIdentity: mock(async (_platform: string, platformUserId: string) => {
     identityCalls++;
     if (firstIdentityLookupFails && identityCalls === 1) throw new Error('transient failure');
-    if (usersDown) throw new Error('connection refused');
+    if (usersDown) throw new Error('connection refused: private-detail');
     return {
       id: `user-${platformUserId}`,
       display_name: null,
@@ -151,6 +152,8 @@ mock.module('@archon/core/db/conversations', () => ({
 let runTranscript = false;
 const mockIsRunTranscriptConversation = mock(async (_id: string) => runTranscript);
 mock.module('@archon/core/db/workflows', () => ({
+  pauseWorkflowRunForOperator: mock(async () => ({ paused: false })),
+  requestOperatorPause: mock(async () => undefined),
   getRunIdsByIsolationEnvId: mock(async (): Promise<string[]> => []),
   getWorkflowRunsByIds: mock(async () => []),
   getWorkflowRunForAttention: mock(async () => null),
@@ -161,10 +164,19 @@ mock.module('@archon/core/db/workflows', () => ({
   isRunTranscriptConversation: mockIsRunTranscriptConversation,
 }));
 
-const mockHandleMessage = mock(async (..._args: unknown[]) => {});
+// A dispatch that starts its run, so a run launch gets its answer.
+const mockHandleMessage = mock(
+  async (_platform: unknown, _id: string, _message: string, context: HandleMessageContext) => {
+    context.onLaunchOutcome?.({ started: true, runId: 'run-started' });
+  }
+);
 const mockAddMessage = mock(async (..._args: unknown[]) => ({ id: 'msg-1' }));
 const mockListMessages = mock(async () => []);
 
+// The run route asks the engine before it dispatches; these suites test who may reach it.
+mock.module('@archon/core/operations/workflow-start-admission', () => ({
+  workflowStartRefusal: mock(async () => undefined),
+}));
 mock.module('@archon/core', () => ({
   handleMessage: mockHandleMessage,
   getDatabaseType: () => 'postgresql',
@@ -186,21 +198,24 @@ mock.module('@archon/core', () => ({
   createLogger: noopLogger,
 }));
 
+const realCanonicalPath = await import('@archon/paths/canonical-path');
+mock.module('@archon/paths/canonical-path', () => ({
+  ...realCanonicalPath,
+  canonicalPath: async (path: string) => path,
+}));
 mock.module('@archon/paths', () => ({
-  canonicalizeProjectPath: async (path: string) => path,
   createLogger: noopLogger,
   getWorkflowFolderSearchPaths: mock(() => ['.archon/workflows']),
   getCommandFolderSearchPaths: mock(() => ['.archon/commands']),
   getBundledWorkflowsPath: mock(() => '/tmp/.archon-test-nonexistent/workflows'),
   getArchonWorkspacesPath: () => '/tmp/.archon/workspaces',
   getArchonHome: () => mockArchonHome,
-  getRunArtifactsPath: (owner: string, repo: string, runId: string): string =>
-    `/tmp/.archon/workspaces/${owner}/${repo}/artifacts/runs/${runId}`,
 }));
 
 mockAllWorkflowModules();
 
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   removeWorktree: mock(async () => {}),
   toRepoPath: (p: string) => p,
   toWorktreePath: (p: string) => p,
@@ -218,11 +233,15 @@ mock.module('@archon/core/db/codebases', () => ({
 }));
 
 mock.module('@archon/core/db/isolation-environments', () => ({
+  withCheckoutRemoval: mock(),
   listByCodebase: mock(async () => []),
   updateStatus: mock(async () => {}),
 }));
 
 mock.module('@archon/core/db/workflow-events', () => ({
+  listRunNodeActivity: mock(async () => new Map()),
+  listLatestEventTimes: mock(async () => new Map()),
+  listLatestAgentMessages: mock(async () => new Map()),
   listWorkflowEvents: mock(async () => []),
   createWorkflowEvent: mock(async () => {}),
 }));
@@ -242,14 +261,16 @@ spyOn(SSEStreamingApi.prototype, 'sleep').mockImplementation(async () => {
   throw new Error('aborted');
 });
 
+const mockCancel = mock((_conversationId: string) => false);
+
 function makeApp(): OpenAPIHono {
   const app = new OpenAPIHono({ defaultHook: validationErrorHook });
   const webAdapter = {
-    setConversationDbId: mock(() => {}),
     emitSSE: mock(async () => {}),
     emitLockEvent: mock(async () => {}),
     registerStream: mock(() => {}),
     removeStream: mock(() => {}),
+    lockSnapshotEvent: mock(() => JSON.stringify({ type: 'conversation_lock', locked: false })),
   } as unknown as WebAdapter;
   const lockManager = {
     acquireLock: mock(async (_id: string, fn: () => Promise<void>) => {
@@ -257,6 +278,7 @@ function makeApp(): OpenAPIHono {
       return { status: 'started' };
     }),
     getStats: mock(makeIdleLockStats),
+    cancel: mockCancel,
   } as unknown as ConversationLockManager;
   registerApiRoutes(app, webAdapter, lockManager);
   return app;
@@ -353,6 +375,19 @@ const INGRESSES: readonly Ingress[] = [
     effects: () => [mockHandleMessage, mockAddMessage],
   },
   {
+    name: 'cancel',
+    operation: 'post /api/conversations/{id}/cancel',
+    access: 'write',
+    web: 'only',
+    call: (app, user) =>
+      app.request(`/api/conversations/${PLATFORM_ID}/cancel`, {
+        method: 'POST',
+        headers: headersFor(user, json),
+        body: JSON.stringify({ turnId: 'turn-1' }),
+      }),
+    effects: () => [mockCancel],
+  },
+  {
     // The conversation id arrives in the body, which is why authorization is a
     // helper each handler calls rather than path middleware.
     name: 'workflow run',
@@ -381,6 +416,9 @@ const INGRESSES: readonly Ingress[] = [
   },
 ];
 
+/** Ingresses that start a turn: they persist the message and attribute it to the caller. */
+const DISPATCHES = INGRESSES.filter(i => i.name === 'send' || i.name === 'workflow run');
+
 function clearEffects(): void {
   for (const m of [
     mockListMessages,
@@ -392,6 +430,7 @@ function clearEffects(): void {
     mockListConversations,
     mockGetOrCreateConversation,
     mockIsRunTranscriptConversation,
+    mockCancel,
   ]) {
     m.mockClear();
   }
@@ -556,23 +595,18 @@ describe('conversation list', () => {
   const list = (user?: string, query = '') =>
     makeApp().request(`/api/conversations${query}`, { headers: headersFor(user) });
 
-  test('an enforced install lists only the caller-owned conversations', async () => {
-    ownershipEnforced = true;
-    expect((await list('alice')).status).toBe(200);
-    expect(mockListConversations.mock.calls[0]?.[0]).toEqual({
-      kind: 'owner',
-      userId: 'user-alice',
-    });
-  });
-
-  test('`mine=false` cannot widen an enforced list', async () => {
-    ownershipEnforced = true;
-    expect((await list('alice', '?mine=false')).status).toBe(200);
-    expect(mockListConversations.mock.calls[0]?.[0]).toEqual({
-      kind: 'owner',
-      userId: 'user-alice',
-    });
-  });
+  // `mine=false` cannot widen it, and `mine=true` also narrows chat and forge rows to the caller.
+  test.each(['', '?mine=false', '?mine=true'])(
+    'an enforced install lists only the caller-owned conversations: %p',
+    async query => {
+      ownershipEnforced = true;
+      expect((await list('alice', query)).status).toBe(200);
+      expect(mockListConversations.mock.calls[0]?.[0]).toEqual({
+        kind: 'owner',
+        userId: 'user-alice',
+      });
+    }
+  );
 
   test('an unresolved identity is 401, never the whole install', async () => {
     ownershipEnforced = true;
@@ -597,21 +631,6 @@ describe('conversation list', () => {
   test('off enforcement, `mine=true` narrows every platform to a resolved identity', async () => {
     expect((await list('alice', '?mine=true')).status).toBe(200);
     expect(mockListConversations.mock.calls[0]?.[0]).toEqual({ kind: 'all' });
-    expect(mockListConversations.mock.calls[0]?.[1]).toEqual({
-      platformType: undefined,
-      codebaseId: undefined,
-      excludeEmpty: true,
-      userId: 'user-alice',
-    });
-  });
-
-  test('on an enforced install, `mine=true` also narrows chat and forge rows to the caller', async () => {
-    ownershipEnforced = true;
-    expect((await list('alice', '?mine=true')).status).toBe(200);
-    expect(mockListConversations.mock.calls[0]?.[0]).toEqual({
-      kind: 'owner',
-      userId: 'user-alice',
-    });
     expect(mockListConversations.mock.calls[0]?.[1]).toEqual({
       platformType: undefined,
       codebaseId: undefined,
@@ -660,7 +679,7 @@ describe('dispatch to an unknown conversation id', () => {
     rows = [];
   });
 
-  for (const ingress of INGRESSES.filter(i => i.name === 'send' || i.name === 'workflow run')) {
+  for (const ingress of DISPATCHES) {
     test(`${ingress.name}: an enforced install refuses it with 404`, async () => {
       ownershipEnforced = true;
       expect((await ingress.call(makeApp(), 'alice')).status).toBe(404);
@@ -701,7 +720,7 @@ describe('conversation identity collisions', () => {
     expect((await stream.call(makeApp(), 'alice')).status).toBe(500);
   });
 
-  for (const ingress of INGRESSES.filter(i => i.web === 'only')) {
+  for (const ingress of DISPATCHES) {
     test(`${ingress.name}: solo dispatch persists into the web row on collision`, async () => {
       rows = [
         conversation({ id: 'internal-slack', platform_type: 'slack', user_id: null }),
@@ -714,7 +733,27 @@ describe('conversation identity collisions', () => {
 });
 
 describe('dispatch identity and lookup failures', () => {
-  for (const ingress of INGRESSES.filter(i => i.web === 'only')) {
+  const create = (app: OpenAPIHono, user?: string) =>
+    app.request('/api/conversations', {
+      method: 'POST',
+      headers: headersFor(user, json),
+      body: JSON.stringify({ message: 'hello' }),
+    });
+  for (const { name, call } of [...DISPATCHES, { name: 'create', call: create }]) {
+    test(`${name}: off enforcement, a failed identity lookup is a 503 that writes nothing`, async () => {
+      usersDown = true;
+      const response = await call(makeApp(), 'alice');
+      expect(response.status).toBe(503);
+      const body = await response.text();
+      expect(body).toContain('archon doctor');
+      expect(body).not.toContain('private-detail');
+      expect(mockGetOrCreateConversation).not.toHaveBeenCalled();
+      expect(mockAddMessage).not.toHaveBeenCalled();
+      expect(mockHandleMessage).not.toHaveBeenCalled();
+    });
+  }
+
+  for (const ingress of DISPATCHES) {
     test(`${ingress.name}: a transient identity failure cannot accept an unattributed action`, async () => {
       ownershipEnforced = true;
       firstIdentityLookupFails = true;
@@ -739,14 +778,41 @@ describe('dispatch identity and lookup failures', () => {
       expectNoEffects(ingress);
     });
   }
+
+  for (const { name, call } of [...DISPATCHES, { name: 'create', call: create }]) {
+    for (const enforced of [true, false]) {
+      test(`${name}: with the whole store down the answer is the same 503 (enforced: ${enforced})`, async () => {
+        ownershipEnforced = enforced;
+        usersDown = true;
+        mockGetConversationByPlatformId.mockRejectedValueOnce(new Error('database down'));
+        const response = await call(makeApp(), 'alice');
+        expect(response.status).toBe(503);
+        const body = await response.text();
+        expect(body).toContain('archon doctor');
+        expect(body).not.toContain('private-detail');
+      });
+    }
+  }
+
+  test('cancel: a stop starts nothing, so a failed identity lookup does not refuse it', async () => {
+    usersDown = true;
+    const cancel = INGRESSES.find(i => i.name === 'cancel')!;
+    expect((await cancel.call(makeApp(), 'alice')).status).toBe(200);
+  });
 });
 
 describe('refused uploads', () => {
   // The upload directory is per conversation and shared by every request into it,
   // so a refused request must not write into it, nor delete what the owner wrote.
-  for (const route of ['send', 'workflow run'] as const) {
-    test(`${route}: a refused multipart request leaves the owner's directory untouched`, async () => {
-      ownershipEnforced = true;
+  for (const [route, refusal] of [
+    ['send', 'not the owner'],
+    ['workflow run', 'not the owner'],
+    ['send', 'failed lookup'],
+    ['workflow run', 'failed lookup'],
+  ] as const) {
+    test(`${route}: a multipart request refused as ${refusal} leaves the owner's directory untouched`, async () => {
+      ownershipEnforced = refusal === 'not the owner';
+      usersDown = refusal === 'failed lookup';
       const home = await mkdtemp(join(tmpdir(), 'archon-ownership-uploads-'));
       mockArchonHome = home;
       const uploadDir = join(home, 'artifacts', 'uploads', PLATFORM_ID);
@@ -771,7 +837,7 @@ describe('refused uploads', () => {
             body: form,
           });
         }
-        expect(res.status).toBe(404);
+        expect(res.status).toBe(refusal === 'failed lookup' ? 503 : 404);
         expect(mockHandleMessage).not.toHaveBeenCalled();
         expect(await readdir(uploadDir)).toEqual(['owner-attachment.txt']);
       } finally {

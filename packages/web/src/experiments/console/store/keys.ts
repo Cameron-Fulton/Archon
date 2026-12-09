@@ -17,9 +17,40 @@ export const K = {
     `workflow:${encodeURIComponent(cwd)}:${encodeURIComponent(name)}`,
   worktrees: (projectId: string): string => `worktrees:${projectId}`,
   runsAttention: 'runs:attention' as const,
+  /**
+   * One project's attention list as the server selects it; under `runs:attention`, so whatever
+   * refetches the install's list refetches it too.
+   */
+  projectAttention: (projectId: string): string => `runs:attention:project:${projectId}`,
+  /**
+   * The install's attention list as the rail counts it, on every page; attention and run status
+   * events refetch it, node events do not.
+   */
+  railAttention: 'rail:attention' as const,
+  /**
+   * Every item of a project: the board's columns, decision strip, work orders, Merged column and
+   * Table and the overview's numbers all read it. Run and attention events refetch `board:*`.
+   */
+  boardOrders: (projectId: string): string => `board:${projectId}:orders`,
+  /**
+   * The run records a list of board cards reads, by the runs asked; under `board:`, so run and
+   * attention events refetch the running step and rounds.
+   */
+  cardReads: (projectId: string, runs: readonly string[]): string =>
+    `board:${projectId}:cards:${runs.join(',')}`,
+  /** The forge's titles for some issues, which board cards print and the board filter searches. */
+  forgeTitles: (projectId: string, issues: readonly number[]): string =>
+    `forge-titles:${projectId}:${issues.join(',')}`,
+  /** The forge's numbers for the pull requests some runs named. */
+  forgeChanges: (projectId: string, changes: readonly { run: string; url: string }[]): string =>
+    `forge-changes:${projectId}:${changes.map(c => `${c.run}@${encodeURIComponent(c.url)}`).join(',')}`,
+  packGraph: (projectId: string, pack: string): string =>
+    `pack-graph:${projectId}:${encodeURIComponent(pack)}`,
   runs: (scope: Scope): string => `runs:${scopeKey(scope)}`,
   run: (id: string): string => `run:${id}`,
   metrics: (scope: Scope, since: string): string => `metrics:${scopeKey(scope)}:${since}`,
+  metricViews: (scope: Scope): string => `metric-views:${scopeKey(scope)}`,
+  projectForge: (projectId: string): string => `project-forge:${projectId}`,
   messages: (conversationId: string): string => `messages:${conversationId}`,
   conversations: (projectId: string): string => `conversations:${projectId}`,
   countsGlobal: 'counts:global' as const,
@@ -33,6 +64,7 @@ export const K = {
   // instead of issuing duplicate /api/health fetches.
   health: 'health' as const,
   providers: 'providers' as const,
+  observing: 'observing' as const,
   updateCheck: 'update-check' as const,
   githubConnection: 'github-connection' as const,
   providerConnections: 'provider-connections' as const,

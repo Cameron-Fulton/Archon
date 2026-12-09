@@ -13,9 +13,15 @@ import {
   readEnv,
   scriptedAgentEnd,
 } from './provider-test-fixture';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
+import { trackTempRoots } from '@archon/paths/test-utils';
 import { PiProvider } from './provider';
 describe('PiProvider context', () => {
+  const tempRoot = trackTempRoots();
+
   test('requestOptions.systemPrompt threads through to DefaultResourceLoader', async () => {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
@@ -36,49 +42,18 @@ describe('PiProvider context', () => {
     expect(loaderArgs).not.toHaveProperty('noContextFiles');
   });
 
-  test('nodeConfig.systemPrompt used when requestOptions.systemPrompt absent', async () => {
-    process.env.GEMINI_API_KEY = 'sk-test';
-    resetScript(scriptedAgentEnd());
-
-    await consume(
-      new PiProvider().sendQuery('hi', '/tmp', undefined, {
-        model: 'google/gemini-2.5-pro',
-        nodeConfig: { systemPrompt: 'node-level prompt' },
-      })
-    );
-
-    const loaderArgs = MockDefaultResourceLoader.mock.calls[0]?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(loaderArgs?.systemPrompt).toBe('node-level prompt');
-  });
-
-  test('requestOptions.systemPrompt wins over nodeConfig.systemPrompt', async () => {
-    process.env.GEMINI_API_KEY = 'sk-test';
-    resetScript(scriptedAgentEnd());
-
-    await consume(
-      new PiProvider().sendQuery('hi', '/tmp', undefined, {
-        model: 'google/gemini-2.5-pro',
-        systemPrompt: 'request-level wins',
-        nodeConfig: { systemPrompt: 'node-level' },
-      })
-    );
-
-    const loaderArgs = MockDefaultResourceLoader.mock.calls[0]?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(loaderArgs?.systemPrompt).toBe('request-level wins');
-  });
-
   test('appendSystemPrompt becomes the session system prompt when nothing replaces it', async () => {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
+    // A host from before the node copy was removed still sends it; it is not part of the
+    // contract, so Pi must not read it.
+    const legacyNodeConfig = { nodeId: 'n', systemPrompt: 'stale node copy' };
 
     await consume(
       new PiProvider().sendQuery('hi', '/tmp', undefined, {
         model: 'google/gemini-2.5-pro',
         appendSystemPrompt: 'orchestrator instructions',
+        nodeConfig: legacyNodeConfig,
       })
     );
 
@@ -88,7 +63,7 @@ describe('PiProvider context', () => {
     expect(loaderArgs?.systemPrompt).toBe('orchestrator instructions');
   });
 
-  test('string[] systemPrompt is dropped with warning', async () => {
+  test('a multi-part system prompt reaches Pi as the contract text', async () => {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
 
@@ -96,46 +71,14 @@ describe('PiProvider context', () => {
       new PiProvider().sendQuery('hi', '/tmp', undefined, {
         model: 'google/gemini-2.5-pro',
         systemPrompt: ['part one', 'part two'],
+        appendSystemPrompt: 'appended instructions',
       })
-    );
-
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ systemPromptType: 'object' }),
-      'pi.system_prompt_dropped_non_string'
     );
 
     const loaderArgs = MockDefaultResourceLoader.mock.calls[0]?.[0] as
       | Record<string, unknown>
       | undefined;
-    expect(loaderArgs?.systemPrompt).toBeUndefined();
-  });
-
-  test('invalid request-level systemPrompt does not mask valid node-level prompt', async () => {
-    // Regression: a non-string request-level prompt (string[]) must NOT win
-    // via `??` and shadow a valid node-level string — each level is validated
-    // independently before precedence applies.
-    process.env.GEMINI_API_KEY = 'sk-test';
-    resetScript(scriptedAgentEnd());
-
-    await consume(
-      new PiProvider().sendQuery('hi', '/tmp', undefined, {
-        model: 'google/gemini-2.5-pro',
-        systemPrompt: ['part one', 'part two'],
-        nodeConfig: { systemPrompt: 'node-level prompt' },
-      })
-    );
-
-    // The dropped request-level array is reported, tagged with its source.
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ systemPromptType: 'object', systemPromptSource: 'request' }),
-      'pi.system_prompt_dropped_non_string'
-    );
-
-    // The valid node-level string is used.
-    const loaderArgs = MockDefaultResourceLoader.mock.calls[0]?.[0] as
-      | Record<string, unknown>
-      | undefined;
-    expect(loaderArgs?.systemPrompt).toBe('node-level prompt');
+    expect(loaderArgs?.systemPrompt).toBe('part one\n\npart two');
   });
 
   test("a user's own Pi Anthropic login is used as Pi configures it, with no Archon prompt", async () => {
@@ -174,18 +117,25 @@ describe('PiProvider context', () => {
     expect(loaderArgs?.systemPrompt).toBeUndefined();
   });
 
-  test('non-Anthropic backend keeps Pi built-in prompt (systemPrompt undefined)', async () => {
+  test("a node's declared skill reaches Pi's resource loader", async () => {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
+    const cwd = tempRoot(mkdtempSync(join(tmpdir(), 'archon-pi-node-skill-')));
+    const skillDir = join(cwd, '.agents', 'skills', 'alpha');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), '# alpha\n');
 
     await consume(
-      new PiProvider().sendQuery('hi', '/tmp', undefined, { model: 'google/gemini-2.5-pro' })
+      new PiProvider().sendQuery('hi', cwd, undefined, {
+        model: 'google/gemini-2.5-pro',
+        nodeConfig: { skills: ['alpha'] },
+      })
     );
 
     const loaderArgs = MockDefaultResourceLoader.mock.calls[0]?.[0] as
       | Record<string, unknown>
       | undefined;
-    expect(loaderArgs?.systemPrompt).toBeUndefined();
+    expect(loaderArgs?.additionalSkillPaths).toEqual([skillDir]);
   });
 
   test('nodeConfig.skills with unknown name yields a warning, does not abort', async () => {

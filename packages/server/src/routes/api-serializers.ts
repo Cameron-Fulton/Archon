@@ -1,10 +1,16 @@
 import type { z } from '@hono/zod-openapi';
 import type { Codebase, Conversation } from '@archon/core';
+import { toIsoTimestamp } from '@archon/core/db/timestamps';
 import type { MessageRow } from '@archon/core/schemas/message';
 import type { DashboardWorkflowRun, RunOwnerObservation } from '@archon/core/schemas/workflow-run';
+import { maskRemoteCredentials } from '@archon/paths/git-remote';
 import { getApprovalDecisions } from '@archon/workflows/schemas/dag-node';
+import { operatorPause } from '@archon/workflows/schemas/operator-pause';
+import type { RunProgress } from '@archon/workflows/schemas/run-progress';
+import { runCostMetadataShape } from '@archon/workflows/schemas/run-usage';
 import {
   isApprovalContext,
+  readSuppliedRunInputs,
   runAttention,
   type WorkflowRun,
 } from '@archon/workflows/schemas/workflow-run';
@@ -24,17 +30,12 @@ type ApiMessage = z.infer<typeof messageSchema>;
 type ApiWorkflowRun = z.infer<typeof workflowRunSchema>;
 type ApiDashboardWorkflowRun = z.infer<typeof dashboardWorkflowRunSchema>;
 
+// Rows typed `Date` still arrive as TEXT from SQLite, so a string is rendered too, not passed
+// through: `toIsoTimestamp` owns that rule.
 function toISOString(val: Date | string): string;
 function toISOString(val: Date | string | null | undefined): string | null;
 function toISOString(val: Date | string | null | undefined): string | null {
-  if (val === null || val === undefined) return null;
-  if (typeof val === 'string') return val;
-  try {
-    return val.toISOString();
-  } catch (e) {
-    getLog().error({ err: e as Error, invalidDate: val }, 'api.invalid_date_transform');
-    return null;
-  }
+  return val === null || val === undefined ? null : toIsoTimestamp(val);
 }
 
 export function toApiConversation(row: Conversation): ApiConversation {
@@ -61,6 +62,7 @@ export function toApiCodebase(row: Codebase): ApiCodebase {
   }
   return {
     ...row,
+    repository_url: row.repository_url && maskRemoteCredentials(row.repository_url),
     commands,
     created_at: toISOString(row.created_at),
     updated_at: toISOString(row.updated_at),
@@ -93,18 +95,25 @@ function toApiRunAttention(row: WorkflowRun): ApiWorkflowRun['attention'] {
 }
 
 function toApiRunMetadata(metadata: WorkflowRun['metadata']): ApiWorkflowRun['metadata'] {
-  const approval = metadata.approval;
+  const projected = { ...metadata };
+  for (const [key, schema] of Object.entries(runCostMetadataShape)) {
+    if (!schema.safeParse(projected[key]).success) delete projected[key];
+  }
+  const approval = projected.approval;
   return isApprovalContext(approval)
-    ? { ...metadata, approval: { ...approval, decisions: getApprovalDecisions(approval) } }
-    : metadata;
+    ? { ...projected, approval: { ...approval, decisions: getApprovalDecisions(approval) } }
+    : projected;
 }
 
 export function toApiWorkflowRun(row: WorkflowRun): ApiWorkflowRun {
   return {
     ...row,
     metadata: toApiRunMetadata(row.metadata),
+    supplied_inputs: readSuppliedRunInputs(row.metadata),
     attention: toApiRunAttention(row),
+    operator_pause: operatorPause(row),
     started_at: toISOString(row.started_at),
+    active_phase_started_at: toISOString(row.active_phase_started_at),
     completed_at: toISOString(row.completed_at),
     last_activity_at: toISOString(row.last_activity_at),
   };
@@ -112,14 +121,19 @@ export function toApiWorkflowRun(row: WorkflowRun): ApiWorkflowRun {
 
 export function toApiDashboardWorkflowRun(
   row: DashboardWorkflowRun,
-  ownerObservation: RunOwnerObservation | null
+  ownerObservation: RunOwnerObservation | null,
+  progress: RunProgress | null
 ): ApiDashboardWorkflowRun {
   return {
     ...row,
     owner_observation: ownerObservation,
+    progress,
     metadata: toApiRunMetadata(row.metadata),
+    supplied_inputs: readSuppliedRunInputs(row.metadata),
     attention: toApiRunAttention(row),
+    operator_pause: operatorPause(row),
     started_at: toISOString(row.started_at),
+    active_phase_started_at: toISOString(row.active_phase_started_at),
     completed_at: toISOString(row.completed_at),
     last_activity_at: toISOString(row.last_activity_at),
   };

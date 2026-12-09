@@ -9,17 +9,37 @@
  * REST API can use it. This module is the public entry; each resource kind has its own
  * validator in `validator/`.
  */
-import type { ProviderRegistry } from '@archon/provider-contract';
-import type { DagNode, IncludeDirective, WorkflowDefinition } from './schemas';
+import {
+  NoDefaultProviderError,
+  type ProviderRegistry,
+  UnknownProviderError,
+} from '@archon/provider-contract';
+import { UserAiPrefsError } from './base-ai-profile';
+import { walkProviderInvokingNodes } from './dag/capability-preflight';
+import { readComposedFanOutBody } from './compiled-command';
+import { InstallModelError, TierResolutionError, UnknownAliasError } from './model-validation';
+import {
+  assistantModelDefaults,
+  providerConflictKey,
+  providerConflictMessage,
+  resolveWorkflowModelScope,
+  type WorkflowModelScope,
+} from './node-model-resolution';
+import type { DagNode, IncludeDirective } from './schemas';
 import { isIncludeDirective } from './schemas';
-import { validateProviderCapabilities } from './validator/capabilities';
+import { validateNamedResumes, validateProviderCapabilities } from './validator/capabilities';
 import { discoverAvailableCommands, validateCommandReferences } from './validator/commands';
-import type { NodeValidation, ResourceValidation } from './validator/context';
+import type {
+  NodeInvocation,
+  NodeValidation,
+  ResourceValidation,
+  ValidatedWorkflow,
+} from './validator/context';
 import { validateMcp } from './validator/mcp';
 import {
   buildValidationAiProfile,
-  collectNodeProviders,
   validateNodeModel,
+  validateUserAiPrefs,
   validateWorkflowModel,
 } from './validator/models';
 import { validateOutputFormat } from './validator/output-format';
@@ -37,12 +57,9 @@ export {
   type ValidationIssue,
   type WorkflowValidationResult,
 } from './validator/types';
+export { validateProjectPackSettings } from './pack-settings';
 export { discoverAvailableCommands, validateCommand } from './validator/commands';
 export { discoverAvailableScripts, validateScript } from './validator/scripts';
-// Levenshtein distance and fuzzy matching live in ./utils/fuzzy-match so lean modules can
-// reuse them without the validator's heavy deps. Re-exported to preserve this module's
-// public surface for existing importers (e.g. the CLI's validate command).
-export { levenshtein, findSimilar } from './utils/fuzzy-match';
 
 /**
  * Validate a workflow's external resource references (Level 3).
@@ -51,18 +68,18 @@ export { levenshtein, findSimilar } from './utils/fuzzy-match';
  * Call this AFTER parseWorkflow() has passed (Levels 1-2 are prerequisites).
  */
 export async function validateWorkflowResources(
-  workflow: Omit<WorkflowDefinition, 'nodes'> & {
-    readonly nodes: readonly (DagNode | IncludeDirective)[];
-  },
+  workflow: ValidatedWorkflow,
   cwd: string,
   providers: ProviderRegistry,
   config?: ValidationConfig,
   defaultProvider?: string
 ): Promise<ValidationIssue[]> {
   const issues: ValidationIssue[] = [];
-  const availableCommands = await discoverAvailableCommands(cwd, config);
+  const sourceRoot = config?.sourceRoot ?? cwd;
+  const availableCommands = await discoverAvailableCommands(sourceRoot, config);
   const validation: ResourceValidation = {
     cwd,
+    sourceRoot,
     providers,
     config,
     defaultProvider,
@@ -72,36 +89,228 @@ export async function validateWorkflowResources(
       config?.workflowSource === 'global' ||
       config?.workflowSource === 'installed',
     availableCommands,
+    workflowOptions: {
+      fallbackModel: workflow.fallbackModel,
+      sandbox: workflow.sandbox,
+      webSearchMode: workflow.webSearchMode,
+    },
     issues,
   };
-  const workflowProvider = validateWorkflowModel(validation, workflow);
+  validateWorkflowModel(validation, workflow);
+  validateUserAiPrefs(validation, workflow);
+  const invocations = resolveInvocations(validation, workflow);
 
-  for (const { node, provider } of collectNodeProviders(
-    validation,
-    workflow.nodes,
-    workflowProvider
-  )) {
+  for (const node of allNodes(workflow.nodes)) {
     // Include directives carry no resources to check — the target workflow is resolved
     // and inlined at DISCOVERY time (see include-expander.ts), so discovery-fed
     // validation (CLI `validate workflows`) sees the already-expanded nodes and checks
-    // their commands/mcp/skills normally. This skip is DEFENSIVE-ONLY: no current
-    // caller reaches it with an unexpanded include (POST /api/workflows/validate only
-    // runs parseWorkflow, not this resource pass). Kept so a future raw caller can't
-    // crash here.
+    // their commands/mcp/skills normally. POST /api/workflows/validate runs this pass on
+    // a single parsed file, so it does reach an unexpanded include: its target's
+    // resources are checked when that target is validated itself.
     if (isIncludeDirective(node)) continue;
-    await validateNodeResources(validation, nodeValidation(validation, node, provider));
+    await validateNodeResources(
+      validation,
+      nodeValidation(validation, node, invocations.get(node))
+    );
   }
 
+  // A composed fan-out body's nodes run in this workflow's scope, so what their model ref
+  // and resolved provider decide is checked here, as run start checks it. Their files and
+  // commands belong to the included block and are checked when it is validated.
+  for (const node of composedBodyNodes(workflow.nodes)) {
+    const scope = nodeValidation(validation, node, invocations.get(node));
+    validateOutputFormat(validation, scope);
+    validateNodeModel(validation, node);
+    validateProviderCapabilities(validation, scope);
+  }
+  validateNamedResumes(validation, workflow.nodes, invocations);
+
   return issues;
+}
+
+/** Every node a composed fan-out runs per instance, through nested groups and fan-outs. */
+function composedBodyNodes(nodes: readonly (DagNode | IncludeDirective)[]): DagNode[] {
+  return allNodes(nodes).flatMap(node => {
+    const body = readComposedFanOutBody(node);
+    if (body === undefined) return [];
+    return [
+      ...allNodes(body).filter((n): n is DagNode => !isIncludeDirective(n)),
+      ...composedBodyNodes(body),
+    ];
+  });
+}
+
+/** Top-level nodes and every loop_group body, in authored order. */
+function allNodes(nodes: readonly (DagNode | IncludeDirective)[]): (DagNode | IncludeDirective)[] {
+  return nodes.flatMap(node => [
+    node,
+    ...(node.kind === 'loop_group' ? allNodes(node.loop_group.nodes) : []),
+  ]);
+}
+
+const PROVIDER_HINT =
+  'Run `archon ai default <provider>`, or set `provider:`, a tier, or `@alias`.';
+const UNINSTALLED_PROVIDER_HINT =
+  'Install the provider, or point the tier, `@alias` or `provider:` the node uses at an installed one.';
+
+function unsetModelScope(effort: WorkflowModelScope['effort']): WorkflowModelScope {
+  return {
+    provider: undefined,
+    model: undefined,
+    preset: undefined,
+    tier: undefined,
+    effort,
+    providerOrigin: 'unset',
+  };
+}
+
+function recordedModelRefError(error: unknown): boolean {
+  return (
+    error instanceof TierResolutionError ||
+    error instanceof UserAiPrefsError ||
+    error instanceof UnknownAliasError
+  );
+}
+
+/** The workflow-level scope the run starts from; a broken model ref is already an issue. */
+function workflowModelScope(
+  validation: ResourceValidation,
+  workflow: ValidatedWorkflow,
+  models: Readonly<Record<string, string | undefined>>
+): WorkflowModelScope {
+  const assistant = validation.config?.assistant ?? validation.defaultProvider;
+  try {
+    return resolveWorkflowModelScope(workflow, assistant, models, validation.aiProfile);
+  } catch (error) {
+    if (error instanceof NoDefaultProviderError) return unsetModelScope(workflow.effort);
+    if (error instanceof InstallModelError) {
+      pushInstallModelIssue(validation, error);
+      return workflowModelScope(validation, workflow, { ...models, [error.provider]: undefined });
+    }
+    if (!recordedModelRefError(error)) throw error;
+    return resolveWorkflowModelScope(
+      { provider: workflow.provider, effort: workflow.effort },
+      assistant,
+      models,
+      validation.aiProfile
+    );
+  }
+}
+
+/**
+ * Resolve every provider-invoking node with the walk and chain the run uses, keyed by
+ * the authored node. A node whose provider does not resolve gets no entry: a missing
+ * provider is reported here, and a broken model ref by `validateNodeModel`.
+ */
+function resolveInvocations(
+  validation: ResourceValidation,
+  workflow: ValidatedWorkflow
+): Map<DagNode, NodeInvocation> {
+  const models = assistantModelDefaults({ assistants: validation.config?.assistants ?? {} });
+  const scope = workflowModelScope(validation, workflow, models);
+  const workflowConflict = scope.providerConflict;
+  if (workflowConflict) {
+    validation.issues.push(providerConflictIssue(`Workflow '${workflow.name}'`, workflowConflict));
+  }
+  const invocations = new Map<DagNode, NodeInvocation>();
+  walkProviderInvokingNodes(
+    workflow.nodes,
+    {
+      scope,
+      assistantModels: models,
+      aiProfile: validation.aiProfile,
+      providers: validation.providers,
+      persistSessions: workflow.persist_sessions === true,
+    },
+    ({ node, invoked, resolved, persistSessionsDefault }) => {
+      if (!resolved.ok) {
+        if (resolved.error instanceof NoDefaultProviderError) {
+          const error = new NoDefaultProviderError(validation.providers);
+          validation.issues.push(missingProviderIssue(invoked.id, error, 'error', PROVIDER_HINT));
+        } else if (resolved.error instanceof UnknownProviderError) {
+          // A warning, not an error: a workflow may be written before its provider is
+          // installed, and the builder must still save it. A run and a dry run refuse it.
+          validation.issues.push(
+            missingProviderIssue(invoked.id, resolved.error, 'warning', UNINSTALLED_PROVIDER_HINT)
+          );
+        } else if (resolved.error instanceof InstallModelError) {
+          pushInstallModelIssue(validation, resolved.error);
+        } else if (!recordedModelRefError(resolved.error)) {
+          throw resolved.error;
+        }
+        return;
+      }
+      const { provider, effort, effortOrigin, providerConflict } = resolved.resolution;
+      // A node repeating the workflow-level conflict inherited it; the run warns once.
+      if (
+        providerConflict &&
+        (!workflowConflict ||
+          providerConflictKey(providerConflict) !== providerConflictKey(workflowConflict))
+      ) {
+        validation.issues.push({
+          ...providerConflictIssue(`Node '${invoked.id}'`, providerConflict),
+          nodeId: invoked.id,
+        });
+      }
+      if (provider !== undefined) {
+        invocations.set(node, {
+          node: invoked,
+          provider,
+          effort,
+          effortOrigin,
+          persistSessionsDefault,
+        });
+      }
+    }
+  );
+  return invocations;
+}
+
+function providerConflictIssue(
+  subject: string,
+  conflict: NonNullable<WorkflowModelScope['providerConflict']>
+): ValidationIssue {
+  return {
+    level: 'warning',
+    field: 'provider',
+    message: providerConflictMessage(subject, conflict),
+    hint: `Remove provider: or set it to '${conflict.resolved}', which the model ref already names`,
+  };
+}
+
+/** The install model is a config fault, not a node's: it is reported once per workflow. */
+function pushInstallModelIssue(validation: ResourceValidation, error: InstallModelError): void {
+  if (validation.issues.some(issue => issue.message === error.message)) return;
+  validation.issues.push({
+    level: 'error',
+    field: 'model',
+    message: error.message,
+    hint: `Define it with \`archon ai alias set\` or \`archon ai tier set\`, or set assistants.${error.provider}.model to a model name.`,
+  });
+}
+
+function missingProviderIssue(
+  nodeId: string,
+  error: Error,
+  level: ValidationIssue['level'],
+  hint: string
+): ValidationIssue {
+  return {
+    level,
+    field: 'provider',
+    nodeId,
+    message: error.message,
+    hint,
+  };
 }
 
 function nodeValidation(
   validation: ResourceValidation,
   node: DagNode,
-  provider: string | undefined
+  invocation: NodeInvocation | undefined
 ): NodeValidation {
-  const descriptor = provider ? validation.providers.get(provider) : undefined;
-  return { node, provider, descriptor, capabilities: descriptor?.capabilities };
+  const descriptor = invocation ? validation.providers.get(invocation.provider) : undefined;
+  return { node, invocation, descriptor, capabilities: descriptor?.capabilities };
 }
 
 /** One node's checks, in the order their issues are reported. */

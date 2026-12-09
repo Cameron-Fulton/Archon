@@ -17,9 +17,12 @@ import {
   nodeExecutionMetadataPayloadSchema,
   nodeFailureKindSchema,
   mcpUnavailableSchema,
+  skillUnavailableSchema,
   type ExecutionDiagnostics,
   type NodeCacheRecord,
   type NodeCostScope,
+  composedOrigin,
+  type ComposedNodeOrigin,
   type NodeDescriptor,
   type NodeExecutionRecord,
   type NodeStateRecord,
@@ -50,6 +53,7 @@ export const serializedNodeDataSchema = z.object({
   num_turns: z.number().optional(),
   model_usage: z.object({ requested: z.string().optional(), resolved: z.string() }).optional(),
   error: z.string().optional(),
+  exit_code: z.number().optional(),
   retryable: z.literal(false).optional(),
   failure_kind: nodeFailureKindSchema.optional(),
   provider_failure: providerFailureSchema.optional(),
@@ -72,12 +76,21 @@ export const serializedNodeDataSchema = z.object({
   invalidating_deps: z.array(z.string()).optional(),
   aggregate: z.boolean().optional(),
   iteration: z.number().optional(),
+  /** `node_retry_scheduled`: the authored node id, the retry class, the one-based retry
+   * attempt, the effective retry budget and the backoff before the next attempt. */
+  nodeId: z.string().optional(),
+  retry_class: z.string().optional(),
+  retry_attempt: z.number().optional(),
+  max_retries: z.number().optional(),
+  delay_ms: z.number().optional(),
   output_type: z.string().optional(),
   status: z.string().optional(),
   maxIterations: z.number().optional(),
   session_source_node_id: z.string().optional(),
   session_fork_requested: z.boolean().optional(),
   session_forked: z.boolean().optional(),
+  session_forked_node_id: z.string().optional(),
+  session_dropped_branches: z.array(z.string()).optional(),
   background_tasks_incomplete: z.array(z.string()).optional(),
   child_run_id: z.string().optional(),
   child_usage: z.array(childUsageSchema).optional(),
@@ -88,26 +101,60 @@ export const serializedNodeDataSchema = z.object({
   ordinal: z.number().optional(),
   approval_decision: z.string().optional(),
   mcp_unavailable: mcpUnavailableSchema.optional(),
+  skills_unavailable: z.array(skillUnavailableSchema).optional(),
   /** The full provider session id; only this durable row carries it. */
   session_id: z.string().optional(),
 });
 export type SerializedNodeData = z.infer<typeof serializedNodeDataSchema>;
 
-const executionEventTypes = {
+export const NODE_EXECUTION_EVENT_TYPES = {
   started: 'node_started',
+  suspended: 'node_suspended',
   completed: 'node_completed',
   failed: 'node_failed',
   skipped: 'node_skipped',
-  suspended: 'node_suspended',
 } as const satisfies Record<NodeExecutionRecord['lifecycle']['status'], string>;
+export type NodeExecutionEventType =
+  (typeof NODE_EXECUTION_EVENT_TYPES)[keyof typeof NODE_EXECUTION_EVENT_TYPES];
+
+/**
+ * A replay row records a resume cache decision. It carries no execution of its own, so it
+ * never carries invocation lineage. Key order is the order of `NODE_STATE_EVENT_TYPES`.
+ */
+export const NODE_REPLAY_EVENT_TYPES = {
+  replayed: 'node_skipped_prior_success',
+  // #2402: a cached prior success thrown away because a dependency re-executed during
+  // this resume (an `always_run: true` upstream, or any dep that re-ran with fresh output).
+  // `data.prior_output` is the stale cached value; `data.invalidating_deps` lists the
+  // upstream node ids whose current output no longer matches the prior snapshot. Absence
+  // never implies the cache was honored: a skipped node only writes `replayed`.
+  invalidated: 'node_prior_cache_invalidated',
+  reset: 'node_always_run_reset',
+} as const satisfies Record<NodeCacheRecord['cache']['action'], string>;
+export type NodeReplayEventType =
+  (typeof NODE_REPLAY_EVENT_TYPES)[keyof typeof NODE_REPLAY_EVENT_TYPES];
+
+const nodeReplayEventTypes = new Set<string>(Object.values(NODE_REPLAY_EVENT_TYPES));
+export function isReplayEvent(eventType: string): eventType is NodeReplayEventType {
+  return nodeReplayEventTypes.has(eventType);
+}
+
+const nodeExecutionEventTypes = new Set<string>(Object.values(NODE_EXECUTION_EVENT_TYPES));
+/** Whether a row of this type records an execution of its own, with invocation lineage. */
+export function isExecutionEvent(eventType: string): eventType is NodeExecutionEventType {
+  return nodeExecutionEventTypes.has(eventType);
+}
+
+/**
+ * An attempt failed and the retry loop scheduled another. Neither an execution nor a
+ * replay: it carries no lineage, and it leaves its node running (`nodeStateOfEvent`).
+ */
+export const NODE_RETRY_SCHEDULED_EVENT_TYPE = 'node_retry_scheduled';
+
 export interface SerializedNodeEvent {
   workflow_run_id: string;
   step_name: string;
-  event_type:
-    | (typeof executionEventTypes)[keyof typeof executionEventTypes]
-    | 'node_skipped_prior_success'
-    | 'node_always_run_reset'
-    | 'node_prior_cache_invalidated';
+  event_type: NodeExecutionEventType | NodeReplayEventType | typeof NODE_RETRY_SCHEDULED_EVENT_TYPE;
   data: SerializedNodeData;
 }
 
@@ -221,7 +268,7 @@ export function serializeNodeStateRecord(record: NodeStateRecord): SerializedNod
   if ('cache' in record) return { ...identity, ...serializeCacheDecision(record) };
   return {
     ...identity,
-    event_type: executionEventTypes[record.lifecycle.status],
+    event_type: NODE_EXECUTION_EVENT_TYPES[record.lifecycle.status],
     data: serializeExecutionData(record),
   };
 }
@@ -232,17 +279,17 @@ function serializeCacheDecision({ node, cache }: NodeCacheRecord): SerializedNod
   switch (cache.action) {
     case 'replayed':
       return {
-        event_type: 'node_skipped_prior_success',
+        event_type: NODE_REPLAY_EVENT_TYPES.replayed,
         data: { node, reason: 'prior_success', ...outputFields(cache.output) },
       };
     case 'reset':
       return {
-        event_type: 'node_always_run_reset',
+        event_type: NODE_REPLAY_EVENT_TYPES.reset,
         data: { node, ...priorOutputFields(cache.prior) },
       };
     case 'invalidated':
       return {
-        event_type: 'node_prior_cache_invalidated',
+        event_type: NODE_REPLAY_EVENT_TYPES.invalidated,
         data: {
           node,
           ...priorOutputFields(cache.prior),
@@ -339,6 +386,7 @@ function lifecycleFields(lifecycle: NodeExecutionRecord['lifecycle']): Serialize
     case 'failed':
       return {
         error: lifecycle.error,
+        ...(lifecycle.exitCode !== undefined ? { exit_code: lifecycle.exitCode } : {}),
         ...(lifecycle.retryable === false ? { retryable: false as const } : {}),
         ...(lifecycle.failureKind !== undefined ? { failure_kind: lifecycle.failureKind } : {}),
         ...(lifecycle.providerFailure !== undefined
@@ -363,6 +411,7 @@ function diagnosticFields(d: ExecutionDiagnostics): SerializedNodeData {
     ...(d.approvalDecision !== undefined ? { approval_decision: d.approvalDecision } : {}),
     ...(d.expr !== undefined ? { expr: d.expr } : {}),
     ...(d.mcpUnavailable !== undefined ? { mcp_unavailable: d.mcpUnavailable } : {}),
+    ...(d.skillsUnavailable !== undefined ? { skills_unavailable: d.skillsUnavailable } : {}),
   };
 }
 
@@ -385,6 +434,12 @@ function sessionDiagnosticFields(d: ExecutionDiagnostics): SerializedNodeData {
       ? { session_fork_requested: d.sessionForkRequested }
       : {}),
     ...(d.sessionForked !== undefined ? { session_forked: d.sessionForked } : {}),
+    ...(d.sessionForkedNodeId !== undefined
+      ? { session_forked_node_id: d.sessionForkedNodeId }
+      : {}),
+    ...(d.sessionDroppedBranches !== undefined
+      ? { session_dropped_branches: d.sessionDroppedBranches }
+      : {}),
     ...(d.backgroundTasksIncomplete !== undefined
       ? { background_tasks_incomplete: d.backgroundTasksIncomplete }
       : {}),
@@ -474,6 +529,13 @@ export function nodeDisplayName(node: NodeDescriptor | DagNode): string {
   return unqualifiedResourceName(node.source.name);
 }
 
+/** The `composed` key an included node's event carries next to its name; nothing for the
+ * run's own nodes, so their events keep their shape. */
+export function withComposedOrigin(node: NodeDescriptor): { composed?: ComposedNodeOrigin } {
+  const composed = composedOrigin(node);
+  return composed !== undefined ? { composed } : {};
+}
+
 export function serializeNodeTranscript(
   record: NodeStateRecord
 ): Omit<import('./logger').WorkflowEvent, 'ts' | 'workflow_id'> | undefined {
@@ -486,6 +548,8 @@ export function serializeNodeTranscript(
   const base = { step: record.node.id, execution };
   const usage = transcriptUsage(record);
   const content = transcriptNodeContent(record.node);
+  const fanOutOutcome = record.diagnostics?.fanOutOutcome;
+  const fanOut = fanOutOutcome !== undefined ? { fan_out_outcome: fanOutOutcome } : {};
   switch (lifecycle.status) {
     case 'started':
       return { ...base, type: 'node_start', content };
@@ -493,6 +557,7 @@ export function serializeNodeTranscript(
       return {
         ...base,
         ...usage,
+        ...fanOut,
         type: 'node_complete',
         content,
         ...(record.timing.durationMs !== undefined
@@ -500,7 +565,7 @@ export function serializeNodeTranscript(
           : {}),
       };
     case 'failed':
-      return { ...base, ...usage, type: 'node_error', error: lifecycle.error };
+      return { ...base, ...usage, ...fanOut, type: 'node_error', error: lifecycle.error };
     case 'skipped':
       return { ...base, type: 'node_skipped', content: lifecycle.reason, cause: lifecycle.cause };
     case 'suspended':
@@ -534,6 +599,7 @@ export function serializeNodeEmitter(
     runId: record.runId,
     nodeId: record.node.id,
     nodeName: nodeDisplayName(record.node),
+    ...withComposedOrigin(record.node),
   };
   if ('cache' in record)
     return record.cache.action === 'replayed'

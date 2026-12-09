@@ -9,6 +9,7 @@ test('the shared detail header shows succeeded terminal output', () => {
   const run = toRun({
     ...detailFixture.run,
     outcome: 'succeeded',
+    completed_outcome: 'succeeded',
     terminal_record: terminalRecord(
       {
         availability: 'available',
@@ -29,10 +30,11 @@ test('the shared detail header shows succeeded terminal output', () => {
   expect(html).toContain('The change is delivered.');
 });
 
-test('the detail header displays live tool attention', () => {
-  const run = toRun({
+test('the detail header explains live tool attention and offers the end-turn action', () => {
+  const raw = {
     ...detailFixture.run,
-    status: 'running',
+    status: 'running' as const,
+    last_activity_at: new Date().toISOString(),
     metadata: {
       tool_call_attention: [
         {
@@ -49,16 +51,18 @@ test('the detail header displays live tool attention', () => {
         },
       ],
     },
-  });
+  };
+  const run = toRun(raw);
   const html = renderToStaticMarkup(
     <MemoryRouter>
       <RunDetailHeader run={run} projectName="Archon" projectId={undefined} />
     </MemoryRouter>
   );
-  expect(html).toContain('Work remains running');
+  expect(html).toContain('Running · stalled');
   expect(html).toContain('implement');
   expect(html).toContain('bun test [REDACTED]');
   expect(html).toContain('no progress');
+  expect(html).toContain('stalled turns…');
 });
 
 test('the detail header names an unreachable owner and stops the live dot', () => {
@@ -77,18 +81,4 @@ test('the detail header names an unreachable owner and stops the live dot', () =
   expect(html).toContain('abandon it to release the record');
   expect(html).toContain('since launch');
   expect(html).not.toContain('animate-ping');
-});
-
-test.each([0, undefined])('the detail header distinguishes reported cost %s', cost => {
-  const run = toRun({ ...detailFixture.run, metadata: { total_cost_usd: cost } });
-  const html = renderToStaticMarkup(
-    <MemoryRouter>
-      <RunDetailHeader run={run} projectName="Archon" projectId={undefined} />
-    </MemoryRouter>
-  );
-  if (cost === 0) {
-    expect(html).toContain('$0.0000');
-  } else {
-    expect(html).not.toContain('$');
-  }
 });

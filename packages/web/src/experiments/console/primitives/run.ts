@@ -1,12 +1,14 @@
+import type { QueryParams } from '../lib/api-types';
 import type { RunStatus } from '../lib/run-status';
 import type { components } from '@/lib/api.generated';
 
-export type RunOrigin = 'web' | 'cli' | 'slack' | 'telegram' | 'discord' | 'github' | 'unknown';
-export type RunOutcome = components['schemas']['WorkflowRunOutcome'];
+/** How a run completed: `succeeded` or `failed` for the boolean form, or a named outcome. */
+export type RunOutcome = components['schemas']['WorkflowRun']['completed_outcome'];
 type WorkflowRunMetadata = components['schemas']['WorkflowRunMetadata'];
 type WorkflowApproval = NonNullable<WorkflowRunMetadata['approval']>;
 type WorkflowWait = NonNullable<WorkflowRunMetadata['wait']>;
 type WorkflowRunStopReason = NonNullable<WorkflowRunMetadata['stop_reason']>;
+type CancelledByNodeMetadata = components['schemas']['CancelledByNodeMetadata'];
 type WorkflowWaitOwnerField =
   | 'owner'
   | 'nodeId'
@@ -19,45 +21,94 @@ type NormalizedWorkflowWait<T extends WorkflowWait = WorkflowWait> = T extends W
   : never;
 
 export interface Run {
-  id: string;
-  projectId: string | null;
-  projectName: string | null;
+  id: WorkflowRun['id'];
+  projectId: WorkflowRun['codebase_id'];
+  projectName: components['schemas']['DashboardWorkflowRun']['codebase_name'];
+  /**
+   * The item this run is on, as its key reads in that item's project
+   * (`owner/repo#123`). Null or absent for a run on none, including a `workflow:`
+   * sub-run, which belongs to its item through its parent, and for a run this
+   * client assembled rather than read from a dashboard payload.
+   */
+  itemKey?: components['schemas']['DashboardWorkflowRun']['item_key'];
+  /** What that item is called, as recorded. Null or absent when nobody titled it. */
+  itemTitle?: components['schemas']['DashboardWorkflowRun']['item_title'];
+  /**
+   * Why a binding started this run, from its start receipt. Null or absent for a run no
+   * binding started, and for one this client did not read from a dashboard list. Display
+   * only: never written into `userMessage`, which rerun and search keep reading.
+   */
+  startOrigin?: components['schemas']['ListedWorkflowRun']['start_origin'];
+  /**
+   * What an active run is doing, as the dashboard list serves it. Null or absent for a run
+   * that is not running or paused, one whose node records the server could not read, and
+   * one this client did not read from a dashboard list.
+   */
+  progress?: components['schemas']['DashboardWorkflowRun']['progress'];
   /** Total USD cost from the agent SDK. Populated for completed Claude runs;
    *  Pi/Codex runs may not report cost. Null when the run hasn't recorded any. */
   costUsd: number | null;
   /** DB id of the conversation this run belongs to. */
-  conversationId: string | null;
+  conversationId: WorkflowRun['conversation_id'];
   /**
    * Platform-level conversation id (e.g. `cli-1776237248436-9f86d081884c7d659a2feaa0c55ad015`). This is
    * the id the `/api/conversations/:id/messages` route accepts in its URL
    * path — the server looks conversations up by platform id, not DB id, on
    * that endpoint. Use this when fetching the run's messages.
    */
-  conversationPlatformId: string | null;
+  conversationPlatformId: DetailRun['conversation_platform_id'];
   /**
    * Platform id of the WORKER conversation for chat-dispatched (web) runs —
    * where a chat-dispatched run's messages actually live. See
    * runMessageConversationId() for how CLI vs. web runs are picked (#2048).
    */
-  workerPlatformId: string | null;
-  workflow: string;
-  origin: RunOrigin;
+  workerPlatformId: components['schemas']['DashboardWorkflowRun']['worker_platform_id'];
+  workflow: WorkflowRun['workflow_name'];
+  /**
+   * The platform the run was started from, as the server recorded it (`web`, `cli`, a chat
+   * plugin's own id). Null when none was recorded.
+   */
+  origin: string | null;
   status: RunStatus;
+  /**
+   * The server reports the run `pending`: created, and not yet claimed by a process. Its
+   * `status` reads `running`, so every list that shows active runs keeps it; its label and
+   * tone say it waits to start. Absent for a run this client assembled.
+   */
+  waitingToStart?: boolean;
+  /**
+   * What a run waiting to start records it waits for (`metadata.start_wait`). Null for a run
+   * that is not pending, as a cancelled or failed start may keep the record, and for a pending
+   * one that has recorded none; absent for a run this client assembled.
+   */
+  startWait?: components['schemas']['StartWait'] | null;
   /**
    * What the server observes about a running run's execution owner. Null or absent when it
    * makes no claim: the run is not running, or the payload carries no observation.
    */
   ownerObservation?: components['schemas']['DashboardWorkflowRun']['owner_observation'];
   attention: components['schemas']['WorkflowRun']['attention'];
+  /** An operator's pause, requested or in effect; null or absent otherwise. */
+  operatorPause?: components['schemas']['WorkflowRun']['operator_pause'];
   outcome: RunOutcome;
   terminalRecord: components['schemas']['WorkflowRunDetail']['run']['terminal_record'];
-  startedAt: string;
-  finishedAt: string | null;
+  startedAt: WorkflowRun['started_at'];
+  /** When the run last recorded any event, used to put a silent tool call in context. */
+  lastActivityAt?: WorkflowRun['last_activity_at'];
+  /**
+   * When the run's current execution phase began: set each time a resume or an answer
+   * continues the run, null for a run that has only its first phase.
+   */
+  activePhaseStartedAt?: WorkflowRun['active_phase_started_at'];
+  finishedAt: WorkflowRun['completed_at'];
   /** workflow_runs.working_path — used to join against worktrees. */
-  workingPath: string | null;
-  userMessage: string;
-  activeNodes: string[];
-  lastTool?: string | null;
+  workingPath: WorkflowRun['working_path'];
+  userMessage: NonNullable<WorkflowRun['user_message']>;
+  /** The inputs the run was invoked with, by name; a re-run restores these. */
+  suppliedInputs?: Readonly<WorkflowRun['supplied_inputs']>;
+  activeNodes: NonNullable<components['schemas']['DashboardWorkflowRun']['active_nodes']>;
+  /** The active nodes waiting for a provider slot, and whose (`provider_slot_wait`). */
+  queuedNodes: NonNullable<components['schemas']['DashboardWorkflowRun']['queued_nodes']>;
   toolCallAttention?: NonNullable<WorkflowRunMetadata['tool_call_attention']>;
   /**
    * Pending human gate. Null once the gate is resolved (see gateResolved).
@@ -86,19 +137,41 @@ export interface Run {
    * approval surfaces hide (approval is null) and the card shows a
    * "resuming" hint instead of stale approve/reject buttons.
    */
-  gateResolved?: 'approved' | 'rejected' | null;
+  gateResolved?: WorkflowApproval['resolved'];
   /**
    * Why the run stopped, as the owning process recorded it (#3479). Null when it
    * stopped without one, or has not stopped. The run's `status` is unaffected: a
    * run interrupted by a signal is still `failed`, and still resumable.
    */
   stopReason?: WorkflowRunStopReason | null;
+  /** The run's own `cancel:` node that ended it, and why (#6669); null for any other ending. */
+  cancelledByNode?: {
+    nodeId: CancelledByNodeMetadata['node_id'];
+    reason: CancelledByNodeMetadata['reason'];
+  } | null;
   /**
    * Run-tree parent (#2121 Phase 2). Set when this run is a `workflow:` sub-run
    * spawned by a parent run's node; null for top-level runs. Drives the "child of"
    * affordance in the console so a sub-run isn't mistaken for an orphan top-level run.
    */
-  parentRunId?: string | null;
+  parentRunId?: WorkflowRun['parent_run_id'];
+  /** Same-project predecessor this run explicitly adopted, projected by the detail API. */
+  continuedFromRunId?: DetailRun['continued_from_run_id'];
+  /** Ids of later same-project runs that adopted this run, oldest first. */
+  adoptedBy?: DetailRun['adopted_by'];
+  /** The item's live asks and waits; undefined only on an older detail response. */
+  currentItem?: DetailRun['current_item'];
+  /** The run this one continues or supersedes; null for a run that began fresh. */
+  adoptedFromRunId?: WorkflowRun['adopted_from_run_id'];
+}
+
+/**
+ * When the run last began executing: its latest phase start, or its creation when it
+ * has had only one phase. A resumed run keeps its creation time as `startedAt`, so
+ * measuring a duration from there would count the time it sat failed or paused.
+ */
+export function runPhaseStart(run: Pick<Run, 'startedAt' | 'activePhaseStartedAt'>): string {
+  return run.activePhaseStartedAt ?? run.startedAt;
 }
 
 export function runDetailPath(run: Pick<Run, 'id' | 'projectId'>): string {
@@ -106,6 +179,11 @@ export function runDetailPath(run: Pick<Run, 'id' | 'projectId'>): string {
   return run.projectId === null
     ? `/console/r/${runId}`
     : `/console/p/${encodeURIComponent(run.projectId)}/r/${runId}`;
+}
+
+/** A project's board. */
+export function boardPath(projectId: string): string {
+  return `/console/p/${encodeURIComponent(projectId)}/board`;
 }
 
 type WorkflowRun = components['schemas']['WorkflowRun'];
@@ -120,25 +198,45 @@ type RawWorkflowRun = Pick<
       WorkflowRun,
       | 'conversation_id'
       | 'outcome'
+      | 'completed_outcome'
       | 'completed_at'
+      | 'active_phase_started_at'
       | 'working_path'
       | 'user_message'
       | 'metadata'
+      | 'supplied_inputs'
       | 'attention'
+      | 'operator_pause'
       | 'parent_run_id'
+      | 'last_activity_at'
+      | 'adopted_from_run_id'
     >
   > &
   Partial<
     Pick<
       DashboardWorkflowRun,
       | 'codebase_name'
+      | 'item_key'
+      | 'item_title'
       | 'platform_type'
       | 'active_nodes'
+      | 'queued_nodes'
       | 'worker_platform_id'
       | 'owner_observation'
+      | 'progress'
     >
   > &
-  Partial<Pick<DetailRun, 'conversation_platform_id' | 'terminal_record'>>;
+  Partial<Pick<components['schemas']['ListedWorkflowRun'], 'start_origin'>> &
+  Partial<
+    Pick<
+      DetailRun,
+      | 'conversation_platform_id'
+      | 'terminal_record'
+      | 'continued_from_run_id'
+      | 'adopted_by'
+      | 'current_item'
+    >
+  >;
 
 function normalizeStatus(status: WorkflowRun['status']): RunStatus {
   return status === 'pending' ? 'running' : status;
@@ -158,25 +256,9 @@ function normalizeWorkflowWait(wait: WorkflowWait): NormalizedWorkflowWait {
   return { ...normalized, nodeId: `${nodeId}.${bodyWaitId}` };
 }
 
-export function normalizeOrigin(s: string | null | undefined): RunOrigin {
-  if (s === null || s === undefined) return 'unknown';
-  const lower = s.toLowerCase();
-  switch (lower) {
-    case 'web':
-    case 'cli':
-    case 'slack':
-    case 'telegram':
-    case 'discord':
-    case 'github':
-      return lower;
-    default:
-      return 'unknown';
-  }
-}
-
 function readCost(meta: WorkflowRunMetadata | undefined): number | null {
   if (meta === undefined) return null;
-  const raw = meta.total_cost_usd;
+  const raw: number | undefined = meta.total_cost_usd;
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : null;
 }
 
@@ -218,42 +300,298 @@ function readRunProvenance(raw: RawWorkflowRun) {
     conversationId: raw.conversation_id ?? null,
     conversationPlatformId: raw.conversation_platform_id ?? null,
     workerPlatformId: raw.worker_platform_id ?? null,
-    origin: normalizeOrigin(raw.platform_type),
+    origin: raw.platform_type ?? null,
     parentRunId: raw.parent_run_id ?? null,
+    continuedFromRunId: raw.continued_from_run_id ?? null,
+    adoptedBy: raw.adopted_by ?? [],
+    adoptedFromRunId: raw.adopted_from_run_id ?? null,
   };
+}
+
+/**
+ * The rule `displayedRunOutcome` in @archon/workflows owns: a run completed by a binary
+ * from before `completed_outcome` has only `outcome`, and a run that did not complete
+ * shows none, though an older binary may have written `outcome` while it ran. The console
+ * cannot import the engine; `scripts/run-outcome-parity.test.ts` holds the two equal.
+ */
+export function readOutcome(
+  raw: Pick<RawWorkflowRun, 'status' | 'outcome' | 'completed_outcome'>
+): RunOutcome {
+  return raw.completed_outcome ?? (raw.status === 'completed' ? (raw.outcome ?? null) : null);
+}
+
+/** The gate or wait the run is paused at; a gate or wait beside an operator pause is history. */
+function readCurrentPause(raw: RawWorkflowRun): Pick<Run, 'approval' | 'wait' | 'gateResolved'> {
+  if (raw.operator_pause?.state === 'paused')
+    return { approval: null, wait: null, gateResolved: null };
+  // The server could not read this pause, so there is no gate or wait here to draw from it.
+  if (raw.attention?.kind === 'unreadable')
+    return { approval: null, wait: null, gateResolved: null };
+  const wait = raw.metadata?.wait;
+  const parsedWait: NormalizedWorkflowWait | null =
+    wait === undefined ? null : normalizeWorkflowWait(wait);
+  return {
+    approval: parsedWait === null ? readApproval(raw.metadata?.approval) : null,
+    wait: parsedWait,
+    gateResolved: raw.metadata?.approval?.resolved ?? null,
+  };
+}
+
+/** The run's queued nodes; a run from a server that predates them has none. */
+function readQueuedNodes(raw: RawWorkflowRun): Run['queuedNodes'] {
+  return raw.queued_nodes ?? [];
 }
 
 export function toRun(raw: RawWorkflowRun): Run {
   const activeNodes = Array.isArray(raw.active_nodes)
     ? raw.active_nodes.filter(nodeId => typeof nodeId === 'string' && nodeId.length > 0)
     : [];
-  const approval = raw.metadata?.approval;
-  const gateResolved = approval?.resolved ?? null;
-  const parsedApproval = readApproval(approval);
-  const wait = raw.metadata?.wait;
-  const parsedWait: NormalizedWorkflowWait | null =
-    wait === undefined ? null : normalizeWorkflowWait(wait);
 
   return {
     ...readRunProvenance(raw),
     id: raw.id,
     costUsd: readCost(raw.metadata),
     workflow: raw.workflow_name,
+    itemKey: raw.item_key ?? null,
+    itemTitle: raw.item_title ?? null,
+    startOrigin: raw.start_origin,
+    progress: raw.progress ?? null,
     status: normalizeStatus(raw.status),
+    waitingToStart: raw.status === 'pending',
+    startWait: readStartWait(raw),
     ownerObservation: raw.owner_observation,
     attention: raw.attention ?? null,
-    outcome: raw.outcome ?? null,
+    operatorPause: raw.operator_pause ?? null,
+    outcome: readOutcome(raw),
     terminalRecord: raw.terminal_record ?? null,
+    currentItem: raw.current_item,
     startedAt: raw.started_at,
+    lastActivityAt: raw.last_activity_at,
+    activePhaseStartedAt: raw.active_phase_started_at ?? null,
     finishedAt: raw.completed_at ?? null,
     workingPath: raw.working_path ?? null,
     userMessage: raw.user_message ?? '',
+    suppliedInputs: raw.supplied_inputs ?? {},
     activeNodes,
-    lastTool: null,
+    queuedNodes: readQueuedNodes(raw),
     toolCallAttention: raw.status === 'running' ? (raw.metadata?.tool_call_attention ?? []) : [],
-    approval: parsedWait === null ? parsedApproval : null,
-    wait: parsedWait,
-    gateResolved,
+    ...readCurrentPause(raw),
     stopReason: raw.metadata?.stop_reason ?? null,
+    cancelledByNode: readCancelledByNode(raw.metadata),
   };
+}
+
+/** What a pending run records it waits for; a cancelled or failed start may keep the record. */
+function readStartWait(raw: Pick<RawWorkflowRun, 'status' | 'metadata'>): Run['startWait'] {
+  return raw.status === 'pending' ? (raw.metadata?.start_wait ?? null) : null;
+}
+
+function readCancelledByNode(meta: WorkflowRunMetadata | undefined): Run['cancelledByNode'] {
+  const ending = meta?.cancelled_by_node;
+  return ending == null ? null : { nodeId: ending.node_id, reason: ending.reason };
+}
+
+export interface ListRunsOptions {
+  codebaseId?: QueryParams<'/api/dashboard/runs', 'get'>['codebaseId'];
+  status?: RunStatus;
+  limit?: number;
+  offset?: number;
+}
+
+type AttentionResponse = components['schemas']['RunsNeedingAttentionResponse'];
+type AttentionQueueItem = components['schemas']['AttentionQueueItem'];
+
+/** An ask a completed run left on its item: an attention item no run holds. */
+export type ItemAsk = Extract<AttentionQueueItem, { kind: 'attention' }> & { run?: undefined };
+
+export function isItemAsk(item: AttentionQueueItem): item is ItemAsk {
+  return item.kind === 'attention' && item.run === undefined;
+}
+
+/**
+ * A run nothing moves until an operator acts, from the queue's entry for it: its owner is gone
+ * (`owner_lost`), or it is paused and nothing can read or continue it (`unreadable`). It keeps
+ * what it holds, its item and its resource slot among them. It can be a sub-run, and one item
+ * can have several. Needs you and the run page draw it from these words and offer these steps.
+ */
+export interface StuckRun {
+  runId: string;
+  workflow: string;
+  projectId: string | null;
+  projectName: string | null;
+  /** The item's key; null when the run is on no item or its item could not be read. */
+  itemKey: string | null;
+  label: string;
+  reason: string;
+  /** A step only a terminal can take. */
+  command: string | null;
+  /** Whether `resume` can move it; `abandon` always can. */
+  resumable: boolean;
+}
+
+type StuckItem = Extract<AttentionQueueItem, { kind: 'owner_lost' | 'unreadable' }>;
+
+/** What the console calls a paused run it cannot describe. */
+export const REPAIR_LABEL = 'Repair needed';
+
+/**
+ * What every surface calls a run nothing moves. An admitted start no process runs never began,
+ * so it has no owner to lose: the queue says so with its `start` (`awaitingExecution`).
+ */
+export function stuckLabel(
+  entry:
+    | { kind: 'owner_lost'; start?: { requestId: string } }
+    | { kind: 'unreadable'; reason: string }
+): string {
+  if (entry.kind === 'owner_lost') return entry.start === undefined ? 'Owner gone' : 'Not started';
+  return entry.reason === 'continuation_given_up' ? 'Cannot continue' : REPAIR_LABEL;
+}
+
+function stuckWords(item: StuckItem): Pick<StuckRun, 'label' | 'reason' | 'command' | 'resumable'> {
+  const label = stuckLabel(item);
+  if (item.kind === 'unreadable')
+    return {
+      label,
+      reason: item.detail,
+      command: null,
+      // The detail names the resume that can still work, if one can.
+      resumable: false,
+    };
+  if (item.start !== undefined)
+    return {
+      label,
+      reason: 'Admitted but not started, and no process runs it.',
+      command: `archon trigger execute ${item.start.requestId} --host ${item.start.hostId}`,
+      resumable: false,
+    };
+  // A run that never began has nothing to resume.
+  const began = item.observedStatus !== 'pending';
+  return {
+    label,
+    reason: began
+      ? `Recorded as ${item.observedStatus}, but the process that ran it is gone.`
+      : 'Not started, and the process that would start it is gone.',
+    command: null,
+    resumable: began,
+  };
+}
+
+const isStuckItem = (item: AttentionQueueItem): item is StuckItem =>
+  item.kind === 'owner_lost' || item.kind === 'unreadable';
+
+export function toStuckRuns(items: AttentionQueueItem[]): StuckRun[] {
+  return items.filter(isStuckItem).map(item => ({
+    runId: item.run.id,
+    workflow: item.run.workflow,
+    projectId: item.project?.codebaseId ?? null,
+    projectName: item.project?.name ?? null,
+    itemKey: item.item?.key ?? null,
+    ...stuckWords(item),
+  }));
+}
+
+type StalledItem = Extract<AttentionQueueItem, { kind: 'stalled' }>;
+type StoppedItem = Extract<AttentionQueueItem, { kind: 'stopped' }>;
+type RunFailedItem = Extract<AttentionQueueItem, { kind: 'run_failed' }>;
+
+/**
+ * A stalled run, or an item no run holds that is not an ask: a stopped item, a failed run that
+ * stopped no item, a refused or lost start, an overdue wait, an unreadable queued start, or due continuations no waker resumes. No
+ * answer form fits it.
+ */
+type EntryItem =
+  | Exclude<AttentionQueueItem, { run: unknown } | { kind: 'attention' }>
+  | StalledItem;
+
+function isEntryItem(item: AttentionQueueItem): item is EntryItem {
+  return item.kind === 'stalled' || (item.kind !== 'attention' && !('run' in item));
+}
+
+interface EntryFacts {
+  ref: string;
+  project: EntryItem['project'];
+  item: EntryItem['item'];
+  pausedAt: string | null;
+}
+
+/** A stall: its card draws the open calls and offers the next step as an action. */
+export interface StalledEntry extends EntryFacts {
+  kind: 'stalled';
+  stall: Pick<StalledItem, 'run' | 'quietSince' | 'calls'>;
+}
+
+/** Any other entry: its card draws what `archon workflow attention` prints under the heading. */
+export interface TextEntry extends EntryFacts {
+  kind: Exclude<EntryItem['kind'], 'stalled' | 'stopped' | 'run_failed'>;
+  /** The server's own text, next step included. */
+  lines: string[];
+}
+
+/** A stopped item: its card says why and links the run; the server's text holds the commands. */
+export interface StoppedEntry extends EntryFacts {
+  kind: 'stopped';
+  stop: Pick<
+    StoppedItem,
+    'stoppedIn' | 'summary' | 'checkout' | 'limit' | 'refused' | 'failed' | 'cancelled'
+  >;
+}
+
+/**
+ * A failed run that stopped no item, one that observes its item or one on no item: its card says
+ * why and offers resume and abandon.
+ */
+export interface RunFailedEntry extends EntryFacts {
+  kind: 'run_failed';
+  failure: Pick<RunFailedItem, 'failedIn' | 'failed' | 'restart' | 'resumable'>;
+}
+
+export type AttentionEntry = StalledEntry | StoppedEntry | RunFailedEntry | TextEntry;
+
+export interface RunsAttention {
+  runs: Run[];
+  stuck: StuckRun[];
+  asks: ItemAsk[];
+  /** Stalled runs, and everything no run holds that is not an ask. */
+  entries: AttentionEntry[];
+  /** Each listed ref the caller may not answer, with the server's reason. */
+  answerRefusals: AttentionResponse['answerRefusals'];
+  /** The id of every item the list holds open, whether a run or an ask holds it. */
+  itemIds: ReadonlySet<string>;
+  /** The ref of every item the list holds, as the attention stream names it. */
+  refs: ReadonlySet<string>;
+  degraded: NonNullable<AttentionResponse['degraded']>;
+}
+
+/**
+ * The listed entries (`AttentionEntry`), with the server's text for each but a stall and a stop. An entry
+ * drawn from text the server did not send breaks the response's contract, so it throws rather
+ * than vanish from the page.
+ */
+export function toAttentionEntries(
+  items: AttentionQueueItem[],
+  lines: AttentionResponse['lines']
+): AttentionEntry[] {
+  return items.filter(isEntryItem).map((item): AttentionEntry => {
+    const { ref, project, pausedAt } = item;
+    const entry = { ref, project, item: item.item, pausedAt };
+    if (item.kind === 'stalled') {
+      const { run, quietSince, calls } = item;
+      return { ...entry, kind: item.kind, stall: { run, quietSince, calls } };
+    }
+    if (item.kind === 'stopped') {
+      const { stoppedIn, summary, checkout, limit, refused, failed, cancelled } = item;
+      return {
+        ...entry,
+        kind: item.kind,
+        stop: { stoppedIn, summary, checkout, limit, refused, failed, cancelled },
+      };
+    }
+    if (item.kind === 'run_failed') {
+      const { failedIn, failed, restart, resumable } = item;
+      return { ...entry, kind: item.kind, failure: { failedIn, failed, restart, resumable } };
+    }
+    const text = lines[ref];
+    if (text === undefined) throw new Error(`Attention endpoint listed ${ref} without its text`);
+    return { ...entry, kind: item.kind, lines: text };
+  });
 }

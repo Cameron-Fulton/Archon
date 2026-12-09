@@ -1,8 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
+import { spawnSync } from 'child_process';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { stripCwdEnv } from './strip-cwd-env';
+import { removeTempTree } from './test-utils';
 
 describe('stripCwdEnv', () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'archon-strip-cwd-env-test-'));
@@ -87,7 +90,7 @@ describe('stripCwdEnv', () => {
   });
 });
 
-describe('stripCwdEnv — operator logging (#1302)', () => {
+describe('stripCwdEnv — what it reports', () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'archon-strip-cwd-env-log-test-'));
   let stderrSpy: ReturnType<typeof spyOn>;
   let stderrWrites: string[];
@@ -109,40 +112,25 @@ describe('stripCwdEnv — operator logging (#1302)', () => {
     delete process.env.TEST_STRIP_LOG_C;
   });
 
-  it('emits [archon] stripped line with count and filename when keys are stripped', () => {
-    writeFileSync(join(tmpDir, '.env'), 'TEST_STRIP_LOG_A=leaked\nTEST_STRIP_LOG_B=leaked\n');
-    process.env.TEST_STRIP_LOG_A = 'leaked';
-    process.env.TEST_STRIP_LOG_B = 'leaked';
-    stripCwdEnv(tmpDir);
-    const line = stderrWrites.find(s => s.startsWith('[archon] stripped'));
-    expect(line).toBeDefined();
-    expect(line).toContain('stripped 2 keys');
-    expect(line).toContain(tmpDir);
-    expect(line).toContain('(.env)');
-  });
-
-  it('lists every contributing filename when keys span multiple .env files', () => {
+  it('strips the keys without writing to stderr', () => {
     writeFileSync(join(tmpDir, '.env'), 'TEST_STRIP_LOG_A=leaked\n');
-    writeFileSync(join(tmpDir, '.env.local'), 'TEST_STRIP_LOG_B=leaked\n');
     process.env.TEST_STRIP_LOG_A = 'leaked';
-    process.env.TEST_STRIP_LOG_B = 'leaked';
     stripCwdEnv(tmpDir);
-    const line = stderrWrites.find(s => s.startsWith('[archon] stripped'));
-    expect(line).toBeDefined();
-    expect(line).toContain('(.env, .env.local)');
+    expect(process.env.TEST_STRIP_LOG_A).toBeUndefined();
+    expect(stderrWrites).toEqual([]);
   });
 
-  it('emits no [archon] stripped line when no CWD .env files exist', () => {
-    stripCwdEnv(tmpDir);
-    const line = stderrWrites.find(s => s.startsWith('[archon] stripped'));
-    expect(line).toBeUndefined();
-  });
-
-  it('emits no [archon] stripped line when .env file is empty', () => {
-    writeFileSync(join(tmpDir, '.env'), '');
-    stripCwdEnv(tmpDir);
-    const line = stderrWrites.find(s => s.startsWith('[archon] stripped'));
-    expect(line).toBeUndefined();
+  it('returns the files and sorted key names it stripped, never values', () => {
+    writeFileSync(join(tmpDir, '.env'), 'TEST_STRIP_LOG_B=value-b\nTEST_STRIP_LOG_A=value-a\n');
+    writeFileSync(
+      join(tmpDir, '.env.local'),
+      'TEST_STRIP_LOG_A=value-c\nTEST_STRIP_LOG_C=value-d\n'
+    );
+    expect(stripCwdEnv(tmpDir)).toEqual({
+      cwd: tmpDir,
+      files: ['.env', '.env.local'],
+      keys: ['TEST_STRIP_LOG_A', 'TEST_STRIP_LOG_B', 'TEST_STRIP_LOG_C'],
+    });
   });
 });
 
@@ -227,5 +215,33 @@ describe('stripCwdEnv — nested Claude Code marker stripping', () => {
     expect(process.env.CLAUDECODE).toBeUndefined();
     expect(process.env.CLAUDE_CODE_ENTRYPOINT).toBeUndefined();
     expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('keep-me');
+  });
+});
+
+describe('strip-cwd-env-boot in a fresh process', () => {
+  // The process start is the subject: the logger reads LOG_LEVEL once, when it loads, so
+  // the boot strip must run before anything it imports loads the logger.
+  it("strips a root .env's LOG_LEVEL before the logger reads it", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'archon-strip-boot-'));
+    try {
+      writeFileSync(join(root, '.env'), 'LOG_LEVEL=trace\n');
+      const probe = join(root, 'probe.ts');
+      const url = (file: string): string => pathToFileURL(join(import.meta.dir, file)).href;
+      writeFileSync(
+        probe,
+        `import '${url('strip-cwd-env-boot.ts')}';\n` +
+          `import { getLogLevel } from '${url('logger.ts')}';\n` +
+          'process.stdout.write(JSON.stringify({ env: process.env.LOG_LEVEL ?? null, level: getLogLevel() }));\n'
+      );
+      // LOG_LEVEL is deleted, not blanked, so Bun loads it from the root .env as it
+      // would for a user's checkout.
+      const env: NodeJS.ProcessEnv = { ...process.env, ARCHON_HOME: join(root, 'home') };
+      delete env.LOG_LEVEL;
+      const result = spawnSync(process.execPath, [probe], { cwd: root, encoding: 'utf8', env });
+      expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: '' });
+      expect(JSON.parse(result.stdout)).toEqual({ env: null, level: 'info' });
+    } finally {
+      await removeTempTree(root);
+    }
   });
 });

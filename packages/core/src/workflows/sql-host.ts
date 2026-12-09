@@ -19,8 +19,8 @@ import {
 } from '../operations/workflow-operations';
 import { requestDetachedRunStop } from '../services/run-owner-stop';
 import { runOwnerLossWatch } from '../services/run-attention-watch';
-import { attentionQueueSource } from '../operations/attention-queue';
-import { isRunOwnedByThisProcess, isRunOwnerAnswering } from '../services/run-live-owner';
+import { attentionQueueSource, watchSource } from '../operations/attention-queue';
+import { isRunOwnedByThisProcess, probeRunOwner } from '../services/run-live-owner';
 
 export function createWorkflowHostStore(): IWorkflowHostStore {
   return {
@@ -50,7 +50,7 @@ export function createSqlWorkflowOperations(
     releaseRunResources: effects.releaseRunResources,
     requestDetachedRunStop,
     isRunOwnedByThisProcess,
-    isRunOwnerAnswering,
+    probeRunOwner,
     reclaimRunWorktree: async (run, isolation) => {
       const { reclaimRunWorktree } = await import('../services/cleanup/run-worktree');
       return reclaimRunWorktree(run, isolation);
@@ -69,7 +69,7 @@ export function createSqlWorkflowHost(deps = createWorkflowDeps()): WorkflowHost
     records,
     doorbell: subscribeToSqlRunDoorbell,
     engine: new InProcessWorkflowEngine(deps, {
-      branchOf: attentionQueueSource(deps.store, records.isolation).branchOf,
+      ...watchSource(attentionQueueSource(deps.store, records.isolation)),
       ownerLoss: runOwnerLossWatch(deps.store),
       doorbell: subscribeToSqlEventDoorbell,
     }),

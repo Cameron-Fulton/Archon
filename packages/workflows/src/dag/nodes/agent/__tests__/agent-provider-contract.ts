@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, mock, type Mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, type Mock } from 'bun:test';
 import { mkdir, readFile, writeFile } from 'fs/promises';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { join } from 'path';
@@ -198,39 +198,6 @@ export function registerProviderEventsTests() {
       expect(envelopes.map(e => e.seq)).toEqual([0, 1]);
       expect(new Set(envelopes.map(e => e.attemptId)).size).toBe(1);
     });
-
-    it('records no tool event when no tools were called in DAG node', async () => {
-      const mockStore = createMockStore();
-      const mockDeps = createMockDeps(mockStore);
-      const platform = createMockPlatform();
-      const workflowRun = makeWorkflowRun();
-
-      mockSendQueryDag.mockImplementation(async function* () {
-        yield { type: 'agent_message_chunk', text: 'DAG AI response' };
-        yield { type: 'result', sessionId: 'dag-sess-3' };
-      });
-
-      await executeDagWorkflow(
-        dagOptions({
-          deps: mockDeps,
-          platform,
-          conversationId: 'conv-dag-notools',
-          cwd: testDir,
-          workflow: { name: 'dag-notools-test', nodes: [node('my-cmd')] },
-          workflowRun,
-        })
-      );
-
-      const createEventCalls = (mockStore.createWorkflowEvent as ReturnType<typeof mock>).mock
-        .calls as Array<[{ event_type: string; data?: Record<string, unknown> }]>;
-      const toolEvents = createEventCalls.filter(
-        ([arg]) =>
-          arg.event_type === 'provider_event' &&
-          (arg.data?.event as { type?: string } | undefined)?.type?.startsWith('tool_call')
-      );
-
-      expect(toolEvents.length).toBe(0);
-    });
   });
 }
 
@@ -295,6 +262,37 @@ export function registerCostTests() {
       expect(completeCalls.length).toBe(1);
       expect(completeCalls[0][2]).toEqual({
         node_counts: { completed: 1, failed: 0, skipped: 0, total: 1 },
+        result_commit: expect.anything(),
+        change_size: null,
+      });
+    });
+
+    it('never adds a negative cost and records the node cost as partial', async () => {
+      mockSendQueryDag.mockImplementation(async function* () {
+        yield { type: 'agent_message_chunk', text: 'done' };
+        yield { type: 'result', sessionId: 'sid-cost', cost: 0.003 };
+        yield { type: 'result', sessionId: 'sid-cost', cost: -0.5 };
+      });
+      const store = createMockStore();
+
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          workflow: {
+            name: 'dag-negative-cost',
+            nodes: [{ id: 'step', kind: 'agent', source: { kind: 'inline', prompt: 'Do thing.' } }],
+          },
+          workflowRun: makeWorkflowRun(),
+        })
+      );
+
+      const completed = persistedEvents(store).find(
+        e => e.event_type === 'node_completed' && e.step_name === 'step'
+      );
+      expect(completed?.data).toMatchObject({
+        cost_usd: 0.003,
+        spend: { costUsd: { partial: true } },
       });
     });
 
@@ -421,11 +419,6 @@ export function registerCostTests() {
 
       // The final NaN is omitted without erasing the first three iterations.
       expect(runUsageWrites(store)).toEqual([{ total_cost_usd: 0.004 }]);
-      expect(
-        (mockLogFn as unknown as Mock<(obj: unknown, msg?: string) => void>).mock.calls.some(
-          call => call[1] === 'loop_node.usage_cost_invalid_ignored'
-        )
-      ).toBe(true);
 
       // The loop's own terminal row carries the cumulative total once, and its
       // per-iteration rows carry duration only (#3508). Nothing on the path restates

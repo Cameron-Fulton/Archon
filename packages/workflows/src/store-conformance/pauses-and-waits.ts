@@ -1,6 +1,7 @@
 import { splitAttentionRead } from '../schemas/attention-degraded';
 import { beforeEach, describe, expect, test } from 'bun:test';
 import {
+  currentExecutionOwner,
   executionClaim,
   WorkflowNotResumableError,
   continuablePauseCursor,
@@ -19,7 +20,8 @@ import {
   type WorkflowRun,
 } from '../schemas/workflow-run';
 import { PAUSE_CAUSE_METADATA_KEY } from '../schemas/pause-cause';
-import { listAttentionQueue } from '../attention-queue';
+import { CONTINUATION_GIVEN_UP_METADATA_KEY } from '../schemas/continuation-give-up';
+import { heldRunOf, listAttentionQueue } from '../attention-queue';
 import type { WorkflowStoreHarness } from '../store-conformance';
 import {
   approval,
@@ -118,6 +120,7 @@ export function describePausesAndWaitsConformance(getHarness: () => WorkflowStor
           expect(result.reason).toBeInstanceOf(WorkflowRunPauseConflictError);
       expect((await store.getWorkflowRun(run.id))?.metadata).toEqual({
         execution_claim: executionClaim(resumed.metadata),
+        execution_owner: currentExecutionOwner(),
         keep: true,
         extra: true,
         approval,
@@ -200,7 +203,7 @@ export function describePausesAndWaitsConformance(getHarness: () => WorkflowStor
       expect(
         splitAttentionRead(
           await listAttentionQueue({ store, branchOf: async () => null })
-        ).values.map(item => item.runId)
+        ).values.map(item => heldRunOf(item)?.id)
       ).toContain(run.id);
       const labeled = await store.labelAttentionWait(run.id, {
         pauseId: 'ask-1',
@@ -446,6 +449,32 @@ export function describePausesAndWaitsConformance(getHarness: () => WorkflowStor
         earlier.id,
         later.id,
       ]);
+    });
+    test('a run whose checkout is gone is due no more, while a source give-up stays due', async () => {
+      const giveUp = (reason?: 'checkout_gone') => ({
+        ...(reason === undefined ? {} : { reason }),
+        at: wait.resumeAt,
+        attempts: 1,
+        path: '/worktrees/gone',
+        cursor: deadlineWaitCursor(wait),
+      });
+      const gone = await running(store);
+      await store.pauseWorkflowRunForWait(gone.id, wait, { kind: 'started', stepName: 'wait' });
+      await store.updateWorkflowRun(gone.id, {
+        metadata: { [CONTINUATION_GIVEN_UP_METADATA_KEY]: giveUp('checkout_gone') },
+      });
+      const unreadable = await running(store);
+      await store.pauseWorkflowRunForWait(unreadable.id, wait, {
+        kind: 'started',
+        stepName: 'wait',
+      });
+      await store.updateWorkflowRun(unreadable.id, {
+        metadata: { [CONTINUATION_GIVEN_UP_METADATA_KEY]: giveUp() },
+      });
+      const now = new Date(Date.parse(wait.resumeAt) + 1000);
+      const due = (await store.listDueWorkflowContinuations(now, 10)).map(run => run.id);
+      expect(due).toContain(unreadable.id);
+      expect(due).not.toContain(gone.id);
     });
     test('an answered gate is due once, at its exact occurrence, and an open one never is', async () => {
       const due = async (): Promise<string[]> =>

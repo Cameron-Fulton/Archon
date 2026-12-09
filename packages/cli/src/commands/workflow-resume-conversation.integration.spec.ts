@@ -1,3 +1,4 @@
+// @archon-test-isolated
 /**
  * A resumed run keeps writing to its own conversation (#3328).
  *
@@ -9,12 +10,12 @@
  * Foreground commands execute against real SQLite. Detached handoffs keep the CLI
  * process boundary so the child's conversation routing stays under test.
  */
-import { afterEach, describe, expect, spyOn, test } from 'bun:test';
-import { Database, type SQLQueryBindings } from 'bun:sqlite';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { findRepoRoot } from '@archon/git';
 import { removeTempTree } from '@archon/paths/test-utils';
@@ -23,6 +24,7 @@ import { workflowRunCommand } from './workflow-run-owned';
 import type { WorkflowRunOptions } from './workflow-shared';
 import { captureWorkflowCommand } from '../test-support/command';
 import { requestDetachedRunStop } from '@archon/core/services/run-owner-stop';
+import { startRunLiveOwner } from '@archon/core/services/run-live-owner';
 
 const CLI_ENTRY = join(import.meta.dir, '..', 'cli.ts');
 const cleanupPaths: string[] = [];
@@ -54,8 +56,7 @@ const ORIGIN_ANCHOR_ID = '00000000-0000-4000-8000-000000003640';
 
 /**
  * A repo, a scratch `ARCHON_HOME`, and a workflow where `settle` succeeds and `boom`
- * fails. A run with no completed node is refused for an unrelated reason, so the pair
- * is what leaves a run a resume can actually continue.
+ * fails, so a resume has a completed node to skip.
  */
 function makeFixture(): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'archon-resume-conversation-'));
@@ -91,9 +92,8 @@ function runCli(fixture: Fixture, args: string[]): { status: number | null; outp
   return { status: result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}` };
 }
 
-// The run's working path must be the string the CLI derives from `--cwd`, because
-// `--resume` looks the run up by exact path. The CLI uses git's toplevel, which on
-// Windows differs from realpath (separators, 8.3 short names under %TEMP%).
+// The run's working path is the string the CLI derives from `--cwd`: git's toplevel,
+// which on Windows differs from realpath (separators, 8.3 short names under %TEMP%).
 async function runForeground(fixture: Fixture, name: string, options: WorkflowRunOptions = {}) {
   const cwd = (await findRepoRoot(fixture.repo)) ?? fixture.repo;
   return captureWorkflowCommand(fixture.archonHome, async host =>
@@ -173,27 +173,6 @@ function readThreadState(fixture: Fixture): ThreadState {
         ),
       };
     })();
-  } finally {
-    database.close();
-  }
-}
-
-/**
- * The platform id of a conversation row.
- *
- * The run row holds a database id while the CLI's `--conversation-id` and its detached
- * ack both speak the platform id, so comparing the two needs this hop.
- */
-function readPlatformConversationId(fixture: Fixture, conversationId: string): string {
-  const database = openDatabase(fixture);
-  try {
-    const row = database
-      .query<{ platform_conversation_id: string }, [string]>(
-        'SELECT platform_conversation_id FROM remote_agent_conversations WHERE id = ?'
-      )
-      .get(conversationId);
-    if (!row) throw new Error(`no conversation row for ${conversationId}`);
-    return row.platform_conversation_id;
   } finally {
     database.close();
   }
@@ -341,76 +320,6 @@ function expectResumedInPlace(after: ThreadState, before: ThreadState): void {
   expect(after.dispatchMessages).toBe(2);
 }
 
-describe('thread state snapshots', () => {
-  test('a dispatch committed between count reads appears in the next snapshot', async () => {
-    const fixture = makeFixture();
-    const before = await seedFailedRun(fixture);
-    const writer = new Database(join(fixture.archonHome, 'archon.db'));
-    const query = Database.prototype.query;
-    let wroteDispatch = false;
-    const read = spyOn(Database.prototype, 'query').mockImplementation(function <
-      ReturnType,
-      ParamsType extends SQLQueryBindings | SQLQueryBindings[],
-    >(this: Database, sql: string) {
-      const statement = query.bind(this)<ReturnType, ParamsType>(sql);
-      if (sql.startsWith('SELECT COUNT(*) AS total')) {
-        const get = statement.get.bind(statement);
-        statement.get = (...params) => {
-          const result = get(...params);
-          if (!wroteDispatch) {
-            writer
-              .query(
-                "INSERT INTO remote_agent_messages (conversation_id, role, content) VALUES (?, 'assistant', 'Dispatching workflow: resume-thread')"
-              )
-              .run(before.runConversationId);
-            wroteDispatch = true;
-          }
-          return result;
-        };
-      }
-      return statement;
-    });
-    let snapshot: ThreadState;
-    try {
-      snapshot = readThreadState(fixture);
-    } finally {
-      read.mockRestore();
-      writer.close();
-    }
-    expect(wroteDispatch).toBe(true);
-    expect(snapshot.dispatchMessages).toBe(1);
-    expect(snapshot.dispatchMessagesAnywhere).toBe(1);
-    expectResumedInPlace(readThreadState(fixture), before);
-  });
-
-  test('a dispatch into another conversation fails the same-thread assertion', async () => {
-    const fixture = makeFixture();
-    let before = await seedFailedRun(fixture);
-    const writer = new Database(join(fixture.archonHome, 'archon.db'));
-    const wrongConversationId = randomUUID();
-    try {
-      writer
-        .query(
-          "INSERT INTO remote_agent_conversations (id, platform_type, platform_conversation_id, cwd) VALUES (?, 'cli', ?, ?)"
-        )
-        .run(wrongConversationId, `cli-wrong-${wrongConversationId}`, fixture.repo);
-      before = readThreadState(fixture);
-      writer
-        .query(
-          "INSERT INTO remote_agent_messages (conversation_id, role, content) VALUES (?, 'assistant', 'Dispatching workflow: resume-thread')"
-        )
-        .run(wrongConversationId);
-    } finally {
-      writer.close();
-    }
-    const after = readThreadState(fixture);
-    expect(after.conversationIds).toEqual(before.conversationIds);
-    expect(after.dispatchMessagesAnywhere).toBe(2);
-    expect(after.dispatchMessages).toBe(1);
-    expect(() => expectResumedInPlace(after, before)).toThrow();
-  });
-});
-
 describe('resumed runs keep one conversation', () => {
   test('a continuation stops when its recorded conversation is missing', async () => {
     const fixture = makeFixture();
@@ -457,50 +366,6 @@ describe('resumed runs keep one conversation', () => {
     expect(metadata.filter(entry => 'segment' in entry)).toEqual([]);
   }, 120_000);
 
-  test('workflow run <name> --resume continues the run existing thread', async () => {
-    const fixture = makeFixture();
-    const before = await seedFailedRun(fixture);
-
-    const resumed = await runForeground(fixture, WORKFLOW_NAME, { resume: true });
-    expect(resumed.output).toContain("Bash node 'boom' failed");
-
-    expectResumedInPlace(readThreadState(fixture), before);
-  }, 120_000);
-
-  // The detached launch is the one form where the id is not used in this process: the
-  // parent resolves it and pins it onto the child's argv, and the child is what opens
-  // the conversation. Nothing else here would catch that pin carrying a fresh id.
-  test('workflow run <name> --resume --detach hands the child the run existing thread', async () => {
-    const fixture = makeFixture();
-    const before = await seedFailedRun(fixture);
-    // Read before the launch: nothing is writing yet, and the thread the ack must name
-    // is already decided.
-    const platformConversationId = readPlatformConversationId(fixture, before.runConversationId);
-
-    const launched = runCli(fixture, [
-      'workflow',
-      'run',
-      WORKFLOW_NAME,
-      '--cwd',
-      fixture.repo,
-      '--no-worktree',
-      '--resume',
-      '--detach',
-      '--json',
-    ]);
-    if (launched.status !== 0) throw new Error(`detached launch failed: ${launched.output}`);
-    const ack = JSON.parse(launched.output.trim()) as { runId: string; conversationId: string };
-    detachedRunIds.add(ack.runId);
-    // The ack is the launch's public contract: it tells an automation which run and which
-    // thread the background work belongs to, so both must name what already exists.
-    expect(ack.runId).toBe(before.runId);
-    expect(ack.conversationId).toBe(platformConversationId);
-
-    // The snapshot the wait already took: at that point the conversation rows are final,
-    // so asserting on it beats a second read that would race the child to its exit.
-    expectResumedInPlace(await waitForDetachedDispatch(fixture), before);
-  }, 120_000);
-
   test('workflow resume <run-id> --detach keeps the child in the run existing thread', async () => {
     const fixture = makeFixture();
     const before = await seedFailedRun(fixture);
@@ -537,7 +402,6 @@ interface RunRow {
   id: string;
   status: string;
   conversation_id: string;
-  completed_at: string | null;
 }
 
 /** Add a workflow to the fixture repo and run it once in the foreground. */
@@ -555,7 +419,7 @@ function readRun(fixture: Fixture, name: string): RunRow {
   try {
     const run = database
       .query<RunRow, [string]>(
-        'SELECT id, status, conversation_id, completed_at FROM remote_agent_workflow_runs WHERE workflow_name = ? ORDER BY started_at DESC LIMIT 1'
+        'SELECT id, status, conversation_id FROM remote_agent_workflow_runs WHERE workflow_name = ? ORDER BY started_at DESC LIMIT 1'
       )
       .get(name);
     if (!run) throw new Error(`no run row was recorded for ${name}`);
@@ -585,6 +449,74 @@ function expectNoConversation(fixture: Fixture): void {
 
 // Every CLI continuation entry point resolves the same destination, so each must stay
 // headless for a run created without provenance.
+/**
+ * Leave the seeded run the way a killed process leaves it: still `running`, owned by a
+ * process on this host that no longer answers. Returns the execution claim it holds.
+ */
+function markKilledWhileRunning(fixture: Fixture, runId: string): string {
+  const database = new Database(join(fixture.archonHome, 'archon.db'));
+  try {
+    const claim = randomUUID();
+    const owner = { host: hostname(), pid: 999_999, uid: process.getuid?.() };
+    database
+      .query(
+        "UPDATE remote_agent_workflow_runs SET status = 'running', completed_at = NULL, metadata = json_set(metadata, '$.execution_claim', ?, '$.execution_owner', json(?)) WHERE id = ?"
+      )
+      .run(claim, JSON.stringify(owner), runId);
+    return claim;
+  } finally {
+    database.close();
+  }
+}
+
+function readRunClaim(fixture: Fixture, runId: string): { status: string; claim: string | null } {
+  const database = openDatabase(fixture);
+  try {
+    const row = database
+      .query<{ status: string; claim: string | null }, [string]>(
+        "SELECT status, json_extract(metadata, '$.execution_claim') AS claim FROM remote_agent_workflow_runs WHERE id = ?"
+      )
+      .get(runId);
+    if (!row) throw new Error(`run ${runId} missing`);
+    return row;
+  } finally {
+    database.close();
+  }
+}
+
+describe('a run its killed process left running', () => {
+  test('workflow resume <run-id> continues it from its completed nodes', async () => {
+    const fixture = makeFixture();
+    const before = await seedFailedRun(fixture, false);
+    const claim = markKilledWhileRunning(fixture, before.runId);
+
+    const resumed = await resumeForeground(fixture, before.runId);
+
+    // `boom` runs again and fails; `settle` completed before the kill and is skipped.
+    expect(resumed.output).toContain("Bash node 'boom' failed");
+    expect(resumed.output).not.toContain('settled');
+    const after = readRunClaim(fixture, before.runId);
+    expect(after.status).toBe('failed');
+    expect(after.claim).not.toBe(claim);
+  }, 120_000);
+
+  test('workflow resume <run-id> refuses while its owner answers and names the owner', async () => {
+    const fixture = makeFixture();
+    const before = await seedFailedRun(fixture, false);
+    const claim = markKilledWhileRunning(fixture, before.runId);
+    const owner = await startRunLiveOwner(before.runId);
+    try {
+      const resumed = await resumeForeground(fixture, before.runId);
+
+      expect(resumed.status).toBe(1);
+      expect(resumed.output).toContain(`host ${hostname()}, pid 999999`);
+      expect(readRunClaim(fixture, before.runId)).toEqual({ status: 'running', claim });
+    } finally {
+      await owner.close();
+    }
+  }, 120_000);
+});
+
 describe('origin-free continuations stay headless', () => {
   test('workflow approve continues an origin-free run without a conversation', async () => {
     const fixture = makeFixture();
@@ -634,39 +566,9 @@ describe('origin-free continuations stay headless', () => {
     expect(readRun(fixture, 'wait-origin-free').status).toBe('completed');
     expectNoConversation(fixture);
   }, 120_000);
-
-  test('workflow resume --detach hands an origin-free run to the child without a conversation', async () => {
-    const fixture = makeFixture();
-    const before = await seedFailedRun(fixture, false);
-
-    const launched = runCli(fixture, [
-      'workflow',
-      'resume',
-      before.runId,
-      '--cwd',
-      fixture.repo,
-      '--detach',
-      '--json',
-    ]);
-    if (launched.status !== 0) throw new Error(`detached resume failed: ${launched.output}`);
-    const ack = JSON.parse(launched.output.trim()) as { runId: string; conversationId?: unknown };
-    detachedRunIds.add(ack.runId);
-    expect(ack.runId).toBe(before.runId);
-
-    // The child re-fails `boom`; its new completion time marks the resumed segment done.
-    const firstCompletion = readRun(fixture, WORKFLOW_NAME).completed_at;
-    const deadline = Date.now() + 60_000;
-    for (;;) {
-      const run = readRun(fixture, WORKFLOW_NAME);
-      if (run.status === 'failed' && run.completed_at !== firstCompletion) break;
-      if (Date.now() > deadline) throw new Error(`the detached child never settled: ${run.status}`);
-      await Bun.sleep(100);
-    }
-    expectNoConversation(fixture);
-  }, 120_000);
 });
 
-test('resume reuses a registered worktree with one warning and durable adoption', async () => {
+test('resume reuses a registered worktree and records its adoption', async () => {
   const fixture = makeFixture();
   const git = (...args: string[]) => {
     const result = spawnSync('git', ['-C', fixture.repo, ...args], { encoding: 'utf8' });
@@ -707,21 +609,7 @@ test('resume reuses a registered worktree with one warning and durable adoption'
   expect(created.working_path).not.toBe(fixture.repo);
   const resumed = await resumeForeground(fixture, before.runId);
   expect(resumed.output).toContain('boom');
-  expect(resumed.output).toContain(`Working path: ${created.working_path}`);
-  const warnings = resumed.stderr
-    .split('\n')
-    .filter(Boolean)
-    .flatMap(line => {
-      try {
-        return [JSON.parse(line) as Record<string, unknown>];
-      } catch {
-        return [];
-      }
-    })
-    .filter(event => event.msg === 'worktree_adopted');
-  expect(warnings).toEqual([
-    expect.objectContaining({ level: 40, worktreePath: created.working_path }),
-  ]);
+  // The single adoption warning is proved in core's registered-worktree tests.
   const rows = readCheckout();
   expect(rows).toHaveLength(1);
   expect(rows[0].working_path).toBe(created.working_path);

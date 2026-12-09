@@ -5,11 +5,13 @@
  */
 import { getRegisteredPlatformPolicies, unknownPlatformReason } from '../platforms/registry';
 import { createLogger } from '@archon/paths';
-import { lstat } from 'node:fs/promises';
-import type { IsolationEnvironmentRow } from '@archon/isolation';
+import {
+  holderLogFields,
+  retireMissingCheckout,
+  type IsolationEnvironmentRow,
+} from '@archon/isolation/types';
 import * as isolationDb from '../db/isolation-environments';
-import { cleanupMergedWorktrees, type MergedCleanupResult } from '../services/cleanup/merged-sweep';
-import { getLiveRunBlocker } from '../services/cleanup/run-lock';
+import { checkoutExists } from '../services/cleanup/checkout-presence';
 
 // Lazy logger — NEVER at module scope
 let cachedLog: ReturnType<typeof createLogger> | undefined;
@@ -38,8 +40,9 @@ export interface EnvironmentListData {
 }
 
 export {
+  cleanupMergedWorktrees,
   type CleanupOperationResult,
-  type MergedCleanupResult,
+  type MergedCleanupOutcome,
 } from '../services/cleanup/merged-sweep';
 
 // ---------------------------------------------------------------------------
@@ -50,12 +53,10 @@ export {
  * Reconcile DB state with filesystem — mark environments as destroyed
  * if their worktree path no longer exists on disk.
  *
- * An env a run can still claim is left active even with its directory gone: marking
- * it destroyed invalidates that run's resume handle, and this runs from
- * `listEnvironments()` ahead of the per-item live-run guard in the `isolation
- * cleanup` commands, so a row ghosted here never reaches that guard. A failed run
- * stays here too: no outcome is judged here, and those per-item sweeps release
- * its lock once they settle one. The env stays visible in `isolation list` with
+ * Retirement goes through the checkout lease, so an env something holds is left active
+ * even with its directory gone: marking it destroyed invalidates a run's resume handle.
+ * A failed run holds here too: no outcome is judged here, and the per-item sweeps
+ * release its hold once they settle one. The env stays visible in `isolation list` with
  * its missing path, which is the operator's signal to act.
  */
 async function reconcileGhosts(envs: readonly IsolationEnvironmentRow[]): Promise<number> {
@@ -68,28 +69,14 @@ async function reconcileGhosts(envs: readonly IsolationEnvironmentRow[]): Promis
       continue;
     }
     try {
-      const exists = await lstat(env.working_path).then(
-        () => true,
-        (error: unknown) => {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-          throw error;
-        }
-      );
-      if (!exists) {
-        const liveRun = await getLiveRunBlocker(env.id);
-        if (liveRun) {
-          getLog().info(
-            {
-              envId: env.id,
-              path: env.working_path,
-              runId: liveRun.runId,
-              runStatus: liveRun.runStatus,
-            },
-            'isolation.ghost_kept_for_live_run'
-          );
-          continue;
-        }
-        await isolationDb.markWorktreeDestroyed(env);
+      if (await checkoutExists(env.working_path)) continue;
+      const removal = await retireMissingCheckout(isolationDb, env);
+      if (removal.kind === 'held') {
+        getLog().info(
+          { envId: env.id, path: env.working_path, ...holderLogFields(removal.holder) },
+          'isolation.ghost_kept_for_holder'
+        );
+      } else {
         getLog().info({ envId: env.id, path: env.working_path }, 'isolation.ghost_reconciled');
         reconciled++;
       }
@@ -180,16 +167,4 @@ export async function listEnvironments(): Promise<EnvironmentListData> {
   }
 
   return { codebases: result, totalEnvironments, ghostsReconciled: totalGhosts };
-}
-
-/**
- * Cleanup merged worktrees for a codebase.
- * Wraps cleanupMergedWorktrees from the merged sweep.
- */
-export async function cleanupMergedEnvironments(
-  codebaseId: string,
-  mainPath: string,
-  options: { includeClosed?: boolean } = {}
-): Promise<MergedCleanupResult> {
-  return cleanupMergedWorktrees(codebaseId, mainPath, options);
 }

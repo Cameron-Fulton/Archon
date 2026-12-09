@@ -41,10 +41,26 @@ export const forgeSubjectRefSchema = z.discriminatedUnion('kind', [
 export type ForgeSubjectRef = z.infer<typeof forgeSubjectRefSchema>;
 
 export const gitObjectIdSchema = nonEmpty;
+/**
+ * A sha256 hex digest, as every digest field of a forge write receipt is. The host does not
+ * recompute every one, so the shape is what keeps a plugin from carrying text into the audit.
+ */
+export const contentDigestSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'must be a sha256 hex digest');
 
+export const sourceActorAccountTypeSchema = z.enum(['user', 'bot', 'organization']);
+export type SourceActorAccountType = z.infer<typeof sourceActorAccountTypeSchema>;
+
+/**
+ * `type` is the forge account's kind. Null means the forge does not say or the kind is none of
+ * these. It is absent from records written before it existed, so a reader treats absence as
+ * unknown.
+ */
 export const sourceActorSchema = z.object({
   host: nonEmpty,
   id: nonEmpty,
   login: nonEmpty.nullable(),
+  type: sourceActorAccountTypeSchema.nullable().optional(),
 });
 export type SourceActor = z.infer<typeof sourceActorSchema>;

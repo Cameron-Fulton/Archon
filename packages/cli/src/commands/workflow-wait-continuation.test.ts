@@ -5,26 +5,26 @@ import { makeTestWorkflowWithSource } from '@archon/workflows/test-utils';
 import { workflowRunCommand } from './workflow-run-owned';
 import { RunLiveOwnerAlreadyOwnedError } from '@archon/core/services/run-live-owner';
 import { WorkflowNotResumableError } from '@archon/workflows/store';
-import { isResumeSuperseded, pendingDurableWait } from './workflow-wait-continuation';
+import { supersedingRefusal, pendingDurableWait } from './workflow-wait-continuation';
 
-describe('isResumeSuperseded', () => {
+describe('supersedingRefusal', () => {
   it('recognizes a lease collision, directly or as a cause', () => {
-    const collision = new RunLiveOwnerAlreadyOwnedError('/run.sock');
-    expect(isResumeSuperseded(collision)).toBe(true);
-    expect(isResumeSuperseded(new Error('Cannot resume workflow', { cause: collision }))).toBe(
-      true
-    );
+    const collision = new RunLiveOwnerAlreadyOwnedError('run-1', '/run.sock');
+    expect(supersedingRefusal(collision)?.kind).toBe('already_continuing');
+    expect(
+      supersedingRefusal(new Error('Cannot resume workflow', { cause: collision }))?.kind
+    ).toBe('already_continuing');
   });
 
   it.each(['running', 'cancelled', 'failed', 'completed'] as const)(
     'only treats refused admission as superseded when the run is running (%s)',
     status => {
       expect(
-        isResumeSuperseded(
+        supersedingRefusal(
           new Error('Cannot resume workflow', {
             cause: new WorkflowNotResumableError('run', status),
           })
-        )
+        ) !== undefined
       ).toBe(status === 'running');
     }
   );
@@ -78,7 +78,9 @@ describe('workflowRunCommand — durable wait occurrence ownership', () => {
             parent_conversation_id: null,
             codebase_id: null,
             outcome: null,
+            completed_outcome: null,
             user_message: 'go',
+            active_phase_started_at: null,
             started_at: new Date(),
             completed_at: null,
             last_activity_at: null,
@@ -87,6 +89,8 @@ describe('workflowRunCommand — durable wait occurrence ownership', () => {
             adopted_from_run_id: null,
             output_root: null,
             checkout_baseline: null,
+            files_retired_at: null,
+            item_id: null,
           };
           wait.resumeAt = new Date(Date.now() + 20).toISOString();
           let reads = 0;
@@ -123,7 +127,6 @@ describe('workflowRunCommand — durable wait occurrence ownership', () => {
             },
           });
           const resume = spyOn(host.engine, 'resume').mockResolvedValue({
-            accepted: true,
             runId: run.id,
             settled: Promise.resolve({ success: true, workflowRunId: run.id }),
           });
@@ -138,9 +141,7 @@ describe('workflowRunCommand — durable wait occurrence ownership', () => {
             expect(reads).toBe(replacement === 'first-read' ? 1 : replacement === 'poll' ? 2 : 4);
             if (replacement !== 'none') expect(resume).not.toHaveBeenCalled();
             else {
-              expect(output).toHaveBeenCalledWith(
-                '  Usage (recorded totals; completeness unknown):'
-              );
+              expect(output.mock.calls.flat().join('\n')).toContain('  Usage:');
               expect(resume).toHaveBeenCalledWith(
                 expect.objectContaining({
                   cursor: {

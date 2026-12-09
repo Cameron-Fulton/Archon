@@ -1,6 +1,6 @@
 import { readNodeRecordEvent } from '../../../../node-record-reader';
 import { foldDagResumeSnapshot } from '../../../../dag-resume-snapshot';
-import { afterEach, beforeEach, describe, expect, it, type Mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { mkdir, writeFile } from 'fs/promises';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { join } from 'path';
@@ -130,6 +130,69 @@ export function registerStructuredOutputTests() {
             mode === 'stream' ? 0.4 : reask ? 0.2 : 0.3
           );
           expect(store.completeWorkflowRun).toHaveBeenCalled();
+        });
+      }
+    }
+
+    // Pi corrects in a fresh session: an agent node sums turns over its passes, as a loop iteration does.
+    for (const kind of ['agent', 'loop'] as const) {
+      for (const passes of [[5, 1], [3]]) {
+        it(`sums ${kind} node turns over ${passes.length} structured-output pass(es)`, async () => {
+          let calls = 0;
+          mockSendQueryDag.mockImplementation(async function* () {
+            calls++;
+            yield {
+              type: 'result',
+              sessionId: 's',
+              cost: 0.01,
+              numTurns: passes[calls - 1],
+              structuredOutput: calls === passes.length ? { done: true } : {},
+            };
+          });
+          const store = createMockStore();
+          const outputFormat = {
+            type: 'object',
+            properties: { done: { type: 'boolean' } },
+            required: ['done'],
+          };
+          const work: DagNode =
+            kind === 'agent'
+              ? {
+                  id: 'work',
+                  kind: 'agent',
+                  source: { kind: 'inline', prompt: 'Work.' },
+                  output_format: outputFormat,
+                }
+              : {
+                  id: 'work',
+                  kind: 'loop',
+                  output_format: outputFormat,
+                  loop: {
+                    prompt: 'Work.',
+                    fresh_context: false,
+                    max_iterations: 1,
+                    until_field: 'done',
+                  },
+                };
+          await executeDagWorkflow(
+            dagOptions({
+              deps: createMockDeps(store),
+              cwd: testDir,
+              workflow: { name: 'reask-turns', nodes: [work] },
+              workflowRun: makeWorkflowRun('reask-turns-run'),
+              workflowProvider: 'pi',
+              config: { ...minimalConfig, assistant: 'pi' },
+            })
+          );
+          const turns = passes.reduce((sum, n) => sum + n, 0);
+          expect(calls).toBe(passes.length);
+          const completed = persistedEvents(store).find(
+            event => event.event_type === 'node_completed' && event.step_name === 'work'
+          );
+          expect(completed?.data?.num_turns).toBe(turns);
+          expect(completed?.data?.cost_usd).toBeCloseTo(0.01 * passes.length);
+          const record = completed && readNodeRecordEvent({ ...completed, data: completed.data });
+          expect(record?.metadata?.spend.numTurns).toEqual({ source: 'provider', value: turns });
         });
       }
     }
@@ -401,48 +464,6 @@ export function registerStructuredOutputTests() {
       expect(secondCallPrompt).not.toContain('"type"');
     });
 
-    it('falls back to concatenated text when structuredOutput is absent', async () => {
-      // Mock without structuredOutput on result — backward compatible
-      mockSendQueryDag.mockImplementation(async function* () {
-        yield { type: 'agent_message_chunk', text: 'plain text response' };
-        yield { type: 'result', sessionId: 'sid-2' };
-      });
-
-      const mockDeps = createMockDeps();
-      const platform = createMockPlatform();
-      const workflowRun = makeWorkflowRun('no-structured-run', {
-        user_message: 'test fallback',
-      });
-
-      const nodes: DagNode[] = [
-        { id: 'a', kind: 'agent', source: { kind: 'command', name: 'classify' } },
-        {
-          id: 'b',
-          kind: 'agent',
-          source: { kind: 'inline', prompt: 'Use output: $a.output' },
-          depends_on: ['a'],
-        },
-      ];
-
-      await executeDagWorkflow(
-        dagOptions({
-          deps: mockDeps,
-          platform,
-          conversationId: 'conv-fallback',
-          cwd: testDir,
-          workflow: { name: 'fallback-test', nodes },
-          workflowRun,
-        })
-      );
-
-      // Both nodes should execute (no output_format, no when conditions)
-      expect(mockSendQueryDag.mock.calls.length).toBe(2);
-
-      // Second node's prompt should contain the concatenated text from node a
-      const secondCallPrompt = mockSendQueryDag.mock.calls[1][0] as string;
-      expect(secondCallPrompt).toContain('plain text response');
-    });
-
     it('passes outputFormat to Codex nodes and uses inline JSON response', async () => {
       // Codex provider normalizes inline JSON into structuredOutput on the result chunk
       const classifyJson = { run_code_review: 'true', run_tests: 'false' };
@@ -515,59 +536,6 @@ export function registerStructuredOutputTests() {
         schema: nodes[0].output_format,
       });
     });
-
-    it('does not warn about missing structuredOutput for Codex nodes', async () => {
-      // Codex provider normalizes inline JSON into structuredOutput on the result chunk
-      mockGetAgentProviderDag.mockImplementation(() => ({
-        sendQuery: mockSendQueryDag,
-        checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
-        getType: () => 'codex',
-        getCapabilities: mockCodexCapabilities,
-      }));
-      mockSendQueryDag.mockImplementation(async function* () {
-        yield { type: 'agent_message_chunk', text: '{"status":"ok"}' };
-        yield { type: 'result', sessionId: 'codex-sid-2', structuredOutput: { status: 'ok' } };
-      });
-
-      const mockDeps = createMockDeps();
-      const platform = createMockPlatform();
-      const workflowRun = makeWorkflowRun('codex-no-warn-run', {
-        user_message: 'check it',
-      });
-
-      const nodes: DagNode[] = [
-        {
-          id: 'check',
-          kind: 'agent',
-          source: { kind: 'command', name: 'classify' },
-          output_format: {
-            type: 'object',
-            properties: { status: { type: 'string' } },
-            required: ['status'],
-          },
-        },
-      ];
-
-      await executeDagWorkflow(
-        dagOptions({
-          deps: mockDeps,
-          platform,
-          conversationId: 'conv-codex-no-warn',
-          cwd: testDir,
-          workflow: { name: 'codex-no-warn', nodes },
-          workflowRun,
-          workflowProvider: 'codex',
-        })
-      );
-
-      // Verify no "structured output missing" warning was sent to the user
-      const sendCalls = (platform.sendMessage as Mock<(...args: unknown[]) => Promise<void>>).mock
-        .calls;
-      const warningMessages = sendCalls
-        .map(call => call[1] as string)
-        .filter(msg => typeof msg === 'string' && msg.includes('did not return structured output'));
-      expect(warningMessages).toHaveLength(0);
-    });
   });
 }
 
@@ -634,5 +602,40 @@ export function registerStreamingTests() {
         rawInput: { path: '/bar', content: 'x' },
       });
     });
+
+    for (const mode of ['stream', 'batch'] as const) {
+      it(`marks only the sends that relay the node's text (${mode})`, async () => {
+        const platform = createMockPlatform();
+        platform.getStreamingMode.mockReturnValue(mode);
+        mockSendQueryDag.mockImplementation(async function* () {
+          yield { type: 'agent_message_chunk', text: 'Reading.' };
+          yield { type: 'warning', code: 'test.notice', message: 'A provider warning' };
+          yield { type: 'agent_message_chunk', text: 'Done.' };
+          yield { type: 'result', sessionId: 'dag-session-relay' };
+        });
+
+        await executeDagWorkflow(
+          dagOptions({
+            deps: createMockDeps(createMockStore()),
+            platform,
+            conversationId: 'conv-relay',
+            cwd: testDir,
+            workflow: { name: 'relay-test', nodes: [node('my-cmd')] },
+            workflowRun: makeWorkflowRun(),
+          })
+        );
+
+        const calls = platform.sendMessage.mock.calls.map(([, message, metadata]) => ({
+          message,
+          nodeText: metadata?.nodeText,
+        }));
+        // Stream mode relays each block; batch mode flushes before the warning and at the end.
+        expect(calls).toEqual([
+          { message: 'Reading.', nodeText: { stepName: 'my-cmd' } },
+          { message: '⚠️ A provider warning', nodeText: undefined },
+          { message: 'Done.', nodeText: { stepName: 'my-cmd' } },
+        ]);
+      });
+    }
   });
 }

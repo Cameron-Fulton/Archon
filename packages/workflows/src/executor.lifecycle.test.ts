@@ -16,7 +16,7 @@ import {
   WS,
 } from './executor/test-utils';
 import { beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { getRunArtifactsDirForRoot, getRunScratchDir } from '@archon/paths/archon-paths';
@@ -85,17 +85,6 @@ describe('keep-awake pairing', () => {
 });
 
 describe('resume', () => {
-  it('does not look for a resumable run on its own', async () => {
-    // Resume detection lives at the caller, so two back-to-back executions of the same
-    // workflow at the same cwd cannot cross-leak.
-    const findSpy = mock(async () => makeRun({ id: 'stale-prior', status: 'failed' }));
-    const store = makeStore({ findResumableRun: findSpy });
-    await startWorkflow({ store });
-    expect(findSpy).not.toHaveBeenCalled();
-    expect(store.resumeWorkflowRun).not.toHaveBeenCalled();
-    expect(store.createWorkflowRun).toHaveBeenCalledTimes(1);
-  });
-
   it('runs the DAG with the prior completed nodes the caller supplies', async () => {
     const options = resumeOf(makeRun({ id: 'resumed-run' }), [
       ['node-a', { output: 'a-output' }],
@@ -178,7 +167,12 @@ it.each(['This is the workflow summary', undefined])(
   async summary => {
     mockExecuteDagWorkflow.mockResolvedValueOnce(summary);
     const result = await startWorkflow();
-    if (!result.success || 'paused' in result || 'handedOff' in result)
+    if (
+      !result.success ||
+      'paused' in result ||
+      'handedOff' in result ||
+      'cancelledByNode' in result
+    )
       throw new Error('Expected completed result');
     expect(result.summary).toBe(summary);
   }
@@ -593,6 +587,7 @@ describe('finally backstop', () => {
     const hydrate = spyOn(resume, 'hydrateResumableRun').mockResolvedValue({
       ...resumeOf(makeRun()),
       resumeCause: 'continue_after_wait',
+      claimedByHand: false,
       priorFailedNodes: new Map(),
       priorUsage: {},
       priorNodeSessions: [],
@@ -682,7 +677,13 @@ describe('scratch on exit', () => {
         ...run.metadata,
         [EXECUTION_OWNER_METADATA_KEY]: { host: hostname(), pid: ownerPid },
       };
-      const checkout = join(getRunScratchDir(getRunArtifactsDirForRoot(root, run.id)), 'repro');
+      const artifactsDir = getRunArtifactsDirForRoot(root, run.id);
+      const cache = join(artifactsDir, 'spike', 'cache');
+      mkdirSync(cache, { recursive: true });
+      writeFileSync(join(cache, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55');
+      mkdirSync(join(artifactsDir, 'evidence'));
+      writeFileSync(join(artifactsDir, 'evidence', 'report.md'), 'evidence');
+      const checkout = join(getRunScratchDir(artifactsDir), 'repro');
       mkdirSync(join(checkout, '.git'), { recursive: true });
       const store = makeStore({
         getWorkflowRun: mock(async () => run),
@@ -697,6 +698,8 @@ describe('scratch on exit', () => {
 
       expect(releaseRunResources).toHaveBeenCalledTimes(status === 'paused' ? 0 : 1);
       expect(existsSync(checkout)).toBe(kept);
+      expect(existsSync(cache)).toBe(kept);
+      expect(existsSync(join(artifactsDir, 'evidence', 'report.md'))).toBe(true);
     }
   );
 
@@ -704,7 +707,13 @@ describe('scratch on exit', () => {
     const root = trackTempRoot(join(WS, '_cwd', `unknown-parent-${crypto.randomUUID()}`));
     const run = makeRun({ output_root: root });
     run.metadata[EXECUTION_OWNER_METADATA_KEY] = { host: hostname(), pid: process.pid };
-    const checkout = join(getRunScratchDir(getRunArtifactsDirForRoot(root, run.id)), 'repro');
+    const artifactsDir = getRunArtifactsDirForRoot(root, run.id);
+    const cache = join(artifactsDir, 'spike', 'cache');
+    mkdirSync(cache, { recursive: true });
+    writeFileSync(join(cache, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55');
+    mkdirSync(join(artifactsDir, 'evidence'));
+    writeFileSync(join(artifactsDir, 'evidence', 'report.md'), 'evidence');
+    const checkout = join(getRunScratchDir(artifactsDir), 'repro');
     mkdirSync(join(checkout, '.git'), { recursive: true });
     const cause = new Error('Unsupported parent status');
     const interruption = new ParentStatusReadError(run.id, 'fan', cause);
@@ -721,6 +730,7 @@ describe('scratch on exit', () => {
     expect(store.completeWorkflowRun).not.toHaveBeenCalled();
     expect(store.getWorkflowRunStatus).not.toHaveBeenCalled();
     expect(existsSync(checkout)).toBe(true);
+    expect(existsSync(cache)).toBe(true);
     expect(noExecutorCanWrite(run)).toBe(true);
     expect(keepAwake.activeCount()).toBe(0);
     expect(mockEmitter.unregisterRun).toHaveBeenCalledWith(run.id);
@@ -738,7 +748,11 @@ describe('scratch on exit', () => {
         output_root: root,
         metadata: { [EXECUTION_OWNER_METADATA_KEY]: { host: hostname(), pid: process.pid } },
       });
-      const scratch = getRunScratchDir(getRunArtifactsDirForRoot(root, run.id));
+      const artifactsDir = getRunArtifactsDirForRoot(root, run.id);
+      const cache = join(artifactsDir, 'cache');
+      mkdirSync(cache, { recursive: true });
+      writeFileSync(join(cache, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55');
+      const scratch = getRunScratchDir(artifactsDir);
       mkdirSync(scratch, { recursive: true });
       if (failed) mockExecuteDagWorkflow.mockRejectedValueOnce(new Error('DAG failed'));
       const cleanups: (() => Promise<void>)[] = [];
@@ -759,8 +773,10 @@ describe('scratch on exit', () => {
       expect(releaseRunResources).toHaveBeenCalledWith(run.id);
       expect(cleanups).toHaveLength(1);
       expect(existsSync(scratch)).toBe(true);
+      expect(existsSync(cache)).toBe(true);
       await Promise.all(cleanups.map(cleanup => cleanup()));
       expect(existsSync(scratch)).toBe(false);
+      expect(existsSync(cache)).toBe(false);
     }
   );
 
@@ -926,4 +942,61 @@ it('forwards backend image release only after executor writer shutdown', async (
   });
   expect(releaseRunResources).toHaveBeenCalledTimes(1);
   expect(releaseVerificationImages).toHaveBeenCalledWith(run.id, 'env-owned');
+});
+
+describe("the merge of the item's change at the run's end", () => {
+  const onItem = (status: string, overrides: Partial<IWorkflowStore> = {}) =>
+    makeStore({
+      createWorkflowRun: mock(async () => makeRun({ item_id: 'item-1' })),
+      getWorkflowRunStatus: mock(async () => status as 'completed'),
+      getItemChange: mock(async () => null),
+      ...overrides,
+    });
+
+  it('a completing run observes once, through the DAG, before it completes', async () => {
+    const store = onItem('completed');
+    // Counted while the DAG still runs, so a read the finalizer makes later does not count.
+    let readsInDag = 0;
+    mockExecuteDagWorkflow.mockImplementationOnce(async options => {
+      await options.observeItemMerge?.();
+      readsInDag = (store.getItemChange as ReturnType<typeof mock>).mock.calls.length;
+      return undefined;
+    });
+    await startWorkflow({ store });
+    expect(readsInDag).toBe(1);
+    // The finally sees the completed run, and the observation already made is not repeated.
+    expect(store.getItemChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('a run that fails is observed after its terminal write', async () => {
+    mockExecuteDagWorkflow.mockRejectedValueOnce(new Error('node failed'));
+    const store = onItem('failed');
+    await startWorkflow({ store });
+    expect(store.getItemChange).toHaveBeenCalledTimes(1);
+    const [failed] = (store.failWorkflowRun as ReturnType<typeof mock>).mock.invocationCallOrder;
+    const [observed] = (store.getItemChange as ReturnType<typeof mock>).mock.invocationCallOrder;
+    expect(observed).toBeGreaterThan(failed ?? Number.POSITIVE_INFINITY);
+  });
+
+  it('a run cancelled while it executes is observed once its execution ends', async () => {
+    mockExecuteDagWorkflow.mockResolvedValueOnce(undefined);
+    const store = onItem('cancelled');
+    await startWorkflow({ store });
+    expect(store.getItemChange).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['paused', 'running'])('a run left %s is not observed', async status => {
+    mockExecuteDagWorkflow.mockResolvedValueOnce(undefined);
+    const store = onItem(status, { failWorkflowRun: mock(async () => ({ failed: false })) });
+    await startWorkflow({ store });
+    expect(store.getItemChange).not.toHaveBeenCalled();
+  });
+
+  it('a run on no item gets no observation', async () => {
+    mockExecuteDagWorkflow.mockResolvedValueOnce(undefined);
+    const store = makeStore({ getItemChange: mock(async () => null) });
+    await startWorkflow({ store });
+    expect(dagCall()?.observeItemMerge).toBeUndefined();
+    expect(store.getItemChange).not.toHaveBeenCalled();
+  });
 });

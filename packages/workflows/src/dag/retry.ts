@@ -1,4 +1,6 @@
+import { reportedCostUsd } from '@archon/provider-contract';
 import type { DagNode, NodeOutput, AgentNode, ExecNode, WorkflowRun } from '../schemas';
+import type { StepRetryConfig } from '../schemas/retry';
 import {
   type RetryClass,
   retryClassOf,
@@ -16,7 +18,11 @@ import {
 import { persistNodeEvent } from '../node-event-write';
 import type { IWorkflowPlatform, WorkflowDeps } from '../deps';
 import type { RunLayersContext } from './run-context';
-import { shouldContinueStreamingForStatus, waitForNodeRetry } from './run-control';
+import {
+  readRunStatusAtBoundary,
+  shouldContinueStreamingForStatus,
+  waitForNodeRetry,
+} from './run-control';
 import { sumTokenUsage } from './usage';
 import { getLog } from './log';
 
@@ -25,13 +31,38 @@ export const DEFAULT_NODE_MAX_RETRIES = 2;
 
 export const DEFAULT_NODE_RETRY_DELAY_MS = 3000;
 
+/** Which failures a node's retry policy re-runs; `transient` when `retry.on_error` is absent. */
+export type RetryOnError = NonNullable<StepRetryConfig['on_error']>;
+
+/**
+ * Whether a node's `on_error` selects this retry class. The one decision both the node
+ * retry loop and a `loop:` iteration's retry read, so the two cannot disagree. `on_error`
+ * is a ladder: `transient` selects the transient, rate-limit and capacity classes;
+ * `schema_unmet` adds a final output that did not meet its schema; `all` adds `unknown`.
+ * `fatal` is never selected.
+ */
+export function onErrorSelects(retryClass: RetryClass, onError: RetryOnError): boolean {
+  switch (retryClass) {
+    case 'fatal':
+      return false;
+    case 'transient':
+    case 'rate_limited':
+    case 'overloaded':
+      return true;
+    case 'schema_unmet':
+      return onError !== 'transient';
+    case 'unknown':
+      return onError === 'all';
+  }
+}
+
 /**
  * Get effective retry config for a DAG node.
  */
 export function getEffectiveNodeRetryConfig(node: DagNode): {
   maxRetries: number;
   delayMs: number;
-  onError: 'transient' | 'all';
+  onError: RetryOnError;
 } {
   if ('retry' in node && node.retry) {
     return {
@@ -69,13 +100,13 @@ export function getExplicitNodeRetryConfig(
  *
  * Shared by {@link runNodeRetryLoop} for every node type so the retry decision
  * cannot drift. The class comes from {@link retryClassOf}: the kind recorded where
- * the node failed decides, never its error text. Fatal failures (credentials, quota
- * and spend windows, config errors, cancellation) are never retried, even when
- * `on_error: all`; `unknown` is retried only under `on_error: all`.
+ * the node failed decides, never its error text, and {@link onErrorSelects} decides
+ * whether the node's `on_error` re-runs it. Fatal failures (credentials, quota and
+ * spend windows, config errors, cancellation) are never retried.
  */
 export function retryableFailureClass(
   output: NodeOutput,
-  onError: 'transient' | 'all'
+  onError: RetryOnError
 ): RetryClass | undefined {
   // Only failed outputs carry `error` (discriminated union); a non-failed output
   // is never retried. Callers already guard on `state === 'failed'`, but narrow
@@ -85,9 +116,7 @@ export function retryableFailureClass(
   // in the type: its stdout is deterministically wrong, so no class re-runs it.
   if (output.retryable === false) return undefined;
   const retryClass = retryClassOf(output.failureKind);
-  if (retryClass === 'fatal') return undefined;
-  if (retryClass === 'unknown' && onError !== 'all') return undefined;
-  return retryClass;
+  return onErrorSelects(retryClass, onError) ? retryClass : undefined;
 }
 
 /**
@@ -131,8 +160,8 @@ export async function runBudgetedAttempt(
  * never retried, and a platform notification before each retry. Used by both the
  * AI-node path in `dispatchAgentNode` and {@link runDeterministicNodeWithRetry} so
  * the backoff math and user-facing wording are defined once and can't drift.
- * `initialOutput` seeds `output` for the unreachable zero-iteration case. Usage is
- * accumulated across failed attempts so a later success still reports all paid work.
+ * Usage is accumulated across failed attempts so a later success still reports all
+ * paid work.
  *
  * Each attempt also writes its OWN terminal event carrying only that attempt's usage,
  * so the event log and this accumulated total agree rather than double-counting: two
@@ -145,14 +174,13 @@ export async function runNodeRetryLoop(
   platform: IWorkflowPlatform,
   conversationId: string,
   workflowRun: WorkflowRun,
-  store: Pick<WorkflowDeps['store'], 'createWorkflowEvent' | 'getWorkflowRunStatus'>,
+  store: Pick<WorkflowDeps['store'], 'persistWorkflowEvent' | 'getWorkflowRunStatus'>,
   stepName: string,
-  retryConfig: { maxRetries: number; delayMs: number; onError: 'transient' | 'all' },
+  retryConfig: { maxRetries: number; delayMs: number; onError: RetryOnError },
   run: () => Promise<NodeExecutionResult>,
-  initialOutput: NodeExecutionResult,
   iteration?: number
 ): Promise<NodeExecutionResult> {
-  let output = initialOutput;
+  let output: NodeExecutionResult;
   let usage: Pick<NodeExecutionResult, 'costUsd' | 'costPartial' | 'tokens' | 'tokensUnknown'> = {
     tokensUnknown: false,
   };
@@ -163,7 +191,7 @@ export async function runNodeRetryLoop(
   let attempt = 0;
   while (true) {
     if (attempt > 0) {
-      const status = await store.getWorkflowRunStatus(workflowRun.id);
+      const status = await readRunStatusAtBoundary(store, workflowRun.id, stepName);
       if (!shouldContinueStreamingForStatus(status)) {
         output = {
           state: 'failed',
@@ -218,9 +246,11 @@ export async function runNodeRetryLoop(
     const errorKind =
       retryClass === 'overloaded'
         ? 'provider capacity error'
-        : retryClass === 'unknown'
-          ? 'error'
-          : 'transient error';
+        : retryClass === 'schema_unmet'
+          ? 'output that did not meet its schema'
+          : retryClass === 'unknown'
+            ? 'error'
+            : 'transient error';
     await safeSendMessage(
       platform,
       conversationId,
@@ -228,7 +258,9 @@ export async function runNodeRetryLoop(
       { workflowId: workflowRun.id, nodeName: node.id }
     );
 
-    await store.createWorkflowEvent({
+    // Durable: the folds read this row as the node still running, so a schedule that
+    // was acted on must not be missing from the record.
+    await persistNodeEvent(store, {
       workflow_run_id: workflowRun.id,
       event_type: 'node_retry_scheduled',
       step_name: stepName,
@@ -250,10 +282,10 @@ function accumulateAttemptUsage(
   output: NodeExecutionResult,
   nodeId: string
 ): Pick<NodeExecutionResult, 'costUsd' | 'costPartial' | 'tokens' | 'tokensUnknown'> {
+  // The attempt's producer already warned about or marked an invalid cost; here it adds nothing.
+  const attemptCost = reportedCostUsd(output.costUsd);
   const costUsd =
-    output.costUsd === undefined
-      ? accumulated.costUsd
-      : (accumulated.costUsd ?? 0) + output.costUsd;
+    attemptCost === undefined ? accumulated.costUsd : (accumulated.costUsd ?? 0) + attemptCost;
   const tokensUnknown = accumulated.tokensUnknown === true || output.tokensUnknown === true;
   let tokens = accumulated.tokens;
   if (tokensUnknown) {
@@ -283,7 +315,7 @@ export async function runDeterministicNodeWithRetry(
   platform: IWorkflowPlatform,
   conversationId: string,
   workflowRun: WorkflowRun,
-  store: Pick<WorkflowDeps['store'], 'createWorkflowEvent' | 'getWorkflowRunStatus'>,
+  store: Pick<WorkflowDeps['store'], 'persistWorkflowEvent' | 'getWorkflowRunStatus'>,
   stepName: string,
   run: () => Promise<NodeExecutionResult>,
   iteration?: number
@@ -302,11 +334,6 @@ export async function runDeterministicNodeWithRetry(
     stepName,
     retryConfig,
     run,
-    {
-      state: 'failed',
-      output: '',
-      error: 'Node did not execute',
-    },
     iteration
   );
 }

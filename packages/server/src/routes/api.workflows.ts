@@ -4,22 +4,28 @@ import { rm, writeFile, unlink, mkdir } from 'fs/promises';
 import { join, dirname } from 'path';
 import { loadConfig, loadRepoConfig } from '@archon/core';
 import * as codebaseDb from '@archon/core/db/codebases';
-import { findCommandFiles } from '@archon/core/utils/commands';
+import { readActorAiPrefs } from '@archon/core/operations/execution-user-ai-prefs';
+import { requireUserAiPrefs } from '@archon/core/db/user-ai-prefs-store';
 import {
   getWorkflowFolderSearchPaths,
-  getCommandFolderSearchPaths,
   getBundledWorkflowsPath,
-  getHomeCommandsPath,
   getHomeWorkflowsPath,
   isPathInside,
   getArchonHome,
 } from '@archon/paths';
 import { providerRegistry } from '@archon/providers';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
+import { nodeTypeName } from '@archon/workflows/node-type-name';
+import { resolvedBodyNodes } from '@archon/workflows/graph-plan';
+import { isLoopGroupNode } from '@archon/workflows/schemas/node-guards';
+import type { DagNode } from '@archon/workflows/schemas/dag-node';
 import { parseWorkflow } from '@archon/workflows/loader';
 import { resolveWorkflowName } from '@archon/workflows/router';
-import { isValidCommandName, isValidWorkflowName } from '@archon/workflows/command-validation';
-import { BUNDLED_COMMANDS, isBinaryBuild } from '@archon/workflows/defaults';
+import { isValidWorkflowName } from '@archon/workflows/command-validation';
+import { validateWorkflowResources, type ValidationIssue } from '@archon/workflows/validator';
+import { workflowValidationConfig } from '@archon/workflows/validation-config';
+import { isBinaryBuild } from '@archon/workflows/defaults';
+import { resolveRunActor } from './api-request-auth';
 import {
   apiError,
   getLog,
@@ -31,21 +37,23 @@ import {
 import {
   authoredForm,
   findBundledWorkflow,
+  findFlatWorkflowAt,
   findPackagedWorkflowAt,
+  findProjectWorkflowAt,
   findWorkflowAt,
   isBundledWorkflowsRoot,
+  PackagedWorkflowFolderError,
 } from './workflow-files';
-import type { WorkflowFile } from './workflow-files';
+import type { RawWorkflowFile, WorkflowFile } from './workflow-files';
 import { serializeWorkflowPreservingText, WorkflowReadBackError } from './workflow-yaml';
+import { workflowListResponseSchema } from './schemas/workflow-list.schemas';
 import {
-  workflowListResponseSchema,
   workflowLoadErrorSchema,
   validateWorkflowBodySchema,
   validateWorkflowResponseSchema,
   getWorkflowResponseSchema,
   saveWorkflowBodySchema,
   deleteWorkflowResponseSchema,
-  commandListResponseSchema,
   workflowSourceSchema,
 } from './schemas/workflow.schemas';
 
@@ -78,6 +86,7 @@ const validateWorkflowRoute = createRoute({
   tags: ['Workflows'],
   summary: 'Validate a workflow definition without saving',
   request: {
+    query: cwdQuerySchema,
     body: {
       content: { 'application/json': { schema: validateWorkflowBodySchema } },
       required: true,
@@ -153,21 +162,6 @@ const deleteWorkflowRoute = createRoute({
   },
 });
 
-const getCommandsRoute = createRoute({
-  method: 'get',
-  path: '/api/commands',
-  tags: ['Commands'],
-  summary: 'List available command names for the workflow node palette',
-  request: { query: cwdQuerySchema },
-  responses: {
-    200: {
-      content: { 'application/json': { schema: commandListResponseSchema } },
-      description: 'OK',
-    },
-    400: jsonError('Bad request'),
-    500: jsonError('Server error'),
-  },
-});
 const INVALID_CWD = 'Invalid cwd: must match a registered codebase path';
 
 /**
@@ -193,10 +187,21 @@ async function resolveWorkingDir(cwd: string | undefined): Promise<WorkingDir> {
   return { valid: true, path: codebases[0]?.default_cwd };
 }
 
-/** The workflows folder PUT and DELETE write to. */
+/**
+ * The workflows folder PUT and DELETE write to. A project target keeps its root, so an
+ * existing workflow of a pack folder project is found where discovery lists it.
+ */
 interface WorkflowTarget {
   source: 'project' | 'global';
   dir: string;
+  projectRoot?: string;
+}
+
+/** The existing workflow file a PUT or DELETE of `name` acts on. */
+function findTargetWorkflow(target: WorkflowTarget, name: string): Promise<RawWorkflowFile | null> {
+  return target.projectRoot !== undefined && !isBundledWorkflowsRoot(target.dir)
+    ? findProjectWorkflowAt(target.projectRoot, name)
+    : findWorkflowAt(target.dir, name);
 }
 
 async function resolveWorkflowTarget(
@@ -206,7 +211,11 @@ async function resolveWorkflowTarget(
   const workingDir = await resolveWorkingDir(query.cwd);
   if (!workingDir.valid) return { error: INVALID_CWD };
   const projectRoot = workingDir.path || getArchonHome();
-  return { source: 'project', dir: join(projectRoot, getWorkflowFolderSearchPaths()[0]) };
+  return {
+    source: 'project',
+    dir: join(projectRoot, getWorkflowFolderSearchPaths()[0]),
+    projectRoot,
+  };
 }
 
 /**
@@ -231,13 +240,29 @@ type DiscoveredWorkflow = Awaited<
   ReturnType<typeof discoverWorkflowsWithConfig>
 >['workflows'][number];
 
+/**
+ * A node as the list serves it: its closed kind under `kind`, the same value the pack graph
+ * serves, in place of the engine's discriminator (`exec`, `agent`, ...). A loop group's body
+ * nodes are served the same way.
+ */
+function listNode(node: DagNode): Record<string, unknown> {
+  const kind = nodeTypeName(node);
+  if (!isLoopGroupNode(node)) return { ...node, kind };
+  const nodes = resolvedBodyNodes(node.loop_group).map(listNode);
+  return { ...node, kind, loop_group: { ...node.loop_group, nodes } };
+}
+
 function workflowListEntry(ws: DiscoveredWorkflow): Record<string, unknown> {
   return {
     // Display shows what the AUTHOR wrote. Composition collapses workflow-level
     // node config onto the nodes and removes it (#1764), so the declared values are
     // layered back over the definition for this listing only — the console reads
     // `workflow.provider` to label a card, and execution never reads this response.
-    workflow: Object.assign({}, ws.workflow, ws.declared),
+    workflow: {
+      ...ws.workflow,
+      ...ws.declared,
+      nodes: ws.workflow.nodes.map(listNode),
+    },
     source: ws.source,
     // Keys the engine dropped from this YAML (#2213) — the console is the
     // surface most authors edit workflows on, so it has to carry them.
@@ -316,13 +341,11 @@ function workflowLookups(name: string, workingDir: string | undefined): Workflow
       source: 'project',
       invalidLabel: 'Workflow file is invalid',
       readFailure: { event: 'workflow.fetch_failed', message: 'Failed to read workflow' },
-      find: async () => {
-        const hit = await findWorkflowAt(projectWorkflowsRoot, name);
-        // A source checkout's own bundled packs are reported as bundled, below.
-        const isSourceBundledPackage =
-          hit?.packaged === true && isBundledWorkflowsRoot(projectWorkflowsRoot);
-        return isSourceBundledPackage ? null : hit;
-      },
+      // A source checkout's own bundled packs are found, and fail, as bundled, below.
+      find: () =>
+        isBundledWorkflowsRoot(projectWorkflowsRoot)
+          ? findFlatWorkflowAt(projectWorkflowsRoot, name)
+          : findProjectWorkflowAt(workingDir, name),
     });
   }
   lookups.push(
@@ -368,6 +391,9 @@ async function getWorkflowDefinition(
     try {
       hit = await lookup.find();
     } catch (err) {
+      if (err instanceof PackagedWorkflowFolderError) {
+        return apiError(c, 500, `${lookup.invalidLabel}: ${err.message}`);
+      }
       if (!lookup.readFailure) throw err;
       getLog().error({ err, name }, lookup.readFailure.event);
       return apiError(c, 500, lookup.readFailure.message);
@@ -392,7 +418,7 @@ async function saveWorkflowFile(
   target: WorkflowTarget,
   definition: z.infer<typeof saveWorkflowBodySchema>['definition']
 ): Promise<Response> {
-  const existing = await findWorkflowAt(target.dir, name);
+  const existing = await findTargetWorkflow(target, name);
   if (existing?.packaged === true && isBundledWorkflowsRoot(target.dir)) {
     return apiError(c, 400, `Cannot overwrite bundled default workflow: ${name}`);
   }
@@ -455,12 +481,12 @@ async function deleteWorkflowFiles(
   name: string,
   target: WorkflowTarget
 ): Promise<Response> {
-  const packaged = await findPackagedWorkflowAt(target.dir, name);
-  if (packaged !== null) {
+  const existing = await findTargetWorkflow(target, name);
+  if (existing?.packaged === true) {
     if (isBundledWorkflowsRoot(target.dir)) {
       return apiError(c, 400, `Cannot delete bundled default workflow: ${name}`);
     }
-    await rm(dirname(packaged.absolutePath), { recursive: true });
+    await rm(dirname(existing.absolutePath), { recursive: true });
     return c.json({ deleted: true, name });
   }
   if (await unlinkWorkflowFiles(target.dir, name)) return c.json({ deleted: true, name });
@@ -468,43 +494,6 @@ async function deleteWorkflowFiles(
     return apiError(c, 400, `Cannot delete bundled default workflow: ${name}`);
   }
   return apiError(c, 404, `Workflow not found: ${name}`);
-}
-
-/** Command names in `dirPath`; a folder that does not exist yet has none. */
-async function listCommandNames(dirPath: string): Promise<string[]> {
-  try {
-    return (await findCommandFiles(dirPath)).map(file => file.commandName);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw err;
-  }
-}
-
-/** Every command name with the source that defines it: bundled < global < project. */
-async function collectCommandSources(
-  workingDir: string | undefined
-): Promise<Map<string, WorkflowSource>> {
-  const commandMap = new Map<string, WorkflowSource>();
-  for (const name of Object.keys(BUNDLED_COMMANDS)) commandMap.set(name, 'bundled');
-
-  try {
-    for (const name of await listCommandNames(getHomeCommandsPath())) {
-      commandMap.set(name, 'global');
-    }
-  } catch (err) {
-    getLog().error({ err }, 'commands.list_home_failed');
-  }
-
-  if (!workingDir) return commandMap;
-  for (const folder of getCommandFolderSearchPaths()) {
-    const dirPath = join(workingDir, folder);
-    try {
-      for (const name of await listCommandNames(dirPath)) commandMap.set(name, 'project');
-    } catch (err) {
-      getLog().error({ err, dirPath }, 'commands.list_project_failed');
-    }
-  }
-  return commandMap;
 }
 
 export function registerWorkflowListRoute(app: OpenAPIHono): void {
@@ -517,7 +506,6 @@ export function registerWorkflowListRoute(app: OpenAPIHono): void {
       if (!workingDir.valid) return apiError(c, 400, INVALID_CWD);
       return await listWorkflows(c, workingDir.path);
     } catch (error) {
-      // Workflow discovery can fail if cwd is stale or deleted — return empty with warning
       const err = error instanceof Error ? error : new Error(String(error));
       getLog().error({ err }, 'workflow_discovery_failed');
       return apiError(c, 500, `Workflow discovery failed: ${err.message}`);
@@ -532,6 +520,7 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
   // MUST be registered before GET /api/workflows/:name so "validate" is not treated as :name
   registerOpenApiRoute(validateWorkflowRoute, async c => {
     const { definition } = getValidatedBody(c, validateWorkflowBodySchema);
+    const { cwd } = getValidatedQuery(c, cwdQuerySchema);
 
     let yamlContent: string;
     try {
@@ -546,9 +535,54 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
       const result = parseWorkflow(yamlContent, 'validate-input.yaml', providerRegistry);
 
       if (result.error) {
-        return c.json({ valid: false, errors: [result.error.error] });
+        const { error, errorType, problems } = result.error;
+        return c.json({
+          valid: false,
+          errors: [error],
+          issues: (problems ?? [{ message: error }]).map(problem => ({
+            level: 'error' as const,
+            field: errorType,
+            ...problem,
+          })),
+        });
       }
-      return c.json({ valid: true });
+
+      // With a project, the same checks `archon validate workflows` runs on a loaded
+      // workflow: its resources, then its parse warnings.
+      const issues: ValidationIssue[] = [];
+      if (cwd !== undefined) {
+        const workingDir = await resolveWorkingDir(cwd);
+        if (!workingDir.valid || workingDir.path === undefined) {
+          return apiError(c, 400, INVALID_CWD);
+        }
+        const config = await loadConfig(workingDir.path);
+        const userAiPrefs = await readActorAiPrefs(
+          { getUserAiPrefs: requireUserAiPrefs },
+          await resolveRunActor(c)
+        );
+        issues.push(
+          ...(await validateWorkflowResources(
+            result.workflow,
+            workingDir.path,
+            providerRegistry,
+            { ...workflowValidationConfig(config), userAiPrefs },
+            config.assistant
+          ))
+        );
+      }
+      for (const warning of result.warnings) {
+        issues.push({ level: 'warning', field: 'parse_warning', message: warning });
+      }
+      return c.json({
+        valid: !issues.some(issue => issue.level === 'error'),
+        issues: issues.map(({ level, nodeId, field, message, hint }) => ({
+          level,
+          nodeId,
+          field,
+          message,
+          hint,
+        })),
+      });
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
       getLog().error({ err }, 'workflow.validate_failed');
@@ -577,7 +611,7 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
   // PUT /api/workflows/:name - Save (create or update) a workflow
   registerOpenApiRoute(saveWorkflowRoute, async c => {
     const name = c.req.param('name') ?? '';
-    if (!isValidCommandName(name)) {
+    if (!isValidWorkflowName(name)) {
       return apiError(c, 400, 'Invalid workflow name');
     }
 
@@ -588,6 +622,9 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
     try {
       return await saveWorkflowFile(c, name, target, definition);
     } catch (error) {
+      if (error instanceof PackagedWorkflowFolderError) {
+        return apiError(c, 500, 'Failed to save workflow', error.message);
+      }
       const err = error instanceof Error ? error : new Error(String(error));
       getLog().error({ err, name }, 'workflow.save_failed');
       return apiError(c, 500, 'Failed to save workflow');
@@ -597,7 +634,7 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
   // DELETE /api/workflows/:name - Delete a user-defined workflow
   registerOpenApiRoute(deleteWorkflowRoute, async c => {
     const name = c.req.param('name') ?? '';
-    if (!isValidCommandName(name)) {
+    if (!isValidWorkflowName(name)) {
       return apiError(c, 400, 'Invalid workflow name');
     }
 
@@ -607,23 +644,11 @@ export function registerWorkflowDefinitionRoutes(app: OpenAPIHono): void {
     try {
       return await deleteWorkflowFiles(c, name, target);
     } catch (err) {
+      if (err instanceof PackagedWorkflowFolderError) {
+        return apiError(c, 500, 'Failed to delete workflow', err.message);
+      }
       getLog().error({ err, name }, 'workflow.delete_failed');
       return apiError(c, 500, 'Failed to delete workflow');
-    }
-  });
-
-  // GET /api/commands - List available command names for the workflow node palette
-  registerOpenApiRoute(getCommandsRoute, async c => {
-    try {
-      const workingDir = await resolveWorkingDir(c.req.query('cwd'));
-      if (!workingDir.valid) return apiError(c, 400, INVALID_CWD);
-      const commandMap = await collectCommandSources(workingDir.path);
-      const commands = Array.from(commandMap.entries()).map(([name, source]) => ({ name, source }));
-      return c.json({ commands });
-    } catch (error) {
-      const err = error instanceof Error ? error : new Error(String(error));
-      getLog().error({ err }, 'commands.list_failed');
-      return apiError(c, 500, 'Failed to list commands');
     }
   });
 }

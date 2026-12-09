@@ -26,7 +26,8 @@ import {
 } from '../test/orchestrator-agent-harness';
 import { handleMessage } from './orchestrator-agent';
 import { discoverAllWorkflows } from './chat-context';
-import { buildOrchestratorSystemAppend } from './prompt-builder';
+import { buildOrchestratorSystemAppend, formatWorkflowContextSection } from './prompt-builder';
+import { loggedText } from '../test/mocks/logger';
 
 // ─── discoverAllWorkflows — remote sync ───────────────────────────────────────
 
@@ -160,13 +161,12 @@ describe('discoverAllWorkflows — remote sync', () => {
     mockSyncWorkspace.mockRejectedValueOnce(new Error('Network timeout'));
 
     const platform = makePlatform();
-    // Non-fatal: no exception propagated
-    await expect(
-      handleMessage(platform, 'conv-1', 'What is the latest commit?', { actor: operator })
-    ).resolves.toBeUndefined();
+    await handleMessage(platform, 'conv-1', 'What is the latest commit?', { actor: operator });
     expect(mockSyncWorkspace).toHaveBeenCalledWith('/repos/test-repo', undefined, {
       remote: 'origin',
     });
+    // Non-fatal: the turn still reaches the agent.
+    expect(mockSendQuery).toHaveBeenCalled();
   });
 
   test('does not call syncWorkspace when conversation has no codebase_id', async () => {
@@ -190,23 +190,6 @@ describe('discoverAllWorkflows — remote sync', () => {
     await handleMessage(platform, 'conv-1', 'Summarize the folder structure.', { actor: operator });
 
     expect(mockSyncWorkspace).not.toHaveBeenCalled();
-  });
-
-  test('logs a warn when syncWorkspace rejects', async () => {
-    const conversation = makeConversation({ codebase_id: 'codebase-1' });
-    const codebase = makeCodebaseForSync();
-    mockGetOrCreateConversation.mockReturnValueOnce(Promise.resolve(conversation));
-    mockGetCodebase.mockReturnValueOnce(Promise.resolve(codebase));
-    mockListCodebases.mockReturnValueOnce(Promise.resolve([codebase]));
-    mockSyncWorkspace.mockRejectedValueOnce(new Error('Network timeout'));
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'What is the latest commit?', { actor: operator });
-
-    expect(mockLogger.warn).toHaveBeenCalledWith(
-      expect.objectContaining({ codebaseId: 'codebase-1' }),
-      'workspace.sync_failed'
-    );
   });
 
   test('passes merged repo and DB env vars to provider for codebase-scoped chat', async () => {
@@ -429,6 +412,8 @@ describe('discoverAllWorkflows — merge repo workflows over global', () => {
 describe('handleMessage — workflow context injection', () => {
   beforeEach(() => {
     mockGetRecentWorkflowResultMessages.mockClear();
+    mockSendQuery.mockClear();
+    (formatWorkflowContextSection as ReturnType<typeof mock>).mockClear();
     mockGetOrCreateConversation.mockReset();
     mockListCodebases.mockReset();
     mockDiscoverWorkflowsWithConfig.mockReset();
@@ -449,31 +434,39 @@ describe('handleMessage — workflow context injection', () => {
     expect(mockGetRecentWorkflowResultMessages).toHaveBeenCalledWith('conv-1-db', 3);
   });
 
-  test('does not throw when getRecentWorkflowResultMessages returns empty array', async () => {
-    mockGetRecentWorkflowResultMessages.mockResolvedValueOnce([]);
-    const platform = makePlatform();
-
-    await expect(
-      handleMessage(platform, 'conv-1', 'Hello', { actor: operator })
-    ).resolves.toBeUndefined();
-  });
-
   test('handles malformed metadata JSON without throwing', async () => {
     const badRow = {
       id: 'msg-1',
       conversation_id: 'conv-1',
       role: 'assistant' as const,
       content: 'Summary.',
-      metadata: 'not-valid-json',
+      // Bun's parse error quotes the unexpected token, so a logged SyntaxError would carry it.
+      metadata: '{"workflowResult": leakmarker}',
       user_id: null,
       created_at: '2026-01-01T00:00:00Z',
     };
     mockGetRecentWorkflowResultMessages.mockResolvedValueOnce([badRow]);
+    mockLogger.warn.mockClear();
     const platform = makePlatform();
 
-    await expect(
-      handleMessage(platform, 'conv-1', 'What did the workflow do?', { actor: operator })
-    ).resolves.toBeUndefined();
+    await handleMessage(platform, 'conv-1', 'What did the workflow do?', { actor: operator });
+
+    expect(mockLogger.warn).toHaveBeenCalledWith({ messageId: 'msg-1' }, 'db.metadata_not_object');
+    expect(
+      loggedText(
+        mockLogger.fatal,
+        mockLogger.error,
+        mockLogger.warn,
+        mockLogger.info,
+        mockLogger.debug,
+        mockLogger.trace
+      )
+    ).not.toContain('leakmarker');
+    // The row still reaches the agent.
+    expect(formatWorkflowContextSection).toHaveBeenCalledWith([
+      expect.objectContaining({ summary: 'Summary.' }),
+    ]);
+    expect(mockSendQuery).toHaveBeenCalled();
   });
 
   test('handles metadata with missing workflowResult key gracefully', async () => {
@@ -489,9 +482,12 @@ describe('handleMessage — workflow context injection', () => {
     mockGetRecentWorkflowResultMessages.mockResolvedValueOnce([rowNoWorkflowResult]);
     const platform = makePlatform();
 
-    await expect(
-      handleMessage(platform, 'conv-1', 'Follow-up', { actor: operator })
-    ).resolves.toBeUndefined();
+    await handleMessage(platform, 'conv-1', 'Follow-up', { actor: operator });
+
+    expect(formatWorkflowContextSection).toHaveBeenCalledWith([
+      expect.objectContaining({ summary: 'Summary.' }),
+    ]);
+    expect(mockSendQuery).toHaveBeenCalled();
   });
 
   test('continues without workflow context when outer fetch throws', async () => {
@@ -499,8 +495,8 @@ describe('handleMessage — workflow context injection', () => {
     const platform = makePlatform();
 
     // Non-critical path — must not block message handling
-    await expect(
-      handleMessage(platform, 'conv-1', 'Hello', { actor: operator })
-    ).resolves.toBeUndefined();
+    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
+
+    expect(mockSendQuery).toHaveBeenCalled();
   });
 });

@@ -3,11 +3,13 @@ export const attachmentCommands = {
     add: {
       args: '[path]',
       description: 'Add archon-cli into .claude/skills and .agents/skills',
-    },
-    install: {
-      scopedOnly: true,
-      args: '[path]',
-      description: 'Deprecated alias for archon skill add',
+      scopedFlags: [
+        {
+          spec: '--pack <id>',
+          description:
+            "Add an installed workflow pack's own skill instead, under the name its manifest declares",
+        },
+      ],
     },
   },
   provider: {
@@ -40,22 +42,11 @@ export const attachmentCommands = {
       args: '',
       description: 'Show installed plugins with tag and commit',
     },
-    install: {
-      scopedOnly: true,
-      args: '<owner/repo[/path][@tag]>',
-      description: 'Deprecated alias for archon plugin add',
-    },
   },
 } as const;
 
-export function publicAttachmentEntries(command: keyof typeof attachmentCommands) {
-  return Object.entries(attachmentCommands[command]).filter(
-    ([, entry]) => !Object.hasOwn(entry, 'scopedOnly')
-  );
-}
-
 export function attachmentUsage(command: keyof typeof attachmentCommands): string {
-  const specs = publicAttachmentEntries(command).map(([verb, entry]) =>
+  const specs = Object.entries(attachmentCommands[command]).map(([verb, entry]) =>
     `${verb} ${entry.args}`.trimEnd()
   );
   return `Usage: archon ${command} ${specs.join(' | ')}`;

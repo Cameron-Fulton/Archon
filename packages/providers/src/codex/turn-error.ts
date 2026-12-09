@@ -1,5 +1,5 @@
 import type { ProviderFailureClass } from '@archon/provider-contract';
-import { failureClassOfThrown } from '../shared/failure';
+import { classOfHttpStatus, failureClassOfThrown } from '../shared/failure';
 import { ConnectionClosedError } from './app-server';
 import type { CodexErrorInfo } from './protocol/v2/CodexErrorInfo';
 import type { RateLimitSnapshot } from './protocol/v2/RateLimitSnapshot';
@@ -35,8 +35,14 @@ export const CLASS_BY_VARIANT = {
   flexUnavailable: 'transient',
   // Codex's own per-session spend limit stopped the turn.
   sessionBudgetExceeded: 'budget_exceeded',
+  // The account or provider does not serve the requested model; the node must name another.
+  modelNotFound: 'misconfigured',
   contextWindowExceeded: 'unknown',
+  // Policy refusals: another attempt is not known to help.
+  policyCapacityUnavailable: 'unknown',
+  inferenceHookDenied: 'unknown',
   cyberPolicy: 'unknown',
+  bioPolicy: 'unknown',
   misalignmentPolicyViolation: 'unknown',
   tooManyDenials: 'unknown',
   badRequest: 'unknown',
@@ -59,13 +65,15 @@ const HTTP_VARIANTS: ReadonlySet<string> = new Set<ObjectVariantKey>([
   'responseTooManyFailedAttempts',
 ]);
 
-function classOfHttpStatus(status: unknown): ProviderFailureClass {
-  if (status === 401 || status === 403) return 'auth';
-  if (status === 429) return 'rate_limited';
-  // No status means the connection itself failed.
-  if (status === null || status === undefined) return 'transient';
-  if (typeof status === 'number' && status >= 500) return 'transient';
-  return 'unknown';
+/**
+ * Codex sends an explicit `null` status when no HTTP response arrived: the connection or
+ * the stream itself failed, which is `transient`. Any status goes through the shared table,
+ * so a status means the same class for every provider. A missing or non-numeric field is
+ * a shape the generated type does not describe, and stays `unknown`.
+ */
+function classOfHttpVariantStatus(status: unknown): ProviderFailureClass {
+  if (status === null) return 'transient';
+  return typeof status === 'number' ? classOfHttpStatus(status) : 'unknown';
 }
 
 export interface TurnFailureClass {
@@ -92,7 +100,7 @@ export function classifyTurnError(
   if (typeof info === 'object' && info !== null) {
     const [variant] = Object.keys(info);
     if (variant && HTTP_VARIANTS.has(variant)) {
-      return { failureClass: classOfHttpStatus(httpStatusOf(info, variant)) };
+      return { failureClass: classOfHttpVariantStatus(httpStatusOf(info, variant)) };
     }
   }
   return { failureClass: 'unknown' };
@@ -148,11 +156,13 @@ export const MANAGED_CHATGPT_TOKEN_REJECTED =
   '`archon ai login openai`.';
 
 // Maps slugs that ChatGPT-plan accounts now reject (previously shipped as Archon
-// suggestions/defaults) to a current, plan-accepted slug to suggest instead.
+// suggestions/defaults) to a current, plan-accepted slug to suggest instead. The target
+// stays gpt-6.1-sol rather than gpt-6.2-sol: older Codex binaries set through
+// CODEX_BIN_PATH reject gpt-6.2-sol, and gpt-6.1-sol is still the large-tier default.
 const CODEX_MODEL_FALLBACKS: Record<string, string> = {
-  'gpt-5.3-codex': 'gpt-5.6-sol',
-  'gpt-5.2-codex': 'gpt-5.6-sol',
-  'gpt-5.2': 'gpt-5.6-sol',
+  'gpt-5.3-codex': 'gpt-6.1-sol',
+  'gpt-5.2-codex': 'gpt-6.1-sol',
+  'gpt-5.2': 'gpt-6.1-sol',
 };
 
 // A display-only heuristic over vendor text: it decides whether the operator sees

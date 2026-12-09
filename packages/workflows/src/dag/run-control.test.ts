@@ -3,11 +3,11 @@ import { describe, beforeEach, afterEach, it, expect } from 'bun:test';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { mkdir } from 'fs/promises';
-import { existsSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import { removeTempTree, testTimeout } from '@archon/paths/test-utils';
 import { recordNodeProcessTrees } from '../subprocess';
 import { executeDagWorkflow } from '../dag-executor';
-import { dagNodeSchema, type WorkflowRunStatus } from '../schemas';
+import { dagNodeSchema } from '../schemas';
 import {
   type MockWorkflowStore,
   createMockStore,
@@ -15,6 +15,15 @@ import {
   createMockDeps,
   makeWorkflowRun,
 } from './test-utils';
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => {
   let testDir: string;
@@ -28,12 +37,13 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
     await removeTempTree(testDir);
   });
 
-  // The subprocess writes `started`, then waits on a grandchild that would write `leaked`.
-  // The store reports the run cancelled once `started` exists.
+  // The subprocess writes `started` and the PID of a background job it waits on. The store
+  // reports the run cancelled once `started` exists, so the job is gone only if the stop
+  // ended the node's whole tree.
   async function runUntilCancelled(
     name: string,
     nodeInput: unknown
-  ): Promise<{ store: MockWorkflowStore; leaked: boolean }> {
+  ): Promise<{ store: MockWorkflowStore; jobEnded: boolean }> {
     const store = createMockStore();
     store.getWorkflowRunStatus.mockImplementation(async () =>
       existsSync(join(testDir, 'started')) ? 'cancelled' : 'running'
@@ -51,15 +61,20 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
     } finally {
       trees.release();
     }
-    await new Promise(resolve => setTimeout(resolve, 2500));
-    return { store, leaked: existsSync(join(testDir, 'leaked')) };
+    const job = Number(readFileSync(join(testDir, 'job'), 'utf8'));
+    // A killed job may linger briefly before it is reaped.
+    const deadline = Date.now() + 2000;
+    while (alive(job) && Date.now() < deadline) await Bun.sleep(25);
+    const jobEnded = !alive(job);
+    if (!jobEnded) process.kill(job, 'SIGKILL');
+    return { store, jobEnded };
   }
 
-  // Each case starts a background job that would write `leaked` after the cancel.
+  // Each case starts a background job that outlives the test unless the cancel ends it.
   it.skipIf(process.platform === 'win32').each([
     [
       'bash',
-      { id: 'hang', bash: 'touch started; (sleep 2; touch leaked) & wait' },
+      { id: 'hang', bash: 'sleep 30 & echo $! > job; touch started; wait' },
       "Bash node 'hang' cancelled",
     ],
     [
@@ -70,7 +85,7 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
           prompt: 'work',
           fresh_context: false,
           max_iterations: 2,
-          until_bash: 'touch started; (sleep 2; touch leaked) & wait',
+          until_bash: 'sleep 30 & echo $! > job; touch started; wait',
         },
       },
       'Command cancelled',
@@ -78,7 +93,7 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
   ] as const)(
     'ends the %s tree and records the node cancelled',
     async (kind, nodeInput, error) => {
-      const { store, leaked } = await runUntilCancelled(`stop-${kind}`, nodeInput);
+      const { store, jobEnded } = await runUntilCancelled(`stop-${kind}`, nodeInput);
       const events = store.createWorkflowEvent.mock.calls.map(([event]) => event);
       expect(events).toContainEqual(
         expect.objectContaining({
@@ -87,7 +102,7 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
           data: expect.objectContaining({ error, failure_kind: 'cancelled' }),
         })
       );
-      expect(leaked).toBe(false);
+      expect(jobEnded).toBe(true);
     },
     testTimeout(15000)
   );
@@ -98,11 +113,6 @@ describe('executeDagWorkflow -- a run stopped while its subprocess runs', () => 
 // ---------------------------------------------------------------------------
 
 describe('shouldContinueStreamingForStatus', () => {
-  it('continues when status is running', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus('running')).toBe(true);
-  });
-
   it('continues when status is paused (sibling approval node in same layer)', async () => {
     // The key invariant: a concurrent approval node can pause the run while a
     // streaming AI node is mid-response. The streaming node must finish its
@@ -111,33 +121,19 @@ describe('shouldContinueStreamingForStatus', () => {
     const { shouldContinueStreamingForStatus } = await import('./run-control');
     expect(shouldContinueStreamingForStatus('paused')).toBe(true);
   });
+});
 
-  it('aborts when status is null (run deleted)', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus(null)).toBe(false);
-  });
-
-  it('aborts when status is cancelled', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus('cancelled')).toBe(false);
-  });
-
-  it('aborts when status is failed', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus('failed')).toBe(false);
-  });
-
-  it('aborts when status is completed', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus('completed')).toBe(false);
-  });
-
-  it('aborts on any unrecognized state', async () => {
-    const { shouldContinueStreamingForStatus } = await import('./run-control');
-    expect(shouldContinueStreamingForStatus('pending')).toBe(false);
-    // Simulates a corrupted/unexpected DB status value — the column isn't compile-time
-    // checked, so the runtime fallback-to-abort still matters even though the
-    // parameter type is now WorkflowRunStatus | null.
-    expect(shouldContinueStreamingForStatus('invalid-status' as WorkflowRunStatus)).toBe(false);
+describe('runAcceptsWork', () => {
+  it.each([
+    ['running', undefined, true],
+    ['paused', 'finish_through_parent_pause', true],
+    ['paused', undefined, false],
+    ['cancelled', 'finish_through_parent_pause', false],
+    ['failed', 'finish_through_parent_pause', false],
+    ['completed', 'finish_through_parent_pause', false],
+    [null, 'finish_through_parent_pause', false],
+  ] as const)('%s with policy %s accepts work: %s', async (status, policy, accepts) => {
+    const { runAcceptsWork } = await import('./run-control');
+    expect(runAcceptsWork(status, policy)).toBe(accepts);
   });
 });

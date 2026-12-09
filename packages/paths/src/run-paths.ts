@@ -3,34 +3,22 @@
  * frozen workflow source live inside its project's storage.
  */
 
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { isInsideArchonHome } from './home-paths';
 import {
-  getFolderProjectArtifactsPath,
-  getProjectArtifactsPath,
-  getProjectRoot,
   getProjectStoragePaths,
   getStoragePathsForRoot,
   resolveProjectStorageKey,
   sanitizeScopeSegment,
 } from './project-paths';
-import type { ProjectStorageKey } from './project-paths';
 
 /**
- * Get the artifacts directory for a specific workflow run.
- * Returns: ~/.archon/workspaces/owner/repo/artifacts/runs/{id}/
+ * A run id: a UUID, or 32 hex characters on SQLite rows written before ids had dashes.
+ * The one shape a run's on-disk paths are keyed by, so a name that does not match it was
+ * not made for a run.
  */
-export function getRunArtifactsPath(owner: string, repo: string, workflowRunId: string): string {
-  return join(getProjectArtifactsPath(owner, repo), 'runs', workflowRunId);
-}
-
-/**
- * Get the log file path for a specific workflow run.
- * Returns: ~/.archon/workspaces/owner/repo/logs/{id}.jsonl
- */
-export function getRunLogPath(owner: string, repo: string, workflowRunId: string): string {
-  return getRunLogPathForRoot(getProjectRoot(owner, repo), workflowRunId);
-}
+export const RUN_ID_PATTERN =
+  /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
 /**
  * Get the stable cross-invocation artifact scope directory for a workflow +
@@ -74,15 +62,6 @@ export function resolveRunStorageRoot(
 }
 
 /**
- * Get the artifacts directory for one run of a project, for any storage key.
- * Equivalent to {@link getRunArtifactsPath} / {@link getFolderRunArtifactsPath}
- * for their respective kinds, and the only way to get it for `'cwd'`.
- */
-export function getRunArtifactsDirForKey(key: ProjectStorageKey, workflowRunId: string): string {
-  return getRunArtifactsDirForRoot(getProjectStoragePaths(key).root, workflowRunId);
-}
-
-/**
  * Get a run's artifacts directory from an already-resolved project root — the
  * branch taken when a run's `output_root` was persisted at start.
  *
@@ -113,11 +92,31 @@ export const RUN_ARTIFACTS_ENGINE_SUBDIR = '.archon';
  * throwaway checkouts, dependency installs and other reproducible bulk here,
  * and Archon removes it once the run is completed, failed or cancelled and
  * nothing of the run can still write there (`@archon/workflows/run-scratch`).
+ * It also holds each node invocation's own scratch ({@link getNodeScratchDir}),
+ * which is removed earlier, when that invocation ends.
  * Evidence a later node or the operator reads goes anywhere else in
- * `$ARTIFACTS_DIR`, which is kept.
+ * `$ARTIFACTS_DIR`, which is kept unless its containing descendant directory carries
+ * a regular CACHEDIR.TAG beginning with the standard signature. Tagged caches are
+ * released alongside scratch; the artifacts root itself is always retained.
  */
 export function getRunScratchDir(artifactsDir: string): string {
   return join(artifactsDir, RUN_ARTIFACTS_ENGINE_SUBDIR, 'scratch');
+}
+
+/**
+ * One node invocation's scratch directory, `$NODE_SCRATCH_DIR`:
+ * `<run scratch>/nodes/<invocation-id>`. The engine creates it before the node runs and
+ * removes it, with the git worktrees under it, when the invocation completes, fails or is
+ * skipped. Keeping it under the run's scratch makes run-end release the backstop for an
+ * invocation that never reached its end.
+ */
+export function getNodeScratchDir(artifactsDir: string, invocationId: string): string {
+  return join(getNodeScratchRoot(artifactsDir), invocationId);
+}
+
+/** The directory holding every node invocation's scratch: `<run scratch>/nodes`. */
+export function getNodeScratchRoot(artifactsDir: string): string {
+  return join(getRunScratchDir(artifactsDir), 'nodes');
 }
 
 /**
@@ -142,15 +141,29 @@ export function getRunLogPathForRoot(root: string, workflowRunId: string): strin
  * Get a run's frozen workflow source directory from an already-resolved project root:
  * `<workflowSourceRoot>/runs/<id>`. The same `runs/<id>` shape as artifacts, keyed by
  * the same run id, so one run's source and output are siblings under one project.
+ *
+ * A run captured by a current build holds a directory link here into the project's shared
+ * store ({@link getWorkflowSourceStoreDirForRoot}); a run captured before the store existed
+ * holds its own copy. Readers go through this path either way. The link is also the run's
+ * reference to its store entry: removing it is what releases the entry.
  */
 export function getRunWorkflowSourceDirForRoot(root: string, workflowRunId: string): string {
   return join(getStoragePathsForRoot(root).workflowSourceRoot, 'runs', workflowRunId);
 }
 
 /**
- * Get the artifacts directory for a specific folder-project workflow run.
- * Returns: ~/.archon/workspaces/_folder/<slug>/artifacts/runs/{id}/
+ * The project's shared store of frozen workflow sources: `<workflowSourceRoot>/store`. Each
+ * entry is one capture, named by its content key, and every run that captured the same
+ * bytes links to it from {@link getRunWorkflowSourceDirForRoot}.
  */
-export function getFolderRunArtifactsPath(slug: string, workflowRunId: string): string {
-  return join(getFolderProjectArtifactsPath(slug), 'runs', workflowRunId);
+export function getWorkflowSourceStoreDirForRoot(root: string): string {
+  return join(getStoragePathsForRoot(root).workflowSourceRoot, 'store');
+}
+
+/**
+ * The store a run's source directory ({@link getRunWorkflowSourceDirForRoot}) links into, from
+ * that directory alone: a run's record names its source directory, not its project root.
+ */
+export function getWorkflowSourceStoreDirForRunDir(runSourceDir: string): string {
+  return join(dirname(dirname(runSourceDir)), 'store');
 }

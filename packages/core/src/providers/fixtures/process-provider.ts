@@ -157,6 +157,20 @@ async function writeQueryLogs(
       },
     });
   }
+  if (mode === 'logs-credential') {
+    await log({
+      level: 'info',
+      msg: 'claude.credential_input',
+      bindings: {
+        credentialInput: 'delivered',
+        credentialKeys: [
+          'CLAUDE_CODE_OAUTH_TOKEN',
+          'PATH',
+          options?.env?.CLAUDE_CODE_OAUTH_TOKEN ?? '',
+        ],
+      },
+    });
+  }
   if (mode === 'logs-untrusted') {
     process.stdout.write(
       `${JSON.stringify({
@@ -204,7 +218,6 @@ await serveProvider(
                 setInterval(() => undefined, 1000);
                 return await new Promise<never>(() => undefined);
               }
-              if (mode === 'live-eof') return await closeOutput();
               if (mode === 'information-crash') {
                 process.stderr.write('private message and token');
                 throw new PluginRemoteError(-32603, 'private message and token', {
@@ -228,7 +241,6 @@ await serveProvider(
           setInterval(() => undefined, 1000);
           return await new Promise<never>(() => undefined);
         }
-        if (mode === 'live-eof') return await closeOutput();
         return {
           models: [{ id: 'fixture/model', label: 'Fixture model' }, { id: 'fixture/other' }],
         };
@@ -263,7 +275,6 @@ await serveProvider(
           : { state: 'not_connected', source: 'native' };
       },
       async resolveCredentialModel(request): Promise<string> {
-        if (mode === 'live-eof') return await closeOutput();
         return request.model ?? 'openai/native-model';
       },
       async *sendQuery(prompt, _cwd, resume, options): AsyncGenerator<ProviderChunk> {
@@ -271,7 +282,6 @@ await serveProvider(
           yield* gatedQuery(prompt, options);
           return;
         }
-        if (mode === 'live-eof') return await closeOutput();
         if (mode === 'resume') {
           yield { type: 'result', sessionId: resume };
           yield { type: 'settled' };

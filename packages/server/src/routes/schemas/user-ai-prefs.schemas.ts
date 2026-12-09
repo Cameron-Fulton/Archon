@@ -5,7 +5,9 @@
  * secret-bearing: model names aren't credentials.
  */
 import { z } from '@hono/zod-openapi';
-import { tierEntrySchema, tierFields } from './config.schemas';
+import { droppedUserAiPrefsSchema } from '@archon/core/schemas/dropped-user-ai-prefs';
+import { storedAiPrefProblemSchema } from '@archon/core/schemas/stored-ai-pref-problem';
+import { nullableTierEntrySchema, tierEntrySchema, tierFields } from './config.schemas';
 
 /**
  * An alias entry — same shape as a tier entry ({ provider, model, effort? }).
@@ -14,7 +16,7 @@ export const aliasEntrySchema = tierEntrySchema;
 
 const userTiersSchema = z.object(tierFields(tierEntrySchema.optional())).openapi('UserTiersConfig');
 
-/** GET /api/auth/me/ai-prefs response — the user's stored prefs (raw layer, not merged). */
+/** The user's stored prefs (raw layer, not merged): the PATCH default response. */
 export const userAiPrefsResponseSchema = z
   .object({
     tiers: userTiersSchema.optional(),
@@ -24,17 +26,44 @@ export const userAiPrefsResponseSchema = z
   })
   .openapi('UserAiPrefs');
 
+// The two responses below are built from the shape because extending a registered schema
+// generates an `allOf`.
+
+/**
+ * GET /api/auth/me/ai-prefs response: the stored prefs, and each one that cannot be used,
+ * with no `problems` when all can.
+ */
+export const userAiPrefsWithProblemsResponseSchema = z
+  .object({
+    ...userAiPrefsResponseSchema.shape,
+    problems: z.array(storedAiPrefProblemSchema.meta({ id: 'UserAiPrefProblem' })).optional(),
+  })
+  .openapi('UserAiPrefsWithProblems');
+
+/**
+ * PATCH tiers and aliases response: the updated prefs, and the stored entries the write
+ * removed besides those the request names.
+ */
+export const updatedUserAiPrefsResponseSchema = z
+  .object({
+    ...userAiPrefsResponseSchema.shape,
+    dropped: droppedUserAiPrefsSchema.optional(),
+  })
+  .openapi('UpdatedUserAiPrefs');
+
+export type UpdatedUserAiPrefsResponse = z.infer<typeof updatedUserAiPrefsResponseSchema>;
+
 /** PATCH /api/auth/me/ai-prefs/tiers body — per-key merge; `null` unsets that tier. */
 export const updateUserTiersBodySchema = z
   .object({
-    tiers: z.object(tierFields(tierEntrySchema.nullable().optional())),
+    tiers: z.object(tierFields(nullableTierEntrySchema.optional())),
   })
   .openapi('UpdateUserTiersBody');
 
 /** PATCH /api/auth/me/ai-prefs/aliases body — per-key merge; `null` unsets that alias. */
 export const updateUserAliasesBodySchema = z
   .object({
-    aliases: z.record(z.string(), aliasEntrySchema.nullable()),
+    aliases: z.record(z.string(), nullableTierEntrySchema),
   })
   .openapi('UpdateUserAliasesBody');
 

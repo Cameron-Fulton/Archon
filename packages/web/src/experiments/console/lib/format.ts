@@ -68,6 +68,19 @@ export function formatRelativeToBaseline(eventIso: string, baselineIso: string |
   return h > 0 ? `+${pad(h)}:${pad(m)}:${pad(s)}` : `+${pad(m)}:${pad(s)}`;
 }
 
+export function formatDateTime(iso: string): string {
+  return new Date(ensureUtc(iso)).toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'short',
+  });
+}
+
 export function formatClock(iso: string): string {
   const d = new Date(ensureUtc(iso));
   const hh = d.getHours().toString().padStart(2, '0');
@@ -85,6 +98,12 @@ export function formatCost(usd: number): string {
   if (usd >= 1) return `$${usd.toFixed(2)}`;
   if (usd >= 0.01) return `$${usd.toFixed(3)}`;
   return `$${usd.toFixed(4)}`;
+}
+
+/** A tool call's duration: `850 ms` under a second, `11.2 s` under ten, `75 s` beyond. */
+export function formatCallDuration(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms).toString()} ms`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
 }
 
 /**

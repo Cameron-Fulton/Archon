@@ -9,14 +9,19 @@ import { removeTempTree } from '@archon/paths/test-utils';
 import { writeNodeArtifact } from './artifacts-index';
 import { observeArtifactManifest } from './terminal-artifact-manifest';
 import {
+  terminalReason,
+  buildLoopRounds,
   buildNodeOutcomes,
   buildRunNodeStates,
+  buildRunSteps,
   buildTerminalRecord,
   getTerminalRecord,
   terminalArtifactsFor,
   type TerminalRecordEvent,
 } from './terminal-record';
 import { fanOutOutcome } from './schemas/fan-out-outcome';
+import { finishNodeExecution, newNodeInvocation, startNodeExecution } from './node-execution';
+import { serializeNodeStateRecord } from './node-record-serialization';
 import {
   type ArtifactManifest,
   RUN_GRAPH_METADATA_KEY,
@@ -36,8 +41,10 @@ const run = {
   id: 'run-1',
   status: 'failed' as const,
   outcome: null,
+  completed_outcome: null,
   output_root: null,
   checkout_baseline: null,
+  files_retired_at: null,
   metadata: {
     [RUN_GRAPH_METADATA_KEY]: {
       node_ids: ['discover', 'build', 'report', 'untouched'],
@@ -595,6 +602,470 @@ describe('node outcomes observation', () => {
       node_id: 'discover',
       state,
       ...(eventType === 'node_failed' ? { error: 'boom' } : {}),
+    });
+  });
+});
+
+type Frame = { groupId: string; iteration: number };
+/** A node record as the engine writes it inside a loop body: typed metadata with frames. */
+function invocation(
+  event_type: string,
+  step_name: string,
+  loopPath: Frame[],
+  data: Record<string, unknown> = {},
+  durationMs?: number
+): TerminalRecordEvent {
+  const id = `${step_name}-${JSON.stringify(loopPath)}`;
+  const startedAt = '2026-11-16T10:00:00Z';
+  return node(event_type, step_name, {
+    node: { id: step_name.split('.').pop(), kind: 'exec', runtime: 'sh' },
+    invocation: { id, startedAt, loopPath },
+    attempt: { id: `${id}-attempt`, startedAt },
+    binding: {},
+    timing: { startedAt, ...(durationMs === undefined ? {} : { durationMs }) },
+    spend: {
+      tokens: { source: 'unavailable', reason: 'not_applicable' },
+      costUsd: { source: 'unavailable', reason: 'not_applicable' },
+      stopReason: { source: 'unavailable', reason: 'not_applicable' },
+      numTurns: { source: 'unavailable', reason: 'not_applicable' },
+    },
+    accounting: 'node',
+    ...data,
+  });
+}
+function round(iteration: number, outcome: 'done' | 'fix running'): TerminalRecordEvent[] {
+  const path = [{ groupId: 'group', iteration }];
+  return [
+    invocation('node_started', 'group.check', path),
+    invocation('node_completed', 'group.check', path, { node_output: `check ${iteration}` }, 10),
+    invocation('node_started', 'group.fix', path),
+    ...(outcome === 'done'
+      ? [invocation('node_completed', 'group.fix', path, { node_output: `fix ${iteration}` }, 20)]
+      : []),
+  ];
+}
+const loopRun = {
+  ...run,
+  metadata: { [RUN_GRAPH_METADATA_KEY]: { node_ids: ['group'], returns: 'group' } },
+};
+
+describe('loop rounds', () => {
+  it("keeps a failed exec node's recorded stdout in its round", () => {
+    const start = (iteration: number) =>
+      startNodeExecution({
+        runId: 'run-1',
+        path: 'group.check',
+        node: { id: 'check', kind: 'exec', runtime: 'sh', script: 'false' },
+        invocation: newNodeInvocation([{ groupId: 'group', iteration }]),
+      });
+    const record = (iteration: number, failed: boolean): TerminalRecordEvent => {
+      const { step_name, event_type, data } = serializeNodeStateRecord(
+        finishNodeExecution(
+          start(iteration),
+          failed ? { status: 'failed', error: 'exit 1', exitCode: 1 } : { status: 'completed' },
+          {
+            durationMs: 5,
+            output: failed
+              ? { text: 'x', persisted: { text: 'lint: 3 errors', truncated: true } }
+              : { text: 'clean' },
+          }
+        )
+      );
+      return { step_name, event_type, data };
+    };
+    const rounds = buildLoopRounds(loopRun, [record(1, true), record(2, false)]);
+    expect(rounds.map(entry => entry.nodes[0])).toMatchObject([
+      { state: 'failed', error: 'exit 1', output: 'lint: 3 errors', output_truncated: true },
+      { state: 'completed', output: 'clean' },
+    ]);
+    expect(rounds[0]?.nodes[0]).not.toHaveProperty('structured_output');
+  });
+
+  it('reads each round with its own nodes, durations and outputs', () => {
+    const rounds = buildLoopRounds(loopRun, [
+      ...round(1, 'done'),
+      ...round(2, 'done'),
+      ...round(3, 'done'),
+    ]);
+    expect(rounds.map(entry => entry.loop_group_path)).toEqual([
+      [{ groupId: 'group', iteration: 1 }],
+      [{ groupId: 'group', iteration: 2 }],
+      [{ groupId: 'group', iteration: 3 }],
+    ]);
+    expect(rounds[0]?.nodes).toEqual([
+      {
+        node_id: 'group.check',
+        state: 'completed',
+        started_at: '2026-11-16T10:00:00Z',
+        duration_ms: 10,
+        output: 'check 1',
+      },
+      {
+        node_id: 'group.fix',
+        state: 'completed',
+        started_at: '2026-11-16T10:00:00Z',
+        duration_ms: 20,
+        output: 'fix 1',
+      },
+    ]);
+    expect(rounds[2]?.nodes.map(entry => entry.output)).toEqual(['check 3', 'fix 3']);
+  });
+
+  it('shows a running loop as its finished rounds and the node the current round is in', () => {
+    const rounds = buildLoopRounds(loopRun, [
+      node('node_started', 'group'),
+      ...round(1, 'done'),
+      ...round(2, 'done'),
+      ...round(3, 'fix running'),
+    ]);
+    expect(rounds).toHaveLength(3);
+    expect(rounds[2]?.nodes.map(({ node_id, state }) => ({ node_id, state }))).toEqual([
+      { node_id: 'group.check', state: 'completed' },
+      { node_id: 'group.fix', state: 'running' },
+    ]);
+    expect(rounds[2]?.nodes[1]).not.toHaveProperty('output');
+    expect(rounds[2]?.nodes[1]).not.toHaveProperty('duration_ms');
+  });
+
+  it('lists a nested loop round apart from the outer round that holds its group node', () => {
+    const outer = [{ groupId: 'outer', iteration: 1 }];
+    const inner = [...outer, { groupId: 'inner', iteration: 1 }];
+    const rounds = buildLoopRounds(loopRun, [
+      invocation('node_started', 'outer.inner', outer),
+      invocation('node_completed', 'outer.inner.step', inner, { node_output: 'x' }, 5),
+      invocation('node_completed', 'outer.inner', outer, {}, 7),
+    ]);
+    expect(rounds.map(entry => [entry.loop_group_path, entry.nodes.map(n => n.node_id)])).toEqual([
+      [outer, ['outer.inner']],
+      [inner, ['outer.inner.step']],
+    ]);
+  });
+
+  it('times a retried node from its first attempt over every attempt', () => {
+    const path = [{ groupId: 'group', iteration: 1 }];
+    const attempt = (id: string, startedAt: string, durationMs?: number) => ({
+      attempt: { id, startedAt },
+      timing: { startedAt, ...(durationMs === undefined ? {} : { durationMs }) },
+    });
+    const first = attempt('a1', '2026-11-16T10:00:00Z', 25);
+    const retry = attempt('a2', '2026-11-16T10:00:01Z', 4);
+    const events = [
+      invocation('node_started', 'group.check', path, attempt('a1', '2026-11-16T10:00:00Z')),
+      invocation('node_failed', 'group.check', path, { ...first, error: 'capacity' }),
+      invocation('node_started', 'group.check', path, attempt('a2', '2026-11-16T10:00:01Z')),
+    ];
+    expect(buildLoopRounds(loopRun, events)[0]?.nodes[0]).not.toHaveProperty('duration_ms');
+    const done = invocation('node_completed', 'group.check', path, { ...retry, node_output: 'ok' });
+    expect(buildLoopRounds(loopRun, [...events, done])[0]?.nodes[0]).toMatchObject({
+      state: 'completed',
+      started_at: '2026-11-16T10:00:00Z',
+      duration_ms: 29,
+    });
+  });
+
+  it('marks a round output the event log truncated', () => {
+    const path = [{ groupId: 'group', iteration: 1 }];
+    const [entry] =
+      buildLoopRounds(loopRun, [
+        invocation('node_completed', 'group.check', path, {
+          node_output: 'preview',
+          node_output_truncated: true,
+        }),
+      ])[0]?.nodes ?? [];
+    expect(entry?.output_truncated).toBe(true);
+  });
+
+  it('is empty for a run that ran no loop', () => {
+    expect(
+      buildLoopRounds(run, [node('node_completed', 'discover', { node_output: 'ok' })])
+    ).toEqual([]);
+  });
+});
+
+describe('run steps', () => {
+  const agent = { node: { id: 'build', kind: 'agent', source: { kind: 'inline' } } };
+
+  it('lists the graph nodes in authored order with what each has recorded', () => {
+    const { steps } = buildRunSteps(run, [
+      invocation('node_started', 'build', [], { ...agent, model: 'sonnet' }),
+      invocation('node_started', 'discover', []),
+      invocation('node_completed', 'discover', [], {}, 1500),
+      invocation('node_started', 'discover.inner', [{ groupId: 'discover', iteration: 1 }]),
+    ]);
+    expect(steps).toEqual([
+      {
+        node_id: 'discover',
+        state: 'completed',
+        command: true,
+        started_at: '2026-11-16T10:00:00Z',
+        duration_ms: 1500,
+      },
+      {
+        node_id: 'build',
+        state: 'running',
+        model: 'sonnet',
+        started_at: '2026-11-16T10:00:00Z',
+      },
+      { node_id: 'report', state: 'pending' },
+      { node_id: 'untouched', state: 'pending' },
+    ]);
+  });
+
+  it('times a retried step over every attempt, and not while the retry runs', () => {
+    const attempt = (id: string, durationMs?: number) => ({
+      attempt: { id, startedAt: '2026-11-16T10:00:00Z' },
+      timing: {
+        startedAt: '2026-11-16T10:00:00Z',
+        ...(durationMs === undefined ? {} : { durationMs }),
+      },
+    });
+    const events = [
+      invocation('node_started', 'build', [], attempt('a1')),
+      invocation('node_failed', 'build', [], { ...attempt('a1', 25), error: 'capacity' }),
+      invocation('node_started', 'build', [], attempt('a2')),
+    ];
+    const build = (all: TerminalRecordEvent[]) =>
+      buildRunSteps(run, all).steps.find(step => step.node_id === 'build');
+    expect(build(events)).not.toHaveProperty('duration_ms');
+    expect(
+      build([...events, invocation('node_completed', 'build', [], attempt('a2', 4))])
+    ).toMatchObject({ state: 'completed', duration_ms: 29 });
+  });
+
+  it('times a step a resume runs again from that invocation, not the failed one', () => {
+    const second = {
+      invocation: { id: 'resumed', startedAt: '2026-11-16T12:00:00Z', loopPath: [] },
+      attempt: { id: 'resumed-attempt', startedAt: '2026-11-16T12:00:00Z' },
+      timing: { startedAt: '2026-11-16T12:00:00Z' },
+    };
+    const { steps } = buildRunSteps(run, [
+      invocation('node_failed', 'build', [], { error: 'boom' }, 40),
+      invocation('node_started', 'build', [], second),
+    ]);
+    expect(steps.find(step => step.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'running',
+      command: true,
+      started_at: '2026-11-16T12:00:00Z',
+    });
+  });
+
+  it('gives a step suspended at a gate no duration, since it has not ended', () => {
+    const { steps } = buildRunSteps(run, [
+      invocation('node_started', 'build', []),
+      invocation('node_suspended', 'build', [], { suspend_point: 'approval' }, 17),
+    ]);
+    expect(steps.find(step => step.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'running',
+      command: true,
+      started_at: '2026-11-16T10:00:00Z',
+    });
+  });
+
+  it('calls a run silent by design only while none of its running nodes records anything', () => {
+    const kind = (id: string, node: Record<string, unknown>) => ({ node: { id, ...node } });
+    const round = [{ groupId: 'build', iteration: 1 }];
+    const group = invocation('node_started', 'build', [], kind('build', { kind: 'loop_group' }));
+    const silent = (events: TerminalRecordEvent[]) => buildRunSteps(run, events).silent_by_design;
+
+    expect(silent([])).toBe(false);
+    expect(silent([invocation('node_started', 'discover', [])])).toBe(true);
+    expect(silent([group, invocation('node_started', 'build.test', round)])).toBe(true);
+    expect(
+      silent([invocation('node_started', 'build', [], kind('build', { kind: 'workflow' }))])
+    ).toBe(true);
+    expect(
+      silent([
+        invocation('node_started', 'discover', []),
+        invocation('node_completed', 'discover', []),
+      ])
+    ).toBe(false);
+    expect(
+      silent([
+        group,
+        invocation('node_started', 'build.review', round, {
+          node: { id: 'review', kind: 'agent', source: { kind: 'inline' } },
+        }),
+      ])
+    ).toBe(false);
+    expect(
+      silent([
+        invocation('node_started', 'discover', []),
+        invocation('node_started', 'build', [], agent),
+      ])
+    ).toBe(false);
+  });
+
+  it('marks a step whose latest execution is a command, and no other', () => {
+    // `invocation` records an exec node unless told otherwise.
+    const { steps } = buildRunSteps(run, [
+      invocation('node_started', 'discover', []),
+      invocation('node_completed', 'discover', []),
+      invocation('node_started', 'build', [], agent),
+      invocation('node_started', 'report', [], { node: { id: 'report', kind: 'workflow' } }),
+    ]);
+    expect(steps.map(({ node_id, command }) => ({ node_id, command }))).toEqual([
+      { node_id: 'discover', command: true },
+      { node_id: 'build', command: undefined },
+      { node_id: 'report', command: undefined },
+      { node_id: 'untouched', command: undefined },
+    ]);
+  });
+
+  it('drops the timing of a step reset for a re-run', () => {
+    const { steps } = buildRunSteps(run, [
+      invocation('node_completed', 'build', [], {}, 40),
+      node('node_always_run_reset', 'build'),
+    ]);
+    expect(steps.find(step => step.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'pending',
+    });
+  });
+
+  it('lists every recorded node, in first-appearance order, when the run recorded no graph', () => {
+    const { steps } = buildRunSteps({ id: 'run-1', metadata: {} }, [
+      node('node_started', 'second'),
+      node('node_completed', 'first'),
+      node('node_completed', 'second'),
+    ]);
+    expect(steps).toEqual([
+      { node_id: 'second', state: 'completed' },
+      { node_id: 'first', state: 'completed' },
+    ]);
+  });
+});
+
+describe('why a run that ended needs a look', () => {
+  const record = (
+    fields: Partial<Parameters<typeof terminalReason>[0] & object>
+  ): Parameters<typeof terminalReason>[0] => ({
+    run_id: 'run-1',
+    status: 'completed',
+    outcome: null,
+    error: null,
+    first_failed_node: null,
+    nodes: [],
+    returns: { availability: 'unavailable', node_id: null, reason: 'not_declared' },
+    artifacts: { root: null, files: [], limitations: [] } as unknown as ArtifactManifest,
+    ...fields,
+  });
+  const returned = (value: unknown) =>
+    record({
+      outcome: 'failed',
+      returns: { availability: 'available', node_id: 'verdict', value },
+    });
+
+  it('a failed outcome gives what its returns node said, as a bounded excerpt', () => {
+    expect(
+      terminalReason(
+        returned({
+          green: false,
+          summary: '\nmain is red: lint fails on dev since 4b58832.\nSecond line, not shown.',
+          next: 'x'.repeat(400),
+          detail: 'a third text field, past the two-line bound',
+        })
+      )
+    ).toEqual([
+      'summary: main is red: lint fails on dev since 4b58832.',
+      `next: ${'x'.repeat(193)}…`,
+    ]);
+    expect(terminalReason(returned('\nItem 12 is stuck.\n\nIt waits on a review.\nMore.'))).toEqual(
+      ['Item 12 is stuck.', 'It waits on a review.']
+    );
+    expect(terminalReason(returned({ green: false }))).toEqual([]);
+    expect(
+      terminalReason(returned({ 'why\n it\r\nfailed': 'lint', 'build  step': 'tsc' }))
+    ).toEqual(['why it failed: lint', 'build  step: tsc']);
+  });
+
+  it("a failed run gives its first failed node's error, or else the run's own", () => {
+    const failed = record({
+      status: 'failed',
+      error: 'run stopped',
+      first_failed_node: 'build',
+      nodes: [{ node_id: 'build', state: 'failed', error: 'exit 2: tsc failed\nstack…' }],
+    });
+    expect(terminalReason(failed)).toEqual(['exit 2: tsc failed']);
+    expect(terminalReason({ ...failed!, nodes: [] })).toEqual(['run stopped']);
+    // The node's recorded kind leads its reason: the name a retry policy targets.
+    const kinded = {
+      ...failed!,
+      nodes: [{ ...failed!.nodes[0]!, failure_kind: 'schema_unmet' as const }],
+    };
+    expect(terminalReason(kinded)).toEqual(['(schema_unmet) exit 2: tsc failed']);
+  });
+
+  it('a run that needs no look, and a run with no record, give none', () => {
+    expect(terminalReason(record({}))).toEqual([]);
+    expect(
+      terminalReason(
+        record({
+          outcome: 'succeeded',
+          returns: { availability: 'available', node_id: 'verdict', value: 'All good.' },
+        })
+      )
+    ).toEqual([]);
+    expect(terminalReason(null)).toEqual([]);
+  });
+});
+
+describe('a scheduled retry', () => {
+  const retry = (step: string) =>
+    // A field this build does not know, as a newer writer may add: the row still reads.
+    node('node_retry_scheduled', step, {
+      nodeId: step,
+      retry_class: 'transient',
+      retry_attempt: 1,
+      written_by_newer_archon: { reason: 'x' },
+    });
+  const attempt = (step: string, loopPath: Frame[] = []) => [
+    invocation('node_started', step, loopPath),
+    invocation('node_failed', step, loopPath, { error: 'reset', failure_kind: 'transient' }),
+  ];
+
+  it('leaves a node whose attempt failed running, and a failed last attempt failed', () => {
+    const between = [...attempt('build'), retry('build')];
+    expect(buildRunNodeStates(run, between).find(n => n.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'running',
+    });
+    expect(fold({ run, events: between }).first_failed_node).toBeNull();
+
+    const exhausted = [...between, ...attempt('build')];
+    expect(buildRunNodeStates(run, exhausted).find(n => n.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'failed',
+      error: 'reset',
+      failure_kind: 'transient',
+    });
+    expect(fold({ run, events: exhausted }).first_failed_node).toBe('build');
+  });
+
+  it("folds a loop body node's retry onto the invocation that failed", () => {
+    const path = [{ groupId: 'group', iteration: 1 }];
+    const events = [...attempt('group.check', path), retry('group.check')];
+    expect(buildLoopRounds(loopRun, events)[0]?.nodes[0]).toMatchObject({
+      node_id: 'group.check',
+      state: 'running',
+    });
+    expect(buildNodeOutcomes(loopRun, events).nodes).toEqual([
+      { node_id: 'group', state: 'pending' },
+      { node_id: 'group.check', state: 'running', loop_group_path: path },
+    ]);
+  });
+});
+
+describe('a node row whose data is not JSON', () => {
+  it('folds by its type alone', () => {
+    const events = [
+      node('node_completed', 'build', { node_output: 'ok' }),
+      { event_type: 'node_failed', step_name: 'build', data: '{not json' },
+    ];
+    expect(buildRunNodeStates(run, events).find(n => n.node_id === 'build')).toEqual({
+      node_id: 'build',
+      state: 'failed',
     });
   });
 });
