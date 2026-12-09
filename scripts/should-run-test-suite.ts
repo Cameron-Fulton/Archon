@@ -26,9 +26,12 @@ const DOCS_DIRECTORY = 'packages/docs-web/';
  *     compares against the theme in `packages/web/src/index.css`.
  *   - Directory-qualified tracked Markdown paths named by tests are checked against this gate by
  *     `markdownTestInputs` in `should-run-test-suite.test.ts`.
+ *   - The merge policy is a protected path our SDLC pack's past-task replay checks for tampering
+ *     (`.archon/scripts/__tests__/build-eval.test.ts`).
  */
 const BUILD_INPUTS = [
   '.claude/skills/',
+  '.archon/sdlc/policy/merge.md',
   '.archon/architecture.md',
   '.archon/workflow-language-constitution.md',
   '.claude/commands/execute.md',
