@@ -18,8 +18,7 @@ inputs:
       Optional narrowing — a package, directory, or named check to focus on.
       Empty means the project's full applicable gate.
 
-returns: result
-outcome_field: green
+returns: { node: result, outcome: green }
 
 nodes:
   # Validation is three nodes. Finding the gate is judgement, so an agent

@@ -56,8 +56,7 @@ inputs:
 # `delivered:false` is a valid completion: an honest "no work is owed" is a
 # successful run that shipped nothing, and lifecycle status and work outcome are
 # separate facts.
-returns: report
-outcome_field: delivered
+returns: { node: report, outcome: delivered }
 
 nodes:
   # Refuses the run before any agent spends when the selected forge source cannot

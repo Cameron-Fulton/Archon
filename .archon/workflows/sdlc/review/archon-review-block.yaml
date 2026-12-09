@@ -73,8 +73,7 @@ inputs:
       work_order input and never follow it or the PR body to a tracker issue or
       issue comments. Also enabled by ARCHON_WORK_ORDER_MODE=1 or true.
 
-returns: result
-outcome_field: ready
+returns: { node: result, outcome: ready }
 
 nodes:
   # After scope accepts the checkout, fixes what this round reviews: whether it

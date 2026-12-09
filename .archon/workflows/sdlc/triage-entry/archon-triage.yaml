@@ -32,8 +32,7 @@ inputs:
       never search or read the issue tracker, issue comments, or write tracker
       labels. Also enabled by ARCHON_WORK_ORDER_MODE=1 or true.
 
-returns: result
-outcome_field: ready
+returns: { node: result, outcome: ready }
 
 # Read-only: runs in the launch checkout beside any other run, and creates no worktree.
 worktree:

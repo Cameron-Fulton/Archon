@@ -78,22 +78,31 @@ export interface PrRecord extends QualifiedPr {
   readonly maintainer_can_modify: boolean | null;
 }
 
+/** The conditions a merge was checked against, as the forge reports them. */
+export interface MergeConditions {
+  readonly head?: string;
+  readonly base?: string;
+  readonly tree?: string;
+}
+/** The engine's `pr.merge` refuses a request without the head commit it expects to merge. */
 export interface MergeRequest {
   readonly ref: QualifiedPr;
   readonly method: 'merge' | 'squash';
-  readonly conditions: { readonly head?: string; readonly base?: string; readonly tree?: string };
+  readonly conditions: MergeConditions & { readonly head: string };
 }
 export interface Landed {
   readonly commit: string | null;
   readonly tree: string | null;
   readonly parents: readonly string[] | null;
 }
-export interface MergeResult extends Omit<MergeRequest, 'ref'> {
+export interface MergeResult {
+  readonly method: MergeRequest['method'];
+  readonly conditions: MergeConditions;
   readonly target: QualifiedPr;
   readonly outcome: 'applied';
   readonly changed: true;
   readonly pr: PrRecord;
-  readonly enforcedConditions: readonly (keyof MergeRequest['conditions'])[];
+  readonly enforcedConditions: readonly (keyof MergeConditions)[];
   readonly landed: Landed;
 }
 export interface ReviewItem {
@@ -122,7 +131,7 @@ export interface MutationFailure {
   readonly observed?: PrRecord;
   readonly merge?: {
     readonly method: MergeRequest['method'];
-    readonly conditions: MergeRequest['conditions'];
+    readonly conditions: MergeConditions;
     readonly landed?: Landed;
   };
 }

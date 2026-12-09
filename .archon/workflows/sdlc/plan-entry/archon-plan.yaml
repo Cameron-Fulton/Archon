@@ -31,8 +31,7 @@ inputs:
       read the issue tracker, issue comments, or review threads. Also enabled by
       ARCHON_WORK_ORDER_MODE=1.
 
-returns: result
-outcome_field: ready
+returns: { node: result, outcome: ready }
 
 nodes:
   # One pass is the plan and its attention block (see archon-attention). Each answer

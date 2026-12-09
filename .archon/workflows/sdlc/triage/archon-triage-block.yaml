@@ -34,8 +34,7 @@ inputs:
 
 # The verdict node is what a composing caller resolves to: the same fields the
 # prompt declared, after the boundary has verified the tuple is legal.
-returns: verdict
-outcome_field: ready
+returns: { node: verdict, outcome: ready }
 
 nodes:
   - id: triage
