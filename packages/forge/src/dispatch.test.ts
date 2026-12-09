@@ -429,6 +429,45 @@ describe('ARCHON_WORK_ORDER_MODE dispatch guard', () => {
         description: 'Bug',
       },
     ],
+    // Operations upstream added after the guard was written.
+    [
+      'workitem.assignee.add',
+      { operationId: 'wo-21', op: 'workitem.assignee.add', ref, login: 'octo' },
+    ],
+    [
+      'workitem.assignee.remove',
+      { operationId: 'wo-22', op: 'workitem.assignee.remove', ref, login: 'octo' },
+    ],
+    [
+      'workitem.label.added (issue)',
+      {
+        operationId: 'wo-23',
+        op: 'workitem.label.added',
+        subject: { kind: 'issue', ref },
+        name: 'x',
+      },
+    ],
+    [
+      'workitem.opened',
+      { operationId: 'wo-24', op: 'workitem.opened', repo, since: '2026-12-01T00:00:00Z' },
+    ],
+    ['workitem.search', { operationId: 'wo-25', op: 'workitem.search', repo, text: 'login' }],
+    [
+      'repo.overview',
+      { operationId: 'wo-26', op: 'repo.overview', repo, since: '2026-12-01T00:00:00Z' },
+    ],
+    [
+      'pr.review.submit',
+      {
+        operationId: 'wo-27',
+        op: 'pr.review.submit',
+        ref,
+        commit: 'a'.repeat(40),
+        key: 'review-1',
+        summary: 'ok',
+        comments: [],
+      },
+    ],
   ];
 
   test.each(blockedRequests)(

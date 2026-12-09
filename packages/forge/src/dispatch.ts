@@ -233,10 +233,21 @@ export function isIssueTrackerOperation(request: ForgeRequest): boolean {
     case 'workitem.comment.upsert':
     case 'workitem.label.add':
     case 'workitem.label.remove':
+    // Issue operations added upstream after the guard was written (2026-12 sync): assignee
+    // writes, label-event reads, the newly-opened list, free-text search, and the repository
+    // overview, which lists recent open issues.
+    case 'workitem.assignee.add':
+    case 'workitem.assignee.remove':
+    case 'workitem.label.added':
+    case 'workitem.opened':
+    case 'workitem.search':
+    case 'repo.overview':
     case 'pr.threads':
     case 'pr.thread.reply':
     case 'pr.thread.resolve':
     case 'pr.reviews':
+    // Added upstream: a review with inline comments, the same kind of write as pr.thread.reply.
+    case 'pr.review.submit':
     case 'pr.edit-body':
     case 'repo.labels.list':
     case 'repo.label.ensure':
