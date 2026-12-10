@@ -43,7 +43,9 @@ export const CLOUD_SELECTOR_KEYS = [
   'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
 ] as const satisfies readonly ProviderCredentialKey[];
 
-export function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
+export function deliveredClaudeCredential(
+  options: SendQueryOptions | undefined
+): string | undefined {
   return [OAUTH_TOKEN, 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'].find(
     key => options?.userCredentialEnvKeys?.includes(key) && options.env?.[key]
   );

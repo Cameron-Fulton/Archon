@@ -103,34 +103,47 @@ function workflowName(path: string): string | undefined {
   return NAME_LINE.exec(readFileSync(path, 'utf8'))?.[1];
 }
 
-/** What is wrong with our pack in the checkout at `root`; empty when nothing is. */
-export function checkPack(root: string): string[] {
-  const problems: string[] = [];
-  const pack = join(root, PACK_ROOT);
+const repoPath = (root: string, file: string): string => relative(root, file).replaceAll('\\', '/');
+
+/** The pack's workflows by name, and each name defined more than once. */
+function packWorkflows(root: string, problems: string[]): Map<string, string> {
   const inPack = new Map<string, string>();
-  for (const file of yamlFiles(pack)) {
+  for (const file of yamlFiles(join(root, PACK_ROOT))) {
     const name = workflowName(file);
     if (name === undefined) continue;
-    const where = relative(root, file).replaceAll('\\', '/');
+    const where = repoPath(root, file);
     const earlier = inPack.get(name);
     if (earlier !== undefined) problems.push(`${name} is defined twice: ${earlier} and ${where}`);
     else inPack.set(name, where);
   }
+  return inPack;
+}
+
+/** Same-named workflows elsewhere under `.archon/workflows`, which would shadow the pack's. */
+function shadows(root: string, inPack: ReadonlyMap<string, string>): string[] {
+  return yamlFiles(join(root, '.archon/workflows')).flatMap(file => {
+    const where = repoPath(root, file);
+    const name = where.startsWith(`${PACK_ROOT}/`) ? undefined : workflowName(file);
+    return name !== undefined && inPack.has(name)
+      ? [`${where} defines ${name}, which shadows our pack's workflow`]
+      : [];
+  });
+}
+
+function isDeprecated(root: string): boolean {
+  const declaration = join(root, PACK_ROOT, '.pack/pack.yaml');
+  return existsSync(declaration) && /^deprecated:/m.test(readFileSync(declaration, 'utf8'));
+}
+
+/** What is wrong with our pack in the checkout at `root`; empty when nothing is. */
+export function checkPack(root: string): string[] {
+  const problems: string[] = [];
+  const inPack = packWorkflows(root, problems);
   for (const name of REQUIRED_WORKFLOWS) {
     if (!inPack.has(name)) problems.push(`${name} is missing from ${PACK_ROOT}`);
   }
-  for (const file of yamlFiles(join(root, '.archon/workflows'))) {
-    const where = relative(root, file).replaceAll('\\', '/');
-    if (where.startsWith(`${PACK_ROOT}/`)) continue;
-    const name = workflowName(file);
-    if (name !== undefined && inPack.has(name)) {
-      problems.push(`${where} defines ${name}, which shadows our pack's workflow`);
-    }
-  }
-  const declaration = join(pack, '.pack/pack.yaml');
-  if (existsSync(declaration) && /^deprecated:/m.test(readFileSync(declaration, 'utf8'))) {
-    problems.push(`${PACK_ROOT}/.pack/pack.yaml marks our pack deprecated`);
-  }
+  problems.push(...shadows(root, inPack));
+  if (isDeprecated(root)) problems.push(`${PACK_ROOT}/.pack/pack.yaml marks our pack deprecated`);
   for (const path of [...OWNED_PATHS, ...REQUIRED_FILES]) {
     if (!existsSync(join(root, path))) problems.push(`${path} is missing`);
   }

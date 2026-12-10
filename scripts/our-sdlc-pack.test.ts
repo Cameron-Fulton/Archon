@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
-import { checkPack, OWNED_PATHS, PACK_ROOT, REQUIRED_FILES, REQUIRED_WORKFLOWS } from './our-sdlc-pack';
+import {
+  checkPack,
+  OWNED_PATHS,
+  PACK_ROOT,
+  REQUIRED_FILES,
+  REQUIRED_WORKFLOWS,
+} from './our-sdlc-pack';
 
 const ROOT = join(import.meta.dir, '..');
 const trackTempRoot = trackTempRoots();
