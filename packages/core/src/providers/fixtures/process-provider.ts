@@ -301,6 +301,15 @@ await serveProvider(
           yield { type: 'settled' };
           return;
         }
+        if (mode === 'spawn-env') {
+          // The process's own environment and the request env forwarded to it.
+          yield {
+            type: 'result',
+            text: JSON.stringify({ spawned: process.env, forwarded: options?.env ?? {} }),
+          };
+          yield { type: 'settled' };
+          return;
+        }
         if (mode === 'env') {
           yield { type: 'result', text: JSON.stringify(options?.env) };
           yield { type: 'settled' };

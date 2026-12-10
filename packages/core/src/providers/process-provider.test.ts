@@ -139,6 +139,58 @@ test.each(['host', 'container'] as const)(
   }
 );
 
+test('in work-order mode, request env injects no loader setting and shadows no launcher value', async () => {
+  // Synthetic values only.
+  const host = {
+    ARCHON_WORK_ORDER_MODE: '1',
+    ARCHON_CLAUDE_ACCOUNTS: 'factory',
+    ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-host-token',
+  };
+  const saved = Object.fromEntries(Object.keys(host).map(key => [key, process.env[key]]));
+  Object.assign(process.env, host);
+  const injected = {
+    LD_PRELOAD: '/tmp/synthetic.so',
+    DYLD_INSERT_LIBRARIES: '/tmp/synthetic.dylib',
+    NODE_OPTIONS: '--require /tmp/synthetic.js',
+    BUN_OPTIONS: '--preload /tmp/synthetic.ts',
+  };
+  try {
+    const result = await collect(
+      provider('spawn-env').sendQuery('turn', tmpdir(), undefined, {
+        env: {
+          PROCESS_CANARY: 'request-value',
+          ...injected,
+          ARCHON_WORK_ORDER_MODE: '0',
+          ARCHON_CLAUDE_ACCOUNTS: 'intruder',
+          ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-request-token',
+        },
+      })
+    );
+    if (result[0].type !== 'result') throw new Error('missing result');
+    const { spawned, forwarded } = JSON.parse(result[0].text ?? '{}') as Record<
+      'spawned' | 'forwarded',
+      Record<string, unknown>
+    >;
+    expect(spawned.PROCESS_CANARY).toBe('request-value');
+    expect(forwarded.PROCESS_CANARY).toBe('request-value');
+    // The host's own settings (the test runner sets BUN_OPTIONS) stay; the request's never land.
+    for (const [key, value] of Object.entries(injected)) {
+      expect(spawned[key]).not.toBe(value);
+      expect(forwarded[key]).not.toBe(value);
+    }
+    // The process reads the launcher's mode and login; the request's values never arrive.
+    expect(spawned).toMatchObject(host);
+    expect(forwarded.ARCHON_WORK_ORDER_MODE).not.toBe('0');
+    expect(forwarded.ARCHON_CLAUDE_ACCOUNTS).not.toBe('intruder');
+    expect(forwarded.ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN).not.toBe('synthetic-request-token');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('cancel kills the child tree even while the consumer is suspended', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'archon-provider-tree-'));
   const pidFile = join(directory, 'pids');

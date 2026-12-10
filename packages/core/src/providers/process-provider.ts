@@ -4,9 +4,15 @@ import { isDeepStrictEqual } from 'node:util';
 import { terminateTree, validateCommand } from '@archon/paths/plugin-process';
 import {
   collectCredentialValues,
+  MIN_SECRET_LENGTH,
   redactCredentialValues,
 } from '@archon/paths/credential-redaction';
 import { createLogger } from '@archon/paths';
+import {
+  isLauncherOwnedKey,
+  trustedHostEnv,
+  workOrderModeFailClosed,
+} from '@archon/paths/work-order-env';
 import {
   buildProviderSubprocessEnv,
   providerCredentialInputSchema,
@@ -70,6 +76,30 @@ function protocolFailure(
   );
 }
 
+/** Request-env keys that change how a runtime loads code: the dynamic loader's, Node's and Bun's. */
+function isLoaderInjectionKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return (
+    name.startsWith('LD_') ||
+    name.startsWith('DYLD_') ||
+    name.startsWith('BUN_') ||
+    name === 'NODE_OPTIONS'
+  );
+}
+
+/**
+ * The request env a provider process is spawned with. In work-order mode a request (a
+ * workflow's or a repository's config env) may neither inject code into the provider's
+ * runtime nor shadow a launcher-owned value (the mode, the granted login, the relay): the
+ * host keeps those. An invalid mode value counts as on.
+ */
+function requestEnv(env: SendQueryOptions['env']): SendQueryOptions['env'] {
+  if (env === undefined || !workOrderModeFailClosed(trustedHostEnv())) return env;
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !isLoaderInjectionKey(key) && !isLauncherOwnedKey(key))
+  );
+}
+
 function startProcess(
   descriptor: ProviderPluginDescriptor,
   argv: readonly [string, ...string[]],
@@ -88,13 +118,16 @@ function startProcess(
   // One logger per process, not a module cache: a logger cached by an earlier caller
   // would outlive any test that replaces createLogger to observe these diagnostics.
   const log = createLogger('core.provider-process');
-  const env = buildProviderSubprocessEnv(options.execContext?.kind === 'container' ? {} : options);
+  const env = buildProviderSubprocessEnv(
+    options.execContext?.kind === 'container' ? {} : { ...options, env: requestEnv(options.env) }
+  );
+  // Redaction reads the request env as delivered, including any key the spawn withheld.
   const secrets = [
     ...collectCredentialValues(env, options.protectedEnvKeys),
     ...collectCredentialValues(
       options.env ?? {},
       options.protectedEnvKeys,
-      Object.values(options.env ?? {}).filter(value => value.length >= 8)
+      Object.values(options.env ?? {}).filter(value => value.length >= MIN_SECRET_LENGTH)
     ),
   ];
   secrets.push(...secrets.map(value => JSON.stringify(value).slice(1, -1)));
@@ -328,7 +361,8 @@ export class ProcessAgentProvider implements IAgentProvider {
     let settled = false;
     try {
       const connection = await process.connect();
-      for await (const chunk of connection.sendQuery(prompt, cwd, resumeSessionId, options)) {
+      const forwarded = { ...options, env: requestEnv(options.env) };
+      for await (const chunk of connection.sendQuery(prompt, cwd, resumeSessionId, forwarded)) {
         if (options.abortSignal?.aborted) return;
         if (chunk.type === 'settled') {
           settled = true;
@@ -356,7 +390,10 @@ export class ProcessAgentProvider implements IAgentProvider {
       request.signal
     );
     try {
-      return await (await process.connect()).checkCredential(request);
+      return await (await process.connect()).checkCredential({
+        ...request,
+        env: requestEnv(request.env) ?? {},
+      });
     } catch (error) {
       request.signal.throwIfAborted();
       throw await process.failure(error);
