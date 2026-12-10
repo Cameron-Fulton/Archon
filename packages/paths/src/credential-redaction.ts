@@ -18,11 +18,13 @@ const REDACTED = '[REDACTED]';
 
 /**
  * A registered token is never this short, and a short registered value would rewrite
- * unrelated text everywhere. The logger applies the same floor to env values, so a short
- * value such as `1` or `true` does not rewrite every log line; text redaction masks every
- * nonempty secret-named env value.
+ * unrelated text everywhere. Every value found only by its key's name (a secret-named env
+ * key, `DATABASE_URL`) gets the same floor, so `SKIP_KEY=1` or `USE_TOKEN=true` does not
+ * blank every `1` or `true` in a log line or a captured output. A value a caller protects
+ * by provenance (`protectedEnvKeys`, `protectedCredentialValues`) is masked at any length.
  */
-const MIN_PROCESS_SECRET_LENGTH = 8;
+export const MIN_SECRET_LENGTH = 8;
+const MIN_PROCESS_SECRET_LENGTH = MIN_SECRET_LENGTH;
 
 /**
  * Registered values are never evicted: a token can appear in output for as long as anything
@@ -31,6 +33,8 @@ const MIN_PROCESS_SECRET_LENGTH = 8;
  * about 0.17 ms on a 500-byte line, less than one combined alternation regex.
  */
 const registeredSecrets = new Set<string>();
+
+const NO_PROTECTED_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * Mask `value` everywhere this process writes or captures text, from now on. A new GitHub
@@ -47,10 +51,22 @@ function isCredentialEnvKey(key: string, protectedEnvKeys: ReadonlySet<string>):
   );
 }
 
+/** Whether `env[key] = value` is a secret: protected by name at any length, else by its name's shape. */
+function isCredentialEnvValue(
+  key: string,
+  value: string | undefined,
+  protectedEnvKeys: ReadonlySet<string>
+): value is string {
+  if (!value) return false;
+  if (protectedEnvKeys.has(key)) return true;
+  return value.length >= MIN_SECRET_LENGTH && isCredentialEnvKey(key, NO_PROTECTED_KEYS);
+}
+
 /**
- * The credential values in `env`: secret-named keys, `DATABASE_URL`, and any key in
- * `protectedEnvKeys`, plus `protectedCredentialValues` the caller knows by provenance.
- * Longest first, so a value that contains another is replaced whole.
+ * The credential values in `env`: secret-named keys and `DATABASE_URL` holding at least
+ * {@link MIN_SECRET_LENGTH} characters, and any key in `protectedEnvKeys`, plus
+ * `protectedCredentialValues` the caller knows by provenance. Longest first, so a value that
+ * contains another is replaced whole.
  */
 export function collectCredentialValues(
   env: Readonly<Record<string, string | undefined>>,
@@ -59,14 +75,12 @@ export function collectCredentialValues(
 ): string[] {
   const explicitlyProtected = new Set(protectedEnvKeys);
   const values = Object.entries(env).flatMap(([key, value]) =>
-    value && isCredentialEnvKey(key, explicitlyProtected) ? [value] : []
+    isCredentialEnvValue(key, value, explicitlyProtected) ? [value] : []
   );
   return [...new Set([...values, ...(protectedCredentialValues ?? [])])]
     .filter(value => value.length > 0)
     .sort((a, b) => b.length - a.length);
 }
-
-const NO_PROTECTED_KEYS: ReadonlySet<string> = new Set();
 
 /**
  * Registered values plus this process's secret-named env values of at least `minEnvLength`
@@ -103,15 +117,16 @@ function replaceSecrets(text: string, values: readonly string[]): string {
 
 /**
  * `input` with every secret replaced by `[REDACTED]`: the per-call `credentialValues`, every
- * registered value, every nonempty secret-named env value of this process, and any GitHub
- * App installation token. A value is also matched in its JSON-escaped form, so text that is
- * already serialized (a JSON payload) is masked too.
+ * registered value, every secret-named env value of this process of at least
+ * {@link MIN_SECRET_LENGTH} characters, and any GitHub App installation token. A value is
+ * also matched in its JSON-escaped form, so text that is already serialized (a JSON payload)
+ * is masked too.
  */
 export function redactCredentialValues(
   input: string,
   credentialValues: readonly string[] = []
 ): string {
-  return replaceSecrets(input, secretValues(credentialValues, 1));
+  return replaceSecrets(input, secretValues(credentialValues, MIN_SECRET_LENGTH));
 }
 
 /** Characters JSON never escapes, so a run of them reads the same at every nesting level. */

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { redactCredentialValues, redactLogLine, registerSecret } from './credential-redaction';
+import {
+  collectCredentialValues,
+  MIN_SECRET_LENGTH,
+  redactCredentialValues,
+  redactLogLine,
+  registerSecret,
+} from './credential-redaction';
 
 const ENV_KEYS = ['GH_TOKEN', 'GITLAB_TOKEN', 'GITEA_TOKEN', 'SHORT_TOKEN', 'DB_PASSWORD'] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
@@ -38,10 +44,24 @@ describe('redactCredentialValues', () => {
     );
   });
 
-  it('masks a short forge env value in text, but does not register a short value', () => {
+  it('masks no secret-named env value shorter than the floor, and registers no short value', () => {
     process.env.GITEA_TOKEN = 'gt-abc';
+    process.env.SHORT_TOKEN = '1';
     registerSecret('true');
-    expect(redactCredentialValues('true gt-abc')).toBe('true [REDACTED]');
+    expect(redactCredentialValues('true gt-abc exit 1')).toBe('true gt-abc exit 1');
+    process.env.GITEA_TOKEN = 'gt-abcdefgh';
+    expect(redactCredentialValues('true gt-abcdefgh')).toBe('true [REDACTED]');
+  });
+
+  it('a value found by its name gets the floor; one protected by provenance does not', () => {
+    const env = { SKIP_KEY: '1', DB_PASSWORD: 'long-enough-password', PLAIN: 'x' };
+    expect(collectCredentialValues(env)).toEqual(['long-enough-password']);
+    expect(collectCredentialValues(env, ['PLAIN'], ['abc'])).toEqual([
+      'long-enough-password',
+      'abc',
+      'x',
+    ]);
+    expect(MIN_SECRET_LENGTH).toBe(8);
   });
 
   it('keeps an early registered value masked after many later registrations', () => {
