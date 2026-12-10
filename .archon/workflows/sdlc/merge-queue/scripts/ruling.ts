@@ -45,18 +45,19 @@ function continueNow(
   workOrder: boolean
 ): string {
   if (effect !== 'merge' && effect !== 'return') return '';
-  if (workOrder && effect === 'return') {
-    return '; work-order mode skips archon-build-queue launch so the external loop handles the return';
+  // Work-order mode starts no follow-up run from here. Script nodes do not carry the
+  // Claude login in that mode, so a run launched from one would fail at its first
+  // Claude node. The external loop's next queue run picks the item up instead.
+  if (workOrder) {
+    return effect === 'return'
+      ? '; work-order mode skips archon-build-queue launch so the external loop handles the return'
+      : '; work-order mode skips archon-merge-queue launch so the next queue run merges it';
   }
   const repo = { repo_host: item.repo.host, repo_path: item.repo.path };
   try {
     const next =
       effect === 'merge'
-        ? launchDetached(
-            'archon-merge-queue',
-            { ...selections, ...repo, ...(workOrder ? { work_order_mode: 'true' } : {}) },
-            { configFromRun: runId }
-          )
+        ? launchDetached('archon-merge-queue', { ...selections, ...repo }, { configFromRun: runId })
         : // The build queue declares none of the merge queue's selections, so a returned
           // round runs on the build queue's defaults.
           launchDetached('archon-build-queue', { ...repo, number: String(item.number) }, { configFromRun: runId });
