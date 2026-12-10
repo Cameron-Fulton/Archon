@@ -101,6 +101,37 @@ describe('Claude stderr redaction', () => {
     expect(JSON.stringify(redactChunk(chunk, [login], [login]))).not.toContain(login);
   });
 
+  test("a structured output's property names are redacted too, and two that redact alike both stay", () => {
+    const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
+    const other = 'fixture-other-credential-value-9876543210';
+    const chunk = {
+      type: 'result',
+      structuredOutput: {
+        [login]: 'first',
+        [other]: 'second',
+        verdict: 'ready',
+        nested: { [`cut ${login.slice(0, 30)}`]: 'third' },
+      },
+    } as unknown as MessageChunk;
+    const redacted = redactChunk(chunk, [login, other], [login]) as unknown as {
+      structuredOutput: Record<string, unknown>;
+    };
+    const text = JSON.stringify(redacted);
+    expect(text).not.toContain(login.slice(0, 30));
+    expect(text).not.toContain(other);
+    expect(redacted.structuredOutput.verdict).toBe('ready');
+    // Both whole-credential keys redact to the same text; each value keeps its own entry.
+    expect(Object.keys(redacted.structuredOutput)).toEqual([
+      '[REDACTED]',
+      '[REDACTED]#2',
+      'verdict',
+      'nested',
+    ]);
+    expect(text).toContain('first');
+    expect(text).toContain('second');
+    expect(text).toContain('third');
+  });
+
   test('a cut piece of the login in a thrown error is masked too', () => {
     const login = 'sk-ant-oat01-fixture-granted-login-0123456789abcdef';
     const error = new Error(`exited: ...${login.slice(20)}`);

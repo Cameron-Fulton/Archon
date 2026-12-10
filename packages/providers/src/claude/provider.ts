@@ -404,18 +404,21 @@ export function collectStderr(
   };
 }
 
+function redactText(text: string, secrets: readonly string[], fragments: readonly string[]): string {
+  const whole = redactCredentialValues(text, secrets);
+  return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
+}
+
 /** A copy of `value` with every credential value, and every cut piece of a `fragments` value,
- * removed from every string in it. */
+ * removed from every string in it, property names included: a model can put a value it read
+ * into a structured output's keys as easily as into its values. */
 function redactDeep(
   value: unknown,
   secrets: readonly string[],
   fragments: readonly string[],
   depth = 0
 ): unknown {
-  if (typeof value === 'string') {
-    const whole = redactCredentialValues(value, secrets);
-    return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
-  }
+  if (typeof value === 'string') return redactText(value, secrets, fragments);
   if (value === null || typeof value !== 'object') return value;
   if (depth > 12) {
     // Deeper data is redacted as its serialized text, never passed through unredacted.
@@ -429,12 +432,17 @@ function redactDeep(
     return value.map(item => redactDeep(item, secrets, fragments, depth + 1));
   }
   if (Object.getPrototypeOf(value) !== Object.prototype) return value;
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [
-      key,
-      redactDeep(item, secrets, fragments, depth + 1),
-    ])
-  );
+  const taken = new Set<string>();
+  const entries: [string, unknown][] = [];
+  for (const [key, item] of Object.entries(value)) {
+    const redacted = redactText(key, secrets, fragments);
+    // Two keys that redact alike stay two entries: a later one never replaces an earlier one.
+    let name = redacted;
+    for (let n = 2; taken.has(name); n++) name = `${redacted}#${String(n)}`;
+    taken.add(name);
+    entries.push([name, redactDeep(item, secrets, fragments, depth + 1)]);
+  }
+  return Object.fromEntries(entries);
 }
 
 /** Shorter pieces than this of a credential are not masked: they could match ordinary text. */
