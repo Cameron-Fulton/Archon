@@ -37,12 +37,29 @@ export function workOrderModeFailClosed(env: NodeJS.ProcessEnv): boolean {
  * their tokens, and the Factory relay's endpoint and token.
  */
 export function isLauncherOwnedKey(key: string): boolean {
+  const name = key.toUpperCase();
   return (
-    key === WORK_ORDER_MODE_KEY ||
-    key === 'ARCHON_CLAUDE_ACCOUNTS' ||
-    key.startsWith('ARCHON_CLAUDE_ACCOUNT_') ||
-    key === 'ANTHROPIC_BASE_URL' ||
-    key === 'ANTHROPIC_AUTH_TOKEN'
+    name === WORK_ORDER_MODE_KEY ||
+    name.startsWith('ARCHON_CLAUDE_ACCOUNT') ||
+    name === 'ANTHROPIC_BASE_URL' ||
+    name === 'ANTHROPIC_AUTH_TOKEN'
+  );
+}
+
+/**
+ * Keys that carry or select a Claude login: the granted accounts and their tokens, every
+ * Anthropic setting, and Claude Code's own key, token and helper inputs. In work-order mode a
+ * process that is not the Claude call itself gets none of them. The provider's
+ * `COMPETING_AUTH_KEYS` must all match; a test in `@archon/providers` holds that.
+ */
+export function isClaudeLoginKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return (
+    name.startsWith('ARCHON_CLAUDE_ACCOUNT') ||
+    name.startsWith('ANTHROPIC_') ||
+    name === 'CLAUDE_API_KEY' ||
+    name.startsWith('CLAUDE_CODE_OAUTH_TOKEN') ||
+    name.startsWith('CLAUDE_CODE_API_KEY')
   );
 }
 

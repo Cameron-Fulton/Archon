@@ -113,6 +113,9 @@
       "src/claude/stderr-redaction.test.ts"
     ],
     [
+      "src/claude/credential-env.test.ts"
+    ],
+    [
       "src/claude/config.test.ts"
     ],
     [

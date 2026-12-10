@@ -153,6 +153,8 @@ test('in work-order mode, request env injects no loader setting and shadows no l
     DYLD_INSERT_LIBRARIES: '/tmp/synthetic.dylib',
     NODE_OPTIONS: '--require /tmp/synthetic.js',
     BUN_OPTIONS: '--preload /tmp/synthetic.ts',
+    NODE_PATH: '/tmp/synthetic-modules',
+    BASH_ENV: '/tmp/synthetic.sh',
   };
   try {
     const result = await collect(

@@ -933,7 +933,7 @@ Archon loads its own environment files, separate from the target repository's ap
 | --- | --- | --- | --- |
 | Target repo `<cwd>/.env` | **yes** (safety guard) | no | never |
 | `<archon-checkout>/.env` | yes if the checkout is CWD | source server only, after stripping, without override | never |
-| `<cwd>/.archon/.env` | no | yes (repo scope, overrides user scope with CLI exceptions below) | yes iff `--scope project` |
+| `<cwd>/.archon/.env` | no | yes (repo scope, overrides user scope with CLI exceptions below); not in work-order mode | yes iff `--scope project` |
 | `~/.archon/.env` | no | yes (user scope) | yes iff `--scope home` (default) |
 
 **Load order at boot** (every entry point — CLI and server):
@@ -945,7 +945,9 @@ Archon loads its own environment files, separate from the target repository's ap
 
 The CLI makes exceptions to this order: selected chat scope is read from the explicit `--chat-project-id` argument before Archon env loading; env files and the old `ARCHON_WORKFLOW_CODEBASE_ID` variable cannot supply or override it. Repository env cannot set `GH_CONFIG_DIR`; the CLI preserves the user-scope value, including its absence. Inside a workflow, and in the start-time forge check of a pack that declares `forge:`, an inherited `GH_CONFIG_DIR`, `GH_TOKEN`, `GITHUB_TOKEN` or `COPILOT_GITHUB_TOKEN`, including an empty value, wins over both files. The standalone server follows the general load order above, including repository overrides of `GH_CONFIG_DIR`. See [forge configuration](/reference/forge/#plugin-configuration) and [GitHub credentials](/reference/forge/#github-credentials-and-check-observations).
 
-A repository's `<cwd>/.archon/.env` cannot set `ARCHON_HOME`, `HOME`, `USERPROFILE`, `ARCHON_DOCKER`, `WORKSPACE_PATH` or `PATH`. If it does, Archon refuses to start and names the file and the key. Those keys decide which Archon home and which executables Archon uses, so a repository could otherwise choose which plugins run. Set them in your shell, your scheduler or `~/.archon/.env` instead.
+A repository's `<cwd>/.archon/.env` cannot set `ARCHON_HOME`, `HOME`, `USERPROFILE`, `ARCHON_DOCKER`, `WORKSPACE_PATH` or `PATH`, which decide which Archon home and which executables Archon uses, so a repository could otherwise choose which plugins run. Nor can it set `ARCHON_WORK_ORDER_MODE`, `ARCHON_CLAUDE_ACCOUNTS`, any `ARCHON_CLAUDE_ACCOUNT_*` or `ANTHROPIC_*` key, or any key ending in `_BASE_URL`, which could switch work-order mode off or send a provider call and its credential somewhere else. If the file sets one, Archon refuses to start and names the file and the key. Set them in your shell, your scheduler or `~/.archon/.env` instead.
+
+In work-order mode (`ARCHON_WORK_ORDER_MODE` set to `1` or `true` in the environment or in `~/.archon/.env`, or set to any value Archon cannot read), Archon does not load `<cwd>/.archon/.env` at all and prints one line on stderr naming the file it ignored. A target checkout's `<cwd>/.env` that names `ARCHON_WORK_ORDER_MODE` does not switch the mode off: the strip keeps a value that is not off.
 
 **Seeing what the guard strips.** Commands print nothing about the target repo's `.env` keys they strip. Run `archon doctor` in the repository to see them:
 
@@ -965,7 +967,7 @@ The `[archon] loaded N keys from …` lines are suppressed by default (they woul
 **Which file should I use?**
 
 - **`~/.archon/.env`** — user-wide defaults (your personal `SLACK_WEBHOOK`, `DATABASE_URL`, etc.). Applies to every project.
-- **`<cwd>/.archon/.env`** — per-project overrides. Different webhook per repo, different DB per environment, etc. It cannot set `ARCHON_HOME`, `HOME`, `USERPROFILE`, `ARCHON_DOCKER`, `WORKSPACE_PATH` or `PATH`.
+- **`<cwd>/.archon/.env`** — per-project overrides. Different webhook per repo, different DB per environment, etc. It cannot set the keys listed above, and it is not loaded in work-order mode.
 - **Target repo `<cwd>/.env`** — **your app's** env file. Archon strips its keys at boot and does not load its values.
 - **`<archon-checkout>/.env`** — configuration for a server running from Archon source, as described in the [developer guide](https://github.com/coleam00/Archon/blob/dev/CONTRIBUTING.md#getting-started). This is Archon's own checkout, not a separate target repository. Its root `.env` loads even when the server starts with another CWD; when the checkout itself is CWD, its root `.env` is the exception to the target-repo rule above.
 

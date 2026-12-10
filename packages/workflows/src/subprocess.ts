@@ -9,23 +9,14 @@ import {
   collectCredentialValues,
   redactCredentialValues,
 } from '@archon/paths/credential-redaction';
-import { trustedHostEnv, workOrderModeFailClosed } from '@archon/paths/work-order-env';
+import {
+  isClaudeLoginKey,
+  trustedHostEnv,
+  workOrderModeFailClosed,
+} from '@archon/paths/work-order-env';
 import { logExecOutput } from './logger';
 
 export { retainStreamTail } from './executor-shared';
-
-/** Claude login variables a work-order host holds for its provider calls only. */
-const WORK_ORDER_LOGIN_KEYS = new Set([
-  'ARCHON_CLAUDE_ACCOUNTS',
-  'ANTHROPIC_AUTH_TOKEN',
-  'ANTHROPIC_API_KEY',
-  'CLAUDE_CODE_OAUTH_TOKEN',
-]);
-
-function isWorkOrderLoginKey(key: string): boolean {
-  const name = key.toUpperCase();
-  return WORK_ORDER_LOGIN_KEYS.has(name) || name.startsWith('ARCHON_CLAUDE_ACCOUNT_');
-}
 
 /**
  * The environment a host `bash:`/`script:` body or `until_bash` runs with: the host's own,
@@ -38,7 +29,7 @@ export function hostSubprocessEnv(managed: NodeJS.ProcessEnv | undefined): NodeJ
   const env = { ...process.env, ...managed };
   if (!workOrderModeFailClosed(trustedHostEnv())) return env;
   for (const key of Object.keys(env)) {
-    if (isWorkOrderLoginKey(key)) delete env[key];
+    if (isClaudeLoginKey(key)) delete env[key];
   }
   return env;
 }

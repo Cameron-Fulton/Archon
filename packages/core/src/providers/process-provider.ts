@@ -76,14 +76,32 @@ function protocolFailure(
   );
 }
 
-/** Request-env keys that change how a runtime loads code: the dynamic loader's, Node's and Bun's. */
+/** Interpreter switches that load code or replace trusted certificates. */
+const LOADER_INJECTION_KEYS = new Set([
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'BASH_ENV',
+  'ENV',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'PERL5OPT',
+  'PERL5LIB',
+  'RUBYOPT',
+]);
+
+/**
+ * Request-env keys that change how a runtime loads code or whom it trusts: the dynamic
+ * loader's, Bun's, Node's (except NODE_ENV) and the interpreters' above. PATH is not one:
+ * the engine itself delivers the `archon` shim's search path through the request env.
+ */
 function isLoaderInjectionKey(key: string): boolean {
   const name = key.toUpperCase();
   return (
     name.startsWith('LD_') ||
     name.startsWith('DYLD_') ||
     name.startsWith('BUN_') ||
-    name === 'NODE_OPTIONS'
+    (name.startsWith('NODE_') && name !== 'NODE_ENV') ||
+    LOADER_INJECTION_KEYS.has(name)
   );
 }
 

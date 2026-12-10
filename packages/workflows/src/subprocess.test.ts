@@ -833,6 +833,8 @@ describe('work-order mode keeps the Claude login out of host shell and script ch
     ANTHROPIC_AUTH_TOKEN: 'synthetic-relay-token-0002',
     ANTHROPIC_API_KEY: 'synthetic-api-key-0003',
     CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-oauth-token-0004',
+    CLAUDE_API_KEY: 'synthetic-claude-key-0007',
+    ANTHROPIC_CUSTOM_HEADERS: 'x-synthetic: 0008',
   };
   const withHostEnv = async (mode: string | undefined, run: () => Promise<void>) => {
     const saved = Object.fromEntries(
