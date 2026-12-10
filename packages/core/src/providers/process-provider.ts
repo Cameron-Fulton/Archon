@@ -76,23 +76,39 @@ function protocolFailure(
   );
 }
 
-/** Interpreter switches that load code or replace trusted certificates. */
+/** Interpreter and shell switches that load code, and settings that replace trusted certificates. */
 const LOADER_INJECTION_KEYS = new Set([
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
+  'CURL_CA_BUNDLE',
+  'REQUESTS_CA_BUNDLE',
+  'GCONV_PATH',
   'BASH_ENV',
   'ENV',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'PS4',
+  'PROMPT_COMMAND',
+  'ZDOTDIR',
   'PYTHONSTARTUP',
   'PYTHONPATH',
+  'PYTHONHOME',
   'PERL5OPT',
   'PERL5LIB',
+  'PERLLIB',
   'RUBYOPT',
+  'RUBYLIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
 ]);
 
 /**
- * Request-env keys that change how a runtime loads code or whom it trusts: the dynamic
- * loader's, Bun's, Node's (except NODE_ENV) and the interpreters' above. PATH is not one:
- * the engine itself delivers the `archon` shim's search path through the request env.
+ * Request-env keys that change how a runtime loads code, whom it trusts or where its traffic
+ * goes: the dynamic loader's, Bun's, Node's (except NODE_ENV), any proxy (except NO_PROXY)
+ * and the switches above. This is a deny-list, not an allow-list: a request env also carries
+ * project config values a provider legitimately reads. PATH and GIT_* are not on it: the
+ * engine itself delivers the `archon` shim's search path and the run's git credential
+ * helper settings through the request env.
  */
 function isLoaderInjectionKey(key: string): boolean {
   const name = key.toUpperCase();
@@ -101,6 +117,7 @@ function isLoaderInjectionKey(key: string): boolean {
     name.startsWith('DYLD_') ||
     name.startsWith('BUN_') ||
     (name.startsWith('NODE_') && name !== 'NODE_ENV') ||
+    (name.endsWith('_PROXY') && name !== 'NO_PROXY') ||
     LOADER_INJECTION_KEYS.has(name)
   );
 }

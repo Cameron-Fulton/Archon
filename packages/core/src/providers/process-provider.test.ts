@@ -155,6 +155,7 @@ test('in work-order mode, request env injects no loader setting and shadows no l
     BUN_OPTIONS: '--preload /tmp/synthetic.ts',
     NODE_PATH: '/tmp/synthetic-modules',
     BASH_ENV: '/tmp/synthetic.sh',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
   };
   try {
     const result = await collect(
