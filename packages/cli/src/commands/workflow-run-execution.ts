@@ -1,19 +1,23 @@
+import { foregroundCaller } from '../utils/calling-node';
 import type { OwnedRunLease } from '../utils/owned-run-lease';
+import { cliUserIdOf } from '../utils/cli-user';
 import { disposeWorkflowSource } from '@archon/workflows/run-source';
 import {
   WorkflowExecutionHandoffError,
   type IWorkflowEngine,
+  type WorkflowResumeAdmission,
   type WorkflowRunSubscription,
 } from '@archon/workflows/engine-port';
-import { WorkflowResourceBusyError } from '@archon/workflows/store';
+import { leasedResumeCursor } from '@archon/workflows/store';
+import { resumeRefusalOf } from '@archon/core/operations/workflow-operations';
 import { TerminalStatusWriteError } from '@archon/workflows/terminal-status-write';
-import { isTerminalRunStatus, type WorkflowRun } from '@archon/workflows/schemas/workflow-run';
+import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import { createCodebaseChildResolver } from '@archon/core/workflows/child-isolation-resolver';
 import {
   registerOwnedRunTermination,
   registerResumePreparationTermination,
 } from '../utils/owned-run-termination';
-import { getLog } from './workflow-shared';
+import { cliResumeRefusalError, getLog } from './workflow-shared';
 import { type OpenToolCalls, presentRunResult, workflowEventLine } from './workflow-run-output';
 import { maybePrintTierNotice } from './workflow-run-preflight';
 import {
@@ -86,6 +90,7 @@ export async function executeOwnedRun(
       store: host.deps.store,
       runId: ownedRunId,
       getExecutionClaim: () => ownedExecutionClaim,
+      ownsPendingRun: launch.resumable === null,
       isExecutionSettled: () => execution.result !== undefined,
       logModule: 'cli.workflow',
       liveOwner: {
@@ -116,7 +121,7 @@ export async function executeOwnedRun(
       host,
       admission.workflow,
       workspace.workingCwd,
-      admission.cliUserId,
+      cliUserIdOf(admission.cliUser),
       options.quiet
     );
     await announceDispatch(launch);
@@ -126,7 +131,11 @@ export async function executeOwnedRun(
     if (!options.quiet) execution.progress = await subscribeProgress(launch, ownedRunId);
     // Leased before resume admission: an attempt racing a live owner stops here,
     // before the engine claims the run or the container restarts.
-    await lease.start(ownedRunId);
+    await lease.start(ownedRunId).catch((error: unknown) => {
+      // Another process owning a run being resumed is a refusal, reported as one.
+      const refusal = launch.resumable ? resumeRefusalOf(error) : undefined;
+      throw refusal ? cliResumeRefusalError(refusal, error, launch.request.workflowName) : error;
+    });
     preparationTermination?.signal.throwIfAborted();
     const prepareExecution = preparationTermination
       ? async (run: WorkflowRun) => {
@@ -268,7 +277,7 @@ async function driveRun(
 ): Promise<RunResult> {
   const { resumable } = launch;
   if (launch.request.options.resume && resumable) {
-    return resumeRun(launch, resumable, onExecutionClaimed, prepareExecution);
+    return resumeRun(launch, lease, resumable, onExecutionClaimed, prepareExecution);
   }
   return submitRun(launch, lease, commonRunOptions(launch, onExecutionClaimed));
 }
@@ -278,7 +287,7 @@ function commonRunOptions(
   onExecutionClaimed: OnExecutionClaimed
 ): CommonRunOptions {
   const { request, admission, codebase, workspace, codebaseDefaultBranch } = launch;
-  // Container run context for the engine (Phase C): the write-back backend port +
+  // Container run context for the engine: the write-back backend port +
   // env id + policy. The executor drives suspend-on-pause and the write-back gate
   // through this. Absent for host/in-place runs.
   const container = ownedContainer(workspace);
@@ -298,7 +307,7 @@ function commonRunOptions(
         {
           baseBranch: codebaseDefaultBranch,
           createdByPlatform: 'cli',
-          createdByUserId: admission.cliUserId,
+          createdByUserId: cliUserIdOf(admission.cliUser),
         },
         request.host.deps
       )
@@ -308,16 +317,19 @@ function commonRunOptions(
     source: admission.workflowEntry?.source,
     parseWarnings: admission.workflowEntry?.parseWarnings,
     baseBranch: codebaseDefaultBranch,
-    baseOverride: admission.flagBase,
+    baseOverride: launch.base?.branch,
     execContext: workspace.execContext,
     container: containerRunCtx,
     resolveChildIsolation,
     onExecutionClaimed,
+    noWait: request.options.noWait,
+    ...foregroundCaller(request.detachedProcessOwner),
   };
 }
 
 async function resumeRun(
   launch: ForegroundLaunch,
+  lease: OwnedRunLease,
   resumable: WorkflowRun,
   onExecutionClaimed: OnExecutionClaimed,
   prepareExecution: Parameters<IWorkflowEngine['resume']>[0]['prepareExecution']
@@ -333,7 +345,7 @@ async function resumeRun(
       admitted = true;
       return prepareExecution(run);
     });
-  let resumeAdmission: Awaited<ReturnType<IWorkflowEngine['resume']>>;
+  let resumeAdmission: WorkflowResumeAdmission;
   try {
     resumeAdmission = await request.host.engine.resume({
       platform: launch.adapter,
@@ -342,16 +354,14 @@ async function resumeRun(
       legacyWorkflow: admission.workflow,
       userMessage: request.userMessage,
       run: resumable,
-      cursor: request.options.continuationCursor,
+      cursor: leasedResumeCursor(request.options.continuationCursor, lease.ownerLease()),
       options: prepareAdmitted ? undefined : commonRunOptions(launch, onExecutionClaimed),
       ...(prepareAdmitted ? { prepareExecution: prepareAdmitted } : {}),
     });
   } catch (error) {
-    // The run is intact; only its resource is busy, so say that and nothing else.
-    if (error instanceof WorkflowResourceBusyError)
-      throw new Error(`Cannot resume workflow '${workflowName}' now: ${error.message}`, {
-        cause: error,
-      });
+    // A refusal leaves the run unchanged, so it is no load or preparation failure.
+    const refusal = resumeRefusalOf(error);
+    if (refusal) throw cliResumeRefusalError(refusal, error, workflowName);
     const err = error as Error;
     if (admitted) {
       getLog().error(
@@ -369,7 +379,6 @@ async function resumeRun(
       { cause: err }
     );
   }
-  if (!resumeAdmission.accepted) throw nothingToResumeError(launch, resumable);
   request.notifyResumeAccepted?.(resumeAdmission.runId);
   return resumeAdmission.settled;
 }
@@ -390,34 +399,6 @@ function preparationFailedError(workflowName: string, runId: string, err: Error)
     `Workflow '${workflowName}' failed while preparing its resumed run — ${err.message}\n` +
       `The run is marked failed; resume it with: archon workflow resume ${runId}`,
     { cause: err }
-  );
-}
-
-function nothingToResumeError(launch: ForegroundLaunch, resumable: WorkflowRun): Error {
-  const { workflowName } = launch.request;
-  // `--branch` is only runnable when the prior run used worktree isolation:
-  // folder projects reject worktree options outright, and an in-place repo run
-  // cannot be relaunched onto the branch its own checkout holds. A stale-running
-  // orphan cannot be superseded until it is released, so name that step first.
-  const worktreeBranch = launch.isFolderCodebase ? undefined : launch.resumeBranch;
-  const unblock = isTerminalRunStatus(resumable.status)
-    ? ''
-    : `The run is still marked ${resumable.status}; release it before relaunching:\n` +
-      `  archon workflow abandon ${resumable.id}\n`;
-  const relaunch = [
-    'archon workflow run',
-    workflowName,
-    ...(worktreeBranch ? ['--branch', worktreeBranch] : []),
-    '--supersedes',
-    resumable.id,
-  ].join(' ');
-  return new Error(
-    `Cannot resume: the prior run for '${workflowName}' has no completed nodes and no interactive-loop state.\n` +
-      unblock +
-      (worktreeBranch
-        ? 'Nothing can be skipped, so relaunch on the same branch instead:\n'
-        : 'Nothing can be skipped, so start a fresh run instead:\n') +
-      `  ${relaunch}`
   );
 }
 
@@ -447,8 +428,12 @@ function submitRun(
       ? { adoptedFromRunId: declaration.runId, continuationMode: declaration.stamp.mode }
       : {}),
     ...(preCreatedRun ? { preCreatedRun } : {}),
-    ...(workspace.cutFromCommit !== undefined ? { cutFromCommit: workspace.cutFromCommit } : {}),
+    ...(request.options.item === undefined ? {} : { item: request.options.item }),
+    cutFromCommit: workspace.cut.cutFromCommit,
+    resolvedBaseBranch: workspace.cut.resolvedBaseBranch,
     ownedWorktree: workspace.ownedWorktree,
+    // A container's env id names a container, not a worktree at `workingCwd`.
+    ...(workspace.container ? {} : { worktreeEnvId: workspace.isolationEnvId }),
   };
   lease.executionSubmitted = true;
   return request.host.engine.submit({
@@ -459,7 +444,7 @@ function submitRun(
     userMessage: request.userMessage,
     origin: {
       ...(conversation ? { conversationId: conversation.id } : {}),
-      userId: admission.cliUserId,
+      userId: cliUserIdOf(admission.cliUser),
     },
     options: opts,
   });

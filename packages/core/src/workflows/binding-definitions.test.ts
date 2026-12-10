@@ -1,0 +1,219 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { trackTempRoots } from '@archon/paths/test-utils';
+import { providerRegistry } from '@archon/providers';
+import { disposeWorkflowSource } from '@archon/workflows/run-source';
+import type { ResourceStartBindingIntent } from '@archon/workflows/schemas/resource-start';
+import type { Codebase } from '../schemas/codebase';
+import { captureBindingDefinitions } from './binding-definitions';
+import { DefinitionSourceError } from './definition-source';
+import type { WorkflowHost } from './host-store';
+
+const track = trackTempRoots();
+
+function git(cwd: string, ...args: string[]): void {
+  const result = Bun.spawnSync(['git', '-C', cwd, ...args]);
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+}
+
+/**
+ * A remote that serves only the run-as user's token, standing in for a private GitHub
+ * repository: its upload-pack, which serves every remote read (ls-remote and fetch),
+ * records the GH_TOKEN each read ran with and refuses any other. git strips
+ * GIT_CONFIG_PARAMETERS from a local upload-pack's env, so the helper is not visible here;
+ * the real-git proof that the run-as user's env makes git present the token over HTTPS is
+ * in github-token-policy.test.ts.
+ */
+function privateProject(): { checkout: string; reads: () => string[] } {
+  const root = track(realpathSync(mkdtempSync(join(tmpdir(), 'archon-binding-fetch-'))));
+  const remote = join(root, 'remote.git');
+  git(root, 'init', '-q', '--bare', '--initial-branch=dev', remote);
+  const checkout = join(root, 'checkout');
+  git(root, 'clone', '-q', remote, checkout);
+  mkdirSync(join(checkout, '.archon', 'workflows'), { recursive: true });
+  writeFileSync(join(checkout, '.archon', 'workflows', 'stage.yaml'), 'name: stage\n');
+  git(checkout, 'add', '-A');
+  git(checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'base');
+  git(checkout, 'push', '-q', 'origin', 'dev');
+  const record = join(root, 'remote-reads');
+  writeFileSync(record, '');
+  // git runs uploadpack through sh, which strips the backslashes from a Windows path;
+  // Git for Windows' sh accepts D:/... instead.
+  const shPath = (path: string): string => path.replaceAll('\\', '/');
+  const uploadPack = join(root, 'upload-pack');
+  writeFileSync(
+    uploadPack,
+    `#!/bin/sh\nprintf 'token=%s\\n' "$GH_TOKEN" >> '${shPath(record)}'\n` +
+      `[ "$GH_TOKEN" = ghu_runas ] || { echo 'repository not found' >&2; exit 1; }\n` +
+      'exec git-upload-pack "$@"\n'
+  );
+  chmodSync(uploadPack, 0o755);
+  git(checkout, 'config', 'remote.origin.uploadpack', shPath(uploadPack));
+  return { checkout, reads: () => readFileSync(record, 'utf8').split('\n').filter(Boolean) };
+}
+
+describe('a binding start fired from a scrubbed node', () => {
+  const saved = {
+    GH_TOKEN: process.env.GH_TOKEN,
+    GIT_CONFIG_PARAMETERS: process.env.GIT_CONFIG_PARAMETERS,
+  };
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const host = {
+    deps: {
+      isPerUserGitHubEnabled: () => true,
+      getUserGithubToken: async (userId: string) =>
+        userId === 'connected' ? 'ghu_runas' : undefined,
+      // The item records its own landing branch.
+      store: { getCodebase: async () => null, getItemLanding: async () => ({ branch: 'dev' }) },
+      loadConfig: async () => ({
+        assistant: 'claude' as const,
+        assistants: { claude: {}, codex: {} },
+        commands: {},
+      }),
+      providers: providerRegistry,
+    },
+  } as unknown as WorkflowHost;
+
+  const item = { id: 'item-1', projectKey: 'project', key: 'issue-1' };
+
+  // No configured default branch: the base is detected from the remote, a read of its own.
+  const capture = (checkout: string, runAsUserId: string, onItem: typeof item | null = null) =>
+    captureBindingDefinitions(
+      host,
+      {
+        runAsUserId,
+        launch: { cwd: checkout, workflowName: 'stage', isolation: { kind: 'default' } },
+      } as ResourceStartBindingIntent,
+      checkout,
+      {
+        kind: 'repo',
+        name: 'project',
+        default_cwd: checkout,
+        default_branch: null,
+        repository_url: null,
+      } as Codebase,
+      onItem
+    ).then(captured => captured.source);
+
+  const scrubCaller = (): void => {
+    // The node's own run is scrubbed: no token, every git credential helper reset.
+    process.env.GH_TOKEN = '';
+    process.env.GIT_CONFIG_PARAMETERS = "'credential.helper='";
+  };
+
+  test("reads the remote with the run-as user's token, leaving the caller scrubbed", async () => {
+    for (const onItem of [null, item]) {
+      const { checkout, reads } = privateProject();
+      scrubCaller();
+
+      const source = await capture(checkout, 'connected', onItem);
+      await disposeWorkflowSource({ captureRoot: source.anchor.root });
+
+      // Default-branch detection, or the item's landing check, and then the fetch.
+      expect(reads()).toEqual(['token=ghu_runas', 'token=ghu_runas']);
+      expect(process.env.GH_TOKEN).toBe('');
+      expect(process.env.GIT_CONFIG_PARAMETERS).toBe("'credential.helper='");
+    }
+  }, 30_000);
+
+  test("refuses when the run-as user has no token, reading with the scrub, not the caller's token", async () => {
+    const { checkout, reads } = privateProject();
+    // A caller that does hold a login, such as a host terminal.
+    process.env.GH_TOKEN = 'ghu_runas';
+
+    const error = await capture(checkout, 'unconnected').catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(DefinitionSourceError);
+    expect(reads()).toEqual(['token=']);
+  }, 30_000);
+});
+
+describe('a binding start whose workflow pins itself in place on the base', () => {
+  const host = {
+    deps: {
+      store: { getCodebase: async () => null },
+      loadConfig: async () => ({
+        assistant: 'claude' as const,
+        assistants: { claude: {}, codex: {} },
+        commands: {},
+      }),
+      providers: providerRegistry,
+    },
+  } as unknown as WorkflowHost;
+  const stage = (description: string, pinned: boolean) =>
+    `name: stage\ndescription: ${description}\n${pinned ? 'worktree:\n  enabled: false\n' : ''}nodes:\n  - id: one\n    bash: echo one\n`;
+
+  /** A checkout whose committed `stage` the base has since replaced, unpulled. */
+  function project(checkoutPinned: boolean): string {
+    const root = track(realpathSync(mkdtempSync(join(tmpdir(), 'archon-binding-pinned-'))));
+    const remote = join(root, 'remote.git');
+    git(root, 'init', '-q', '--bare', '--initial-branch=dev', remote);
+    const commit = (clone: string, description: string, pinned: boolean): void => {
+      mkdirSync(join(clone, '.archon', 'workflows'), { recursive: true });
+      writeFileSync(join(clone, '.archon', 'workflows', 'stage.yaml'), stage(description, pinned));
+      git(clone, 'add', '-A');
+      git(clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', description);
+      git(clone, 'push', '-q', 'origin', 'dev');
+    };
+    const checkout = join(root, 'checkout');
+    git(root, 'clone', '-q', remote, checkout);
+    commit(checkout, 'checkout', checkoutPinned);
+    const other = join(root, 'other');
+    git(root, 'clone', '-q', remote, other);
+    commit(other, 'landed', true);
+    return checkout;
+  }
+
+  const capture = (checkout: string) =>
+    captureBindingDefinitions(
+      host,
+      {
+        runAsUserId: 'user',
+        launch: { cwd: checkout, workflowName: 'stage', isolation: { kind: 'default' } },
+      } as ResourceStartBindingIntent,
+      checkout,
+      {
+        kind: 'repo',
+        name: 'project',
+        default_cwd: checkout,
+        default_branch: 'dev',
+        repository_url: null,
+      } as Codebase,
+      null
+    );
+
+  test("reads the checkout as it is, as the binding's check does", async () => {
+    const checkout = project(true);
+
+    const { source, discovered } = await capture(checkout);
+    await disposeWorkflowSource({ captureRoot: source.anchor.root });
+
+    expect(source.definitions).toEqual({ from: 'checkout', checkout });
+    const started = discovered.workflows.find(entry => entry.workflow.name === 'stage');
+    expect(started?.workflow.description).toBe('checkout');
+  });
+
+  test("refuses when the checkout's copy would get a worktree", async () => {
+    const checkout = project(false);
+
+    const error = await capture(checkout).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(DefinitionSourceError);
+    expect((error as Error).message).toContain("Workflow 'stage' runs in place on the base branch");
+  });
+});

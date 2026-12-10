@@ -1,13 +1,7 @@
 // @archon-test-isolated
-import {
-  discoverFiles,
-  parseError,
-  parseWorkflow,
-  parseWorkflowYaml,
-  useTempWorkflowRoot,
-} from './test-utils';
+import { discoverFiles, parseError, parseWorkflow, useTempWorkflowRoot } from './test-utils';
 import { clearRegistry, registerProvider } from '@archon/providers';
-import { registerBuiltinProviders, registerCommunityProviders } from '@archon/providers/in-process';
+import { registerBuiltinProviders } from '@archon/providers/in-process';
 import type { ProviderCapabilities, ProviderDefaults } from '@archon/provider-contract';
 import { describe, it, expect } from 'bun:test';
 import { isLoopGroupNode, type DagNode } from '../schemas';
@@ -24,11 +18,11 @@ function withRegistry(register: () => void, run: () => void): void {
   }
 }
 
-/** Register a provider that supports nothing, `sessionResume` included. */
-function registerNoResumeProvider(id: string): void {
+/** Register a provider that supports nothing, `sessionResume` included unless asked. */
+function registerNoResumeProvider(id: string, sessionResume = false): void {
   const capabilities: ProviderCapabilities = {
     backgroundWork: 'unobserved',
-    sessionResume: false,
+    sessionResume,
     mcp: false,
     hooks: false,
     skills: false,
@@ -63,6 +57,13 @@ function registerNoResumeProvider(id: string): void {
       },
     }),
   });
+}
+
+const RESUME_NO_FORK = 'resume-no-fork';
+
+/** Register a provider that resumes a session but cannot fork one. */
+function registerResumeNoForkProvider(): void {
+  registerNoResumeProvider(RESUME_NO_FORK, true);
 }
 
 describe('addressable session resume', () => {
@@ -202,17 +203,9 @@ nodes:
     expect(parseAddressable(workflow('bash: echo ready')).error?.error).toContain(
       'not a session-producing'
     );
-    expect(
-      parseAddressable(
-        workflow('prompt: implement\n    provider: claude').replace(
-          'prompt: correct',
-          'prompt: correct\n          provider: codex'
-        )
-      ).error?.error
-    ).toContain("consumer uses 'codex'");
   });
 
-  it('proves nested ancestry at each enclosing group entry with provider defaults', () => {
+  it('proves nested ancestry at each enclosing group entry', () => {
     const yaml = `
 name: nested-owner
 description: nested owner
@@ -248,9 +241,6 @@ nodes:
     expect(
       parseAddressable(yaml.replace('depends_on: [source]', 'depends_on: []')).error?.error
     ).toContain('upstream dependency');
-    expect(
-      parseAddressable(yaml.replace('id: outer', 'id: outer\n    provider: codex')).error?.error
-    ).toContain("consumer uses 'codex'");
   });
 
   it('accepts an upstream same-body source and rejects other same-body and cross-body shapes', () => {
@@ -302,7 +292,8 @@ ${siblingGroup}`);
     ).toContain("'context.resume' is only supported on command and prompt nodes");
   });
 
-  it('rejects statically mismatched and fork-incapable providers', () => {
+  it('leaves provider pairing to validate and run start, which see resolved providers', () => {
+    // A declared mismatch loads: a tier or alias may still resolve both nodes alike.
     const mismatch = parseAddressable(`
 name: mismatch
 description: mismatch
@@ -316,14 +307,13 @@ nodes:
     depends_on: [source]
     context: { resume: source }
 `);
-    expect(mismatch.error?.error).toContain("source 'source' uses provider 'claude'");
-    expect(mismatch.error?.error).toContain("consumer uses 'codex'");
+    expect(mismatch.error).toBeNull();
 
-    withRegistry(registerCommunityProviders, () => {
+    withRegistry(registerResumeNoForkProvider, () => {
       const incapable = parseAddressable(`
 name: incapable
 description: incapable
-provider: copilot
+provider: resume-no-fork
 nodes:
   - id: source
     prompt: source
@@ -332,7 +322,7 @@ nodes:
     depends_on: [source]
     context: { resume: source }
 `);
-      expect(incapable.error?.error).toContain("provider 'copilot' does not support sessionFork");
+      expect(incapable.error).toBeNull();
     });
   });
 
@@ -353,59 +343,17 @@ nodes:
 });
 
 describe('persist_session capability gating', () => {
-  it('parses persist_session: true on a node', () => {
-    const { workflow } = parseWorkflowYaml(
-      `name: t\ndescription: t\nprovider: claude\nnodes:\n  - id: planner\n    prompt: p\n    persist_session: true\n`
-    );
-    const node = workflow.nodes[0];
-    expect('persist_session' in node ? node.persist_session : undefined).toBe(true);
-  });
-
-  it('does NOT capability-check non-AI nodes when persist_sessions is workflow-level', () => {
-    // Regression for CodeRabbit #7: workflow-level persist_sessions: true with a bash
-    // node would falsely trigger the capability check on a provider that can't even
-    // be invoked from a bash node. Bash/script/approval/cancel/loop and context:'fresh'
-    // nodes must skip the capability gate.
-    withRegistry(
-      () => registerNoResumeProvider('no-resume-skip-test'),
-      () => {
-        // Workflow opts in at root; the only node is bash. Should LOAD CLEAN because
-        // bash never invokes a provider session.
-        parseWorkflowYaml(
-          `name: t\ndescription: t\nprovider: no-resume-skip-test\npersist_sessions: true\nnodes:\n  - id: build\n    bash: 'echo hello'\n`
-        );
-      }
-    );
-  });
-
-  it('warns, and still loads, when the provider cannot fork the persisted session', () => {
-    withRegistry(registerCommunityProviders, () => {
-      const copilot = parseWorkflow(
-        `name: t\ndescription: t\nprovider: copilot\npersist_sessions: true\nnodes:\n  - id: planner\n    prompt: p\n`,
-        't.yaml'
-      );
-      expect(copilot.error).toBeNull();
-      expect(copilot.warnings?.filter(w => w.includes('cannot fork a session'))).toEqual([
-        expect.stringContaining("Node 'planner'"),
-      ]);
-    });
-
-    const claude = parseWorkflow(
-      `name: t\ndescription: t\nprovider: claude\npersist_sessions: true\nnodes:\n  - id: planner\n    prompt: p\n`,
-      't.yaml'
-    );
-    expect(claude.warnings?.some(w => w.includes('cannot fork a session'))).toBe(false);
-  });
-
-  it('rejects persist_session: true on a provider without sessionResume', () => {
+  it('loads on a provider without sessionResume; the run and validate judge the resolved provider', () => {
     withRegistry(
       () => registerNoResumeProvider('no-resume-test'),
       () => {
-        const error = parseError(
-          `name: t\ndescription: t\nprovider: no-resume-test\nnodes:\n  - id: planner\n    prompt: p\n    persist_session: true\n`
-        );
-        expect(error).toContain('persist_session');
-        expect(error).toContain('sessionResume');
+        for (const session of ['persist_session: true', 'context: same']) {
+          const result = parseWorkflow(
+            `name: t\ndescription: t\nprovider: no-resume-test\nnodes:\n  - id: planner\n    prompt: p\n    ${session}\n`,
+            't.yaml'
+          );
+          expect(result.error).toBeNull();
+        }
       }
     );
   });
@@ -449,5 +397,169 @@ describe('persist_session capability gating', () => {
       // The top-level AI node still receives it — only the body is excluded.
       expect(nodes.find(n => n.id === 'after')?.persist_session).toBe(true);
     });
+  });
+});
+
+describe('a named session source that arrives through an include', () => {
+  const root = useTempWorkflowRoot();
+  const LOOP_BLOCK = `name: build-loop
+description: a build that returns its loop
+nodes:
+  - id: work
+    loop:
+      prompt: Build
+      until: DONE
+      max_iterations: 3
+`;
+  // `returns:` names the command, so the trailing script is not what a caller resumes.
+  const COMMAND_BLOCK = `name: build-command
+description: a build that returns its prompt node
+returns: work
+nodes:
+  - id: work
+    prompt: Build
+  - id: record
+    bash: echo recorded
+    depends_on: [work]
+`;
+  const SCRIPT_BLOCK = `name: build-script
+description: a build whose last node is a script
+nodes:
+  - id: work
+    prompt: Build
+  - id: record
+    bash: echo recorded
+    depends_on: [work]
+`;
+  const parent = (build: string, groupDependsOn = 'build'): string => `name: parent
+description: one owner corrects what the included build made
+nodes:
+${build}
+  - id: other
+    bash: echo other
+  - id: corrections
+    depends_on: [${groupDependsOn}]
+    loop_group:
+      until_bash: exit 0
+      max_iterations: 2
+      nodes:
+        - id: owner
+          prompt: Correct
+          context: { resume: build }
+`;
+  const include = (target: string): string => `  - id: build\n    include: ${target}`;
+
+  async function load(files: Record<string, string>) {
+    const result = await discoverFiles(root(), files);
+    const loaded = result.workflows.find(entry => entry.workflow.name === 'parent')?.workflow;
+    const group = (loaded?.nodes as DagNode[] | undefined)?.find(n => n.id === 'corrections');
+    return {
+      owner: group && isLoopGroupNode(group) ? (group.loop_group.nodes[0] as DagNode) : undefined,
+      error: result.errors.map(e => e.error).join('\n'),
+    };
+  }
+
+  it('resumes the loop an included workflow returns', async () => {
+    const { owner, error } = await load({
+      'block.yaml': LOOP_BLOCK,
+      'parent.yaml': parent(include('build-loop')),
+    });
+    expect(error).toBe('');
+    expect(owner?.context).toEqual({ resume: 'build__work' });
+  });
+
+  it('resumes the declared returns node of an included workflow', async () => {
+    const { owner, error } = await load({
+      'block.yaml': COMMAND_BLOCK,
+      'parent.yaml': parent(include('build-command')),
+    });
+    expect(error).toBe('');
+    expect(owner?.context).toEqual({ resume: 'build__work' });
+  });
+
+  it('resumes through a nested include', async () => {
+    const { owner, error } = await load({
+      'block.yaml': LOOP_BLOCK,
+      'middle.yaml': `name: middle\ndescription: wraps the build\nnodes:\n  - id: inner\n    include: build-loop\n`,
+      'parent.yaml': parent(include('middle')),
+    });
+    expect(error).toBe('');
+    expect(owner?.context).toEqual({ resume: 'build__inner__work' });
+  });
+
+  it('refuses an include whose returned node produces no session, naming both', async () => {
+    const { error } = await load({
+      'block.yaml': SCRIPT_BLOCK,
+      'parent.yaml': parent(include('build-script')),
+    });
+    expect(error).toContain(
+      "Node 'owner' context.resume source 'build' (include returns 'build__record') is not a session-producing command, prompt, or loop node"
+    );
+  });
+
+  it('refuses an include that fans out, which has no single session', async () => {
+    const { error } = await load({
+      'block.yaml': LOOP_BLOCK,
+      'parent.yaml': parent(
+        `  - id: list\n    bash: echo "[]"\n  - id: build\n    include: build-loop\n    depends_on: [list]\n    fan_out: { items: $list.output, as: item }`
+      ),
+    });
+    expect(error).toContain(
+      "context.resume source 'build' is not a session-producing command, prompt, or loop node"
+    );
+  });
+
+  it('refuses an include the group does not depend on', async () => {
+    const { error } = await load({
+      'block.yaml': LOOP_BLOCK,
+      'parent.yaml': parent(include('build-loop'), 'other'),
+    });
+    expect(error).toContain(
+      "context.resume source 'build' is not an upstream dependency of the loop_group"
+    );
+  });
+});
+
+describe('context: same', () => {
+  const loopWith = (body: string): string =>
+    `name: t\ndescription: t\nprovider: claude\nnodes:\n  - id: group\n    loop_group:\n      until: DONE\n      max_iterations: 2\n      nodes:\n${body}`;
+
+  it('loads on a prompt node inside a loop_group body and at top level', () => {
+    const looped = parseWorkflow(
+      loopWith('        - id: build\n          prompt: p\n          context: same\n'),
+      't.yaml'
+    );
+    expect(looped.error).toBeNull();
+    const top = parseWorkflow(
+      `name: t\ndescription: t\nprovider: claude\nnodes:\n  - id: build\n    prompt: p\n    context: same\n`,
+      't.yaml'
+    );
+    expect(top.error).toBeNull();
+  });
+
+  it('is refused on a node that takes no agent turn', () => {
+    const error = parseError(
+      `name: t\ndescription: t\nnodes:\n  - id: build\n    bash: echo hi\n    context: same\n`
+    );
+    expect(error).toContain("'context: same' is only supported on command and prompt nodes");
+  });
+
+  it('is refused next to persist_session, which keys continuity on another scope', () => {
+    const error = parseError(
+      `name: t\ndescription: t\nprovider: claude\nnodes:\n  - id: build\n    prompt: p\n    context: same\n    persist_session: true\n`
+    );
+    expect(error).toContain("'context: same' and 'persist_session' are mutually exclusive");
+  });
+
+  const root = useTempWorkflowRoot();
+
+  it('does not take a workflow-level persist_sessions default', async () => {
+    const result = await discoverFiles(root(), {
+      'same.yaml': `name: same-collapse\ndescription: t\nprovider: claude\npersist_sessions: true\nnodes:\n  - id: build\n    prompt: p\n    context: same\n  - id: other\n    prompt: p\n`,
+    });
+    expect(result.errors).toEqual([]);
+    const byId = new Map((result.workflows[0].workflow.nodes as DagNode[]).map(n => [n.id, n]));
+    expect(byId.get('build')?.persist_session).toBeUndefined();
+    expect(byId.get('other')?.persist_session).toBe(true);
   });
 });

@@ -1,6 +1,6 @@
 /**
  * The run state a DAG pass starts from: outputs of nodes a prior pass completed, the
- * cross-run session persistence scope, and the provider sessions named resumes read.
+ * cross-run session scopes (the launching thread's and the item's), and the provider sessions named resumes fork.
  */
 import type { WorkflowDeps } from '../deps';
 import type {
@@ -14,18 +14,21 @@ import {
   definedOutputPaths,
   isLoopGroupNode,
   isNodeContextResume,
+  isNodeContextSame,
   persistScopeKey,
   runMayPersistSessions,
 } from '../schemas';
 import { resolvedBodyNodes } from '../graph-plan';
 import type { PersistedNodeOutput } from '../store';
 import { getLog } from './log';
+import { exportCheckpointKey, exportableSources, exportedSessionKey } from './resume-lineage';
 import type { PersistScope, SequentialSessionCursor } from './run-context';
 
 export interface RestoredRunState {
   nodeOutputs: Map<string, NodeOutput>;
   persistScope: PersistScope | undefined;
-  namedResumeSourceIds: ReadonlySet<string>;
+  itemScope: PersistScope | undefined;
+  forkableSessionNodeIds: ReadonlySet<string>;
   nodeSessionHandles: Map<string, SequentialSessionCursor>;
 }
 
@@ -37,22 +40,25 @@ export function restoreRunState(
   priorNodeSessions: readonly WorkflowRunNodeSession[] | undefined
 ): RestoredRunState {
   const nodeOutputs = priorNodeOutputs(workflow, workflowRun, priorCompletedNodes);
-  const namedResumeSourceIds = collectNamedResumeSources(workflow.nodes);
+  const forkableSessionNodeIds = collectForkableSessionNodes(workflow.nodes);
   const nodeSessionHandles = new Map<string, SequentialSessionCursor>();
   for (const row of priorNodeSessions ?? []) {
     // The completed-output snapshot is the authority for which nodes actually
     // survived the previous pass. Never resurrect a handle without its completion.
-    if (namedResumeSourceIds.has(row.node_id) && nodeOutputs.has(row.node_id)) {
-      nodeSessionHandles.set(row.node_id, {
-        sessionId: row.provider_session_id,
-        provider: row.provider,
-      });
+    if (forkableSessionNodeIds.has(row.node_id) && nodeOutputs.has(row.node_id)) {
+      nodeSessionHandles.set(row.node_id, handleOf(row));
     }
+  }
+  // A group's export belongs to the invocation whose completion published it.
+  for (const [key, checkpointKey] of restorableExports(workflow.nodes, nodeOutputs)) {
+    const row = priorNodeSessions?.find(candidate => candidate.node_id === checkpointKey);
+    if (row !== undefined) nodeSessionHandles.set(key, handleOf(row));
   }
   return {
     nodeOutputs,
     persistScope: openPersistScope(store, workflow, workflowRun),
-    namedResumeSourceIds,
+    itemScope: openItemScope(store, workflow, workflowRun),
+    forkableSessionNodeIds,
     nodeSessionHandles,
   };
 }
@@ -121,26 +127,91 @@ function openPersistScope(
 ): PersistScope | undefined {
   const key = persistScopeKey(workflowRun);
   if (!key || !runMayPersistSessions(workflow)) return undefined;
+  return openScope(store, workflow.name, key);
+}
+
+/**
+ * The run's item scope, which `context: same` nodes continue from across runs. A run
+ * without an item has none: those nodes then continue only between loop rounds. The key
+ * is prefixed so it never equals a thread scope key, which is a bare conversation id.
+ */
+function openItemScope(
+  store: WorkflowDeps['store'],
+  workflow: ResolvedWorkflow,
+  workflowRun: WorkflowRun
+): PersistScope | undefined {
+  if (workflowRun.item_id === null || !runMayContinueItemSessions(workflow.nodes)) return undefined;
+  return openScope(store, workflow.name, `item:${workflowRun.item_id}`);
+}
+
+/** Read a scope's rows once, at run start (#2667). */
+function openScope(store: WorkflowDeps['store'], workflowName: string, key: string): PersistScope {
   const sessionsAtStart = store.listWorkflowNodeSessions({
-    workflow_name: workflow.name,
+    workflow_name: workflowName,
     scope_key: key,
   });
   // A persisted node that never dispatches (skipped by `when:`, or after a failure)
   // never awaits this; a failed read must not become an unhandled rejection there.
   // Nodes that await it still see the rejection.
   sessionsAtStart.catch(() => undefined);
-  return { key, sessionsAtStart };
+  return { key, workflowName, sessionsAtStart };
 }
 
-/** Nodes whose provider session a `context: { resume }` node reads, loop_group bodies included. */
-function collectNamedResumeSources(nodes: readonly DagNode[]): Set<string> {
-  const sources = new Set<string>();
+/**
+ * True when some node, loop_group bodies included, declares `context: same`, or a
+ * composed fan-out could, since its body resolves only when it runs.
+ */
+function runMayContinueItemSessions(nodes: readonly DagNode[]): boolean {
+  return nodes.some(
+    node =>
+      node.kind === 'compose_fan_out' ||
+      isNodeContextSame(node.context) ||
+      (isLoopGroupNode(node) && runMayContinueItemSessions(resolvedBodyNodes(node.loop_group)))
+  );
+}
+
+/**
+ * Nodes whose completed provider session a `context: { resume }` node may fork, loop_group
+ * bodies included: every named source, and every node that itself resumes one, since a
+ * later resumer of the same source continues it (#6470).
+ */
+function collectForkableSessionNodes(nodes: readonly DagNode[]): Set<string> {
+  const forkable = new Set<string>();
   const collect = (level: readonly DagNode[]): void => {
     for (const node of level) {
-      if (isNodeContextResume(node.context)) sources.add(node.context.resume);
+      if (isNodeContextResume(node.context)) {
+        forkable.add(node.context.resume);
+        forkable.add(node.id);
+      }
       if (isLoopGroupNode(node)) collect(resolvedBodyNodes(node.loop_group));
     }
   };
   collect(nodes);
-  return sources;
+  return forkable;
+}
+
+/**
+ * Each export a completed top-level group's restored invocation may have published: its
+ * handle key, and the checkpoint row that invocation would have written.
+ */
+function restorableExports(
+  nodes: readonly DagNode[],
+  nodeOutputs: ReadonlyMap<string, NodeOutput>
+): Map<string, string> {
+  const exports = new Map<string, string>();
+  for (const node of nodes) {
+    const invocationId = nodeOutputs.get(node.id)?.execution?.invocation.id;
+    if (!isLoopGroupNode(node) || invocationId === undefined) continue;
+    for (const sourceId of exportableSources(node)) {
+      exports.set(
+        exportedSessionKey(node.id, sourceId),
+        exportCheckpointKey(node.id, sourceId, invocationId)
+      );
+    }
+  }
+  return exports;
+}
+
+function handleOf(row: WorkflowRunNodeSession): SequentialSessionCursor {
+  return { sessionId: row.provider_session_id, provider: row.provider };
 }

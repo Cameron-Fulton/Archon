@@ -16,6 +16,13 @@ export const operatorHelp: HelpGroup = {
     },
     {
       command: 'project',
+      subcommand: 'add',
+      spec: 'project add [path]',
+      description:
+        'Register a project (this checkout, or path) before its first run; --folder for a non-git directory',
+    },
+    {
+      command: 'project',
       subcommand: 'config',
       spec: 'project config <id|name>',
       description: "Show a project's merged config with secrets removed (env key names only)",
@@ -24,6 +31,91 @@ export const operatorHelp: HelpGroup = {
       command: 'trigger',
       spec: 'trigger <fire|drain|list|inspect|withdraw|recover-preparation|schedule>',
       description: 'Start configured workflows and inspect durable resource admission',
+    },
+    {
+      command: 'hold',
+      spec: 'hold <set|allow|lift|list>',
+      description:
+        'Hold new runs on the install, a --project or an --item, allow one through a broader\nhold, or lift either and start what it kept; running runs continue',
+      scopedFlags: [
+        {
+          spec: '--project <id|name|key>',
+          description: 'The registered project to hold, allow or lift',
+        },
+        {
+          spec: '--item <key>',
+          description:
+            "The item (and the items part_of it) to hold, allow or lift, in --project or the working\ndirectory's project",
+        },
+        { spec: '--reason <text>', description: "Why, recorded with a 'set' or 'allow'" },
+      ],
+    },
+    {
+      command: 'pack',
+      subcommand: 'graph',
+      spec: 'pack graph <pack>',
+      description:
+        "Show a pack's stages, their outcomes and the run-ended arrows between them,\neach active in this install or declared and inactive (--json for the read)",
+      scopedFlags: [
+        {
+          spec: '--workflow-source <dir>',
+          description: "Where the pack's workflows are found when it is not in the checkout",
+        },
+      ],
+    },
+    {
+      command: 'pack',
+      subcommand: 'bindings',
+      spec: 'pack bindings <pack>',
+      description:
+        "Write a pack's recommended trigger bindings as files for one repository;\nwith --apply, also register its run-ended and asks-settled set. Needs --repo; prints each default it uses",
+      scopedFlags: [
+        { spec: '--repo <host>/<owner>/<name>', description: 'The repository the bindings act on' },
+        {
+          spec: '--host <host-id>',
+          description:
+            "The execution host that runs the starts (default: this machine's host name)",
+        },
+        {
+          spec: '--run-as <user-id>',
+          description: 'The Archon user the runs act as (default: yours, as trigger whoami prints)',
+        },
+        {
+          spec: '--out <dir>',
+          description:
+            'Where the binding files are written (default: ~/.archon/bindings/<owner>/<name>)',
+        },
+        {
+          spec: '--cwd <checkout>',
+          description:
+            'The checkout the runs launch in and the pack is read from (default: the checkout of --repo you are in)',
+        },
+        {
+          spec: '--config <file>',
+          description:
+            "Default run config for the bindings' starts (model aliases); an item keeps its own",
+        },
+        {
+          spec: '--workflow-source <dir>',
+          description: "Where the pack's workflows are found when it is not in the checkout",
+        },
+        { spec: '--only <id,...>', description: 'Write only these bindings' },
+        {
+          spec: '--labellers <login,...>',
+          description: 'Only these forge logins start the label bindings written',
+        },
+        {
+          spec: '--apply',
+          description:
+            "Make ARCHON_HOME/triggers hold exactly the pack's run-ended and asks-settled files for --repo: add, replace and remove its own files; a hand-written file is never removed",
+        },
+        { spec: '--dry-run', description: 'With --apply: print the plan and write nothing' },
+        {
+          spec: '--force',
+          description:
+            'Replace binding files that already exist; with --apply, also hand-written trigger files at the paths the pack writes',
+        },
+      ],
     },
     { command: 'chat', spec: 'chat <message>', description: 'Send a message to the orchestrator' },
     {
@@ -67,7 +159,7 @@ export const operatorHelp: HelpGroup = {
     {
       command: 'trigger',
       subcommand: 'fire',
-      spec: 'trigger fire --config <file> [--delivery-id <key>] [--inputs <file>]',
+      spec: 'trigger fire --binding <file> [--config <file>] [--model <name>=<spec>]... [--delivery-id <key>] [--inputs <file>] [--input <name>=<value>] [--item <key> | --no-item] [--priority]',
       description: 'Record a configured start and drain its execution host',
       scopedFlags: [
         {
@@ -75,6 +167,18 @@ export const operatorHelp: HelpGroup = {
           description: 'Deduplicate this delivery within the configured source',
         },
         { spec: '--inputs <file>', description: 'Read event input values from a JSON object' },
+        {
+          spec: '--input <name>=<value>',
+          description: 'Set one event input as text; repeat per input. Not also in --inputs',
+        },
+        {
+          spec: '--config <file>',
+          description: "Run these starts on this run config layer, outranking the item's own",
+        },
+        {
+          spec: '--model <name>=<spec>',
+          description: 'Rebind a tier or an @alias for these starts; repeatable',
+        },
       ],
     },
     {
@@ -82,6 +186,31 @@ export const operatorHelp: HelpGroup = {
       subcommand: 'drain',
       spec: 'trigger drain --host <host-id>',
       description: 'Prepare persisted bindings and admit eligible queued work',
+    },
+    {
+      command: 'trigger',
+      subcommand: 'add',
+      spec: 'trigger add <file>',
+      description: 'Place a trigger file in ARCHON_HOME/triggers without exposing a partial copy',
+    },
+    {
+      command: 'trigger',
+      subcommand: 'remove',
+      spec: 'trigger remove <binding-id>',
+      description:
+        'Remove the trigger file with this binding id; work it already started keeps running',
+    },
+    {
+      command: 'trigger',
+      subcommand: 'check',
+      spec: 'trigger check [--require-bindings]',
+      description: 'Check every trigger binding and installed timer against the workflow it starts',
+      scopedFlags: [
+        {
+          spec: '--require-bindings',
+          description: 'Fail when no run-ended, run-failed or asks-settled binding is registered',
+        },
+      ],
     },
     {
       command: 'trigger',
@@ -110,8 +239,8 @@ export const operatorHelp: HelpGroup = {
     {
       command: 'trigger',
       subcommand: 'schedule',
-      spec: 'trigger schedule <install|remove> --config <file>',
-      description: 'Manage the configured native macOS LaunchAgent',
+      spec: 'trigger schedule <install|remove|status> --config <file>',
+      description: "Manage the binding's OS timer (launchd, systemd user timer, Task Scheduler)",
     },
     {
       command: 'trigger',

@@ -5,11 +5,15 @@ import {
   toolCallSchema,
   truncateToolOutput,
   type ProviderStopReason,
+  type ModelCallUsage,
 } from '@archon/provider-contract';
 
 import type { MessageChunk, ResultChunk, TokenUsage } from '../../types';
-import { unknownFailureResult } from '../../shared/failure';
+import { failureResult } from '../../shared/failure';
 import type { PiExtensionTurn } from './extension-error-broker';
+import { failureClassFromMessage } from './failure-class';
+import { tryParseStructuredOutput } from '../../shared/structured-output';
+import { settlesWithin } from '../../shared/settles-within';
 
 let cachedLog: ReturnType<typeof createLogger> | undefined;
 function getLog(): ReturnType<typeof createLogger> {
@@ -189,7 +193,7 @@ function sumPromptUsage(
   }
   const sum = (pick: (u: Usage) => number): number =>
     calls.reduce((total, u) => total + pick(u), 0);
-  return usageToTokens({
+  const totals = usageToTokens({
     input: sum(u => u.input),
     output: sum(u => u.output),
     cacheRead: sum(u => u.cacheRead),
@@ -203,6 +207,30 @@ function sumPromptUsage(
       total: sum(u => u.cost.total),
     },
   });
+  // Each request's counters come from usageToTokens, the one owner of the gross-input
+  // formula, so the requests of a turn without side calls sum to its totals.
+  totals.calls = assistants
+    .filter(message => !isZero(message.usage))
+    .map((message): ModelCallUsage => {
+      const { input, output, cacheRead, cacheWrite } = usageToTokens(message.usage);
+      return {
+        input,
+        output,
+        ...(cacheRead !== undefined ? { cacheRead } : {}),
+        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+        ...(message.provider ? { provider: message.provider } : {}),
+        // The served model, as resolvedModel reports it; `model` is what was requested,
+        // possibly an alias, and pricing by it would price the wrong model.
+        ...(typeof message.responseModel === 'string' && message.responseModel.length > 0
+          ? { model: message.responseModel }
+          : {}),
+        ...(message.responseId ? { responseId: message.responseId } : {}),
+      };
+    });
+  // Compaction usage may itself combine several requests, and does not reliably
+  // identify their models. It remains in totals, never masquerades as one call.
+  if (sideCalls.length > 0) totals.callsPartial = true;
+  return totals;
 }
 
 /** Pi's stop reason in ACP's names; `undefined` for one ACP has no name for. */
@@ -240,7 +268,8 @@ export function buildResultChunk(
     // rather than a silent success so orchestrators don't treat a broken
     // session as a clean completion.
     getLog().warn('pi.event-bridge.result_missing_assistant_message');
-    return unknownFailureResult(
+    return failureResult(
+      'unknown',
       'missing_assistant_message',
       'Pi ended the turn without an assistant message'
     );
@@ -250,10 +279,9 @@ export function buildResultChunk(
   const isError = last.stopReason === 'error' || last.stopReason === 'aborted';
 
   // Built by assignment on a typed value so a misspelled key fails to compile.
-  // Unclassified: Pi folds a setup `ModelsError` into this message's text, so its
-  // `code` never reaches Archon.
+  // The subtype stays Pi's stop reason; the class is the typed channel.
   const chunk: ResultChunk = isError
-    ? unknownFailureResult(last.stopReason, last.errorMessage)
+    ? failureResult(failureClassFromMessage(last.errorMessage), last.stopReason, last.errorMessage)
     : { type: 'result' };
   if (tokens) chunk.tokens = tokens;
   if (tokens?.cost !== undefined) chunk.cost = tokens.cost;
@@ -272,12 +300,6 @@ export function buildResultChunk(
   }
   return chunk;
 }
-
-// Structured-output parsing is shared across providers. Import once for local
-// use and re-export so existing callers and tests keep their import path
-// stable; new providers should import from `../../shared/structured-output`.
-import { tryParseStructuredOutput } from '../../shared/structured-output';
-export { tryParseStructuredOutput };
 
 /**
  * Pure mapper from Pi's `AgentSessionEvent` → zero-or-more Archon `MessageChunk`s.
@@ -438,15 +460,25 @@ export interface BridgeNotifier {
 }
 
 /**
+ * How long teardown waits for an interrupted prompt to stop. Pi writes the interrupted
+ * assistant message to the session on `message_end`, before `abort()` resolves, and
+ * `dispose()` disconnects that writer; waiting keeps the reply in the session a later turn
+ * resumes. Bounded because a wedged session never answers `abort()` (#1561).
+ */
+const ABORT_SETTLE_MS = 2_000;
+
+/**
  * Bridge a Pi `AgentSession` into Archon's `AsyncGenerator<MessageChunk>` contract.
  *
  * Behavior:
  *  - subscribe before calling prompt, unsubscribe in finally
- *  - yield mapped events in order
+ *  - yield the session id first, then mapped events in order
  *  - complete on successful `session.prompt()` resolution
  *  - throw on `session.prompt()` rejection, listener errors, or attributed extension errors
- *  - forward `abortSignal` to `session.abort()` fire-and-forget, and throw on abort
- *    even when the session never answers it
+ *  - forward `abortSignal` to `session.abort()`, and throw on abort even when the
+ *    session never answers it
+ *  - before disposing, give an interrupted prompt up to `ABORT_SETTLE_MS` to stop, so Pi
+ *    stores the partial reply the caller already saw
  *  - always `dispose()` the session to avoid listener accumulation
  */
 export async function* bridgeSession(
@@ -458,6 +490,11 @@ export async function* bridgeSession(
   extensionTurn?: PiExtensionTurn
 ): AsyncGenerator<MessageChunk> {
   const queue = new AsyncQueue<BridgeQueueItem>();
+  // The session exists before the prompt runs, so it is named first, as the result will name
+  // it. Queued rather than yielded so an aborted caller still gets no chunk.
+  if (session.sessionId) {
+    queue.push({ kind: 'chunk', chunk: { type: 'session', sessionId: session.sessionId } });
+  }
 
   type TextChunk = Extract<MessageChunk, { type: 'agent_message_chunk' | 'agent_thought_chunk' }>;
   let pending: TextChunk | undefined;
@@ -605,8 +642,9 @@ export async function* bridgeSession(
     }
   });
 
+  let aborting: Promise<void> | undefined;
   const onAbort = (): void => {
-    void session.abort().catch((err: unknown) => {
+    aborting ??= session.abort().catch((err: unknown) => {
       // Abort is best-effort — failures are recoverable via the dispose()
       // call in the `finally` below. But log at debug so a regression in
       // Pi's abort path doesn't silently disappear.
@@ -636,24 +674,33 @@ export async function* bridgeSession(
     onAbort();
   });
 
-  const promptPromise =
-    extensionFailed || abortSignal?.aborted
-      ? Promise.resolve()
-      : session.prompt(prompt).then(
-          () => {
-            if (sawAgentEnd) {
-              flushPending();
-              queue.push({
-                kind: 'chunk',
-                chunk: buildResultChunk(promptMessages, promptSideCalls),
-              });
-            }
-            queue.push({ kind: 'done' });
-          },
-          (err: unknown) => {
-            queue.push({ kind: 'error', error: err as Error });
+  let promptRunning = !(extensionFailed || abortSignal?.aborted);
+  if (promptRunning) {
+    void session
+      .prompt(prompt)
+      .then(
+        () => {
+          promptRunning = false;
+          if (sawAgentEnd) {
+            flushPending();
+            queue.push({
+              kind: 'chunk',
+              chunk: buildResultChunk(promptMessages, promptSideCalls),
+            });
           }
-        );
+          queue.push({ kind: 'done' });
+        },
+        (err: unknown) => {
+          promptRunning = false;
+          queue.push({ kind: 'error', error: err as Error });
+        }
+      )
+      // Building the result reads Pi's messages unvalidated, so the settle handler above
+      // can throw. The turn then fails with that error instead of waiting forever.
+      .catch((err: unknown) => {
+        queue.push({ kind: 'error', error: err as Error });
+      });
+  }
 
   const finishResult = (terminal: ResultChunk): ResultChunk => {
     extensionTurn?.throwIfFailed();
@@ -682,6 +729,11 @@ export async function* bridgeSession(
     if (abortSignal) {
       abortSignal.removeEventListener('abort', onAbortSignal);
     }
+    // A caller that stops reading without a signal interrupts the prompt the same way.
+    if (promptRunning) onAbort();
+    if (aborting && !(await settlesWithin(aborting, ABORT_SETTLE_MS))) {
+      getLog().warn({ waitedMs: ABORT_SETTLE_MS }, 'pi.event-bridge.abort_unanswered');
+    }
     try {
       session.dispose();
     } catch (err: unknown) {
@@ -689,20 +741,10 @@ export async function* bridgeSession(
       // debug so SDK regressions surface without polluting normal output.
       getLog().debug({ err }, 'pi.event-bridge.dispose_failed');
     }
-    // Don't await promptPromise. The queue is closed above, and the
-    // .then() handlers attached at construction only push to that
-    // queue — closed pushes are no-ops. There's nothing the caller is waiting
-    // for; whether prompt() resolves in 1ms or never, no observable behavior
-    // changes. Awaiting it is what caused #1561: Pi's session.prompt() can
-    // hang indefinitely after dispose(), keeping generator.return() suspended,
-    // draining Bun's event loop, and exiting with code 0 mid-workflow.
-    //
-    // Attach .catch() defensively so a stray async rejection (the .then()
-    // handlers should preclude this, but belt-and-suspenders) doesn't bubble
-    // up as an unhandled-rejection process exit.
-    promptPromise.catch((err: unknown) => {
-      getLog().debug({ err }, 'pi.event-bridge.prompt_rejected_after_close');
-    });
+    // Don't await the prompt. The queue is closed above, and its handlers only push
+    // to that queue (closed pushes are no-ops), so the caller waits on nothing. Awaiting
+    // it caused #1561: Pi's session.prompt() can hang indefinitely after dispose(),
+    // keeping generator.return() suspended until Bun exits with code 0 mid-workflow.
   }
 }
 

@@ -6,10 +6,7 @@ import { trackTempRoots } from '@archon/paths/test-utils';
 import { runSubprocess } from '@archon/workflows/subprocess';
 import { executionClaim } from '@archon/workflows/store';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
-import {
-  createInMemoryWorkflowStore,
-  createInMemoryWorkflowHostStore,
-} from '../test-support/workflow-store';
+import { createScratchWorkflowStore } from '../test-support/workflow-store';
 import { registerOwnedRunTermination } from './owned-run-termination';
 
 const trackTempRoot = trackTempRoots();
@@ -17,7 +14,7 @@ const posixOnly = process.platform === 'win32' ? test.skip : test;
 const strayPids: number[] = [];
 
 async function runningRun(): Promise<WorkflowRun> {
-  const store = createInMemoryWorkflowStore(createInMemoryWorkflowHostStore());
+  const store = await createScratchWorkflowStore(trackTempRoot);
   const run = await store.createWorkflowRun({ workflow_name: 'signal', user_message: '' });
   const claimed = await store.claimPendingWorkflowRun(run.id);
   if (!claimed) throw new Error('Run was not claimed');
@@ -211,6 +208,73 @@ posixOnly(
     } finally {
       deregister();
       await owner.close();
+    }
+  }
+);
+
+posixOnly(
+  'a disconnected cancel controller releases command settlement instead of stranding the node',
+  async () => {
+    const { startRunLiveOwner, requestRunLiveOwnerStop } = await import(
+      '@archon/core/services/run-live-owner'
+    );
+    const pids = join(trackTempRoot(mkdtempSync(join(tmpdir(), 'archon-released-stop-'))), 'pids');
+    const runId = `released-${crypto.randomUUID()}`;
+    const owner = await startRunLiveOwner(runId, { detachedProcessPid: process.pid });
+    const deregister = registerOwnedRunTermination({
+      store: {
+        getWorkflowRun: async () => null,
+        listWorkflowEvents: async () => [],
+        findChildRuns: async () => [],
+        failWorkflowRun: async () => {
+          throw new Error('Controller owns the terminal write');
+        },
+      },
+      runId,
+      getExecutionClaim: () => null,
+      logModule: 'owned-run-termination.test',
+      liveOwner: owner,
+      detachedProcessOwner: true,
+    });
+    let settled = false;
+    const node = runSubprocess(
+      { kind: 'host' },
+      '/bin/bash',
+      ['-c', `/bin/sleep 30 & echo "$$ $!" > '${pids}'; wait`],
+      { cwd: import.meta.dir, env: {}, retention: { standalone: true }, endTreeOnTimeout: true }
+    ).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+    void node.then(() => {
+      settled = true;
+    });
+    try {
+      await waitUntil(
+        'the node pids',
+        () => existsSync(pids) && readFileSync(pids, 'utf8').trim() !== ''
+      );
+      const [root, job] = readFileSync(pids, 'utf8').trim().split(' ').map(Number);
+      strayPids.push(job);
+      // Commit prepares termination (SIGKILL to the node's own group) but never stops the
+      // owner: that is the controller's step, and here the controller disconnects instead.
+      const lease = await requestRunLiveOwnerStop(runId);
+      try {
+        expect((await lease.commit())?.groups).toEqual([{ pgid: root, leaderReaped: false }]);
+        await waitUntil(
+          'the node group to exit',
+          () => !processExists(root) && !processExists(job)
+        );
+        await new Promise<void>(resolve => setTimeout(resolve, 100));
+        expect(settled).toBe(false);
+      } finally {
+        lease.release();
+      }
+      expect(await node).toMatchObject({ signal: 'SIGKILL' });
+    } finally {
+      deregister();
+      await owner.close();
+      await node;
     }
   }
 );

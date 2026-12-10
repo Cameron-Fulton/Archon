@@ -4,16 +4,24 @@ import {
   RUN_STOP_REASON_METADATA_KEY,
   SOURCE_RELEASE_METADATA_KEY,
   TOOL_CALL_ATTENTION_METADATA_KEY,
-  isScheduledWorkflowResume,
+  pendingScheduledResume,
   pausedUsageLimitWait,
 } from './schemas/workflow-run';
+import { EXECUTION_OWNER_METADATA_KEY } from './schemas/run-metadata';
+import { CONTINUATION_GIVEN_UP_METADATA_KEY } from './schemas/continuation-give-up';
+import { RUN_FAILED_METADATA_KEY } from './schemas/item-role';
+import { OPERATOR_PAUSE_METADATA_KEY } from './schemas/operator-pause';
 import {
   EXECUTION_CLAIM_METADATA_KEY,
+  currentExecutionOwner,
   workflowUnpausedEvent,
   type WorkflowEventInput,
 } from './store';
 
-/** Null patch values clear metadata; each adapter applies its native merge semantics. */
+/**
+ * Null patch values clear metadata; each adapter applies its native merge semantics.
+ * The new claim and this process as its owner land in one update (`currentExecutionOwner`).
+ */
 export function resumeTransition(run: Pick<WorkflowRun, 'id' | 'status' | 'metadata'>): {
   metadataPatch: WorkflowRun['metadata'];
   events: WorkflowEventInput[];
@@ -22,10 +30,14 @@ export function resumeTransition(run: Pick<WorkflowRun, 'id' | 'status' | 'metad
     [TOOL_CALL_ATTENTION_METADATA_KEY]: null,
     error: null,
     [RUN_STOP_REASON_METADATA_KEY]: null,
+    [RUN_FAILED_METADATA_KEY]: null,
     continuation_retry_at: null,
+    [CONTINUATION_GIVEN_UP_METADATA_KEY]: null,
     [CAPACITY_WAIT_METADATA_KEY]: null,
     [SOURCE_RELEASE_METADATA_KEY]: null,
+    [OPERATOR_PAUSE_METADATA_KEY]: null,
     [EXECUTION_CLAIM_METADATA_KEY]: crypto.randomUUID(),
+    [EXECUTION_OWNER_METADATA_KEY]: currentExecutionOwner(),
   };
   const events: WorkflowEventInput[] = [];
   const error =
@@ -39,12 +51,8 @@ export function resumeTransition(run: Pick<WorkflowRun, 'id' | 'status' | 'metad
   if (run.status === 'paused') events.push(workflowUnpausedEvent(run.id));
   // A usage-limit wait ends at admission so its nodes can run again.
   if (pausedUsageLimitWait(run)) metadataPatch.wait = null;
-  const scheduled = run.metadata.scheduled_resume;
-  if (
-    run.status === 'failed' &&
-    isScheduledWorkflowResume(scheduled) &&
-    scheduled.triggeredAt === undefined
-  ) {
+  const scheduled = pendingScheduledResume(run);
+  if (scheduled !== undefined) {
     metadataPatch.scheduled_resume = { ...scheduled, triggeredAt: new Date().toISOString() };
     events.push({
       workflow_run_id: run.id,

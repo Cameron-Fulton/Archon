@@ -1,10 +1,10 @@
 import {
   snapshotConfigSchema,
+  withConfigError,
   type PiExtensionPosture,
-  type ProviderConfigScope,
 } from '@archon/provider-contract';
 import { z } from 'zod';
-import { parseConfigLenient, parseConfigSchema } from '../../shared/run-config';
+import { parseConfigLenient } from '../../shared/run-config';
 import { piModelRefSchema } from './model-ref';
 
 /**
@@ -94,14 +94,11 @@ const processFields = {
    */
   env: z.record(z.string(), z.string()).optional(),
   /**
-   * Maximum number of concurrent Pi `session.prompt()` calls allowed.
-   * When this limit is reached, additional calls queue and wait rather than
-   * fail. Pi/Minimax does not throttle concurrent requests at the SDK layer
-   * (unlike the Claude SDK), so this prevents cascading 429/rate-limit failures
-   * when many parallel workflow nodes invoke Pi simultaneously.
-   *
-   * Set to a positive integer matching your Pi API tier's concurrency limit.
-   * Omit for unlimited (not recommended for production batches).
+   * Install-wide cap on simultaneous Pi provider attempts. Provider admission in
+   * core reads it from `~/.archon/config.yaml` at every attempt and enforces it
+   * across all Archon processes; extra attempts wait for a slot. Pi backends do
+   * not throttle concurrent requests, so large parallel batches without a cap
+   * hit rate limits. Omit for no Pi cap.
    */
   maxConcurrent: z.number().int().positive().optional(),
 };
@@ -109,12 +106,14 @@ export const configSchemas = {
   install: z.strictObject({ ...portableFields, ...processFields }),
   run: z.strictObject({
     ...portableFields,
-    env: z
-      .never({ error: 'Pi extension environment mutates process.env and is process-scoped' })
-      .optional(),
-    maxConcurrent: z
-      .never({ error: 'Pi concurrency is initialized once for the process lifetime' })
-      .optional(),
+    env: withConfigError(
+      'Pi extension environment mutates process.env and is process-scoped; set assistants.pi.env in ~/.archon/config.yaml',
+      error => z.never({ error })
+    ).optional(),
+    maxConcurrent: withConfigError(
+      'Pi concurrency is an install-wide cap that provider admission enforces across processes; set assistants.pi.maxConcurrent in ~/.archon/config.yaml',
+      error => z.never({ error })
+    ).optional(),
   }),
   snapshot: snapshotConfigSchema(portableFields, processFields),
 };
@@ -125,11 +124,4 @@ export type PiProviderDefaults = z.output<typeof configSchemas.install>;
 /** Parse raw assistantConfig into typed Pi defaults, dropping invalid values. */
 export function parsePiConfig(raw: Record<string, unknown>): PiProviderDefaults {
   return parseConfigLenient(configSchemas.install, raw, 'pi');
-}
-
-export function parsePiConfigStrict(
-  raw: Record<string, unknown>,
-  scope: ProviderConfigScope
-): PiProviderDefaults {
-  return parseConfigSchema(configSchemas[scope], raw);
 }

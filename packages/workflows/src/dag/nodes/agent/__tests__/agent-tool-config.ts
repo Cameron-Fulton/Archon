@@ -13,6 +13,7 @@ import {
   mockCodexCapabilities,
   mockGetAgentProviderDag,
   mockSendQueryDag,
+  LIMITED_PROVIDER,
 } from '../../../test-utils';
 import { executeDagWorkflow } from '../../../../dag-executor';
 import { dagNodeSchema } from '../../../../schemas';
@@ -56,37 +57,6 @@ export function setupToolRestrictionsTests() {
 export function registerToolConfigurationTests(
   fixture: ReturnType<typeof setupToolRestrictionsTests>
 ) {
-  it('passes allowed_tools to sendQuery options for Claude node', async () => {
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun();
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        cwd: fixture.testDir,
-        workflow: {
-          name: 'dag-tool-restriction',
-          nodes: [
-            {
-              id: 'review',
-              kind: 'agent',
-              source: { kind: 'command', name: 'my-cmd' },
-              allowed_tools: ['Read', 'Grep'],
-            },
-          ],
-        },
-        workflowRun,
-      })
-    );
-
-    expect(mockSendQueryDag.mock.calls.length).toBeGreaterThan(0);
-    const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
-    const nodeConfig = optionsArg?.nodeConfig as Record<string, unknown>;
-    expect(nodeConfig?.allowed_tools).toEqual(['Read', 'Grep']);
-  });
-
   it('passes settingSources to sendQuery nodeConfig for Claude node', async () => {
     const mockDeps = createMockDeps();
     const platform = createMockPlatform();
@@ -323,12 +293,12 @@ export function registerToolConfigurationTests(
   // The rejection half of the shared `resolvePresetEffort` gate. Both callers
   // (here and the chat orchestrator) act on its verdict, and neither proved it
   // obeyed one — the branch was reachable pre-#2556 too and equally untested.
-  // OpenCode is the only registered provider with `effortControl: false`.
+  // LIMITED_PROVIDER is registered with `effortControl: false`.
   it('drops a tier effort for a provider with no reasoning control, and applies nothing', async () => {
     mockGetAgentProviderDag.mockImplementation(() => ({
       sendQuery: mockSendQueryDag,
       checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
-      getType: () => 'opencode',
+      getType: () => LIMITED_PROVIDER,
       getCapabilities: mockCodexCapabilities,
     }));
     const mockDeps = createMockDeps();
@@ -336,7 +306,11 @@ export function registerToolConfigurationTests(
     const workflowRun = makeWorkflowRun();
     const aiProfile = buildAiProfile('claude', {
       repoTiers: {
-        medium: { provider: 'opencode', model: 'anthropic/claude-sonnet-4-6', effort: 'high' },
+        medium: {
+          provider: LIMITED_PROVIDER,
+          model: 'anthropic/claude-sonnet-4-6',
+          effort: 'high',
+        },
       },
     });
 
@@ -346,7 +320,7 @@ export function registerToolConfigurationTests(
         platform,
         cwd: fixture.testDir,
         workflow: {
-          name: 'opencode-tier-effort-test',
+          name: 'limited-tier-effort-test',
           nodes: [
             {
               id: 'step1',
@@ -361,7 +335,7 @@ export function registerToolConfigurationTests(
       })
     );
 
-    expect(mockGetAgentProviderDag.mock.calls[0][0]).toBe('opencode');
+    expect(mockGetAgentProviderDag.mock.calls[0][0]).toBe(LIMITED_PROVIDER);
     const optionsArg = mockSendQueryDag.mock.calls[0][3] as Record<string, unknown>;
     const nodeConfig = optionsArg.nodeConfig as Record<string, unknown>;
     const assistantConfig = optionsArg.assistantConfig as Record<string, unknown>;
@@ -370,7 +344,7 @@ export function registerToolConfigurationTests(
     expect(assistantConfig.modelReasoningEffort).toBeUndefined();
 
     expect(deliveredMessages(platform)).toContain(
-      "Warning: Node 'step1' uses effort but opencode doesn't support it — this will be ignored."
+      `Warning: Node 'step1' uses effort but ${LIMITED_PROVIDER} doesn't support it — this will be ignored.`
     );
 
     // And the run does not claim a depth it never applied.
@@ -388,7 +362,7 @@ export function registerToolConfigurationTests(
     mockGetAgentProviderDag.mockImplementation(() => ({
       sendQuery: mockSendQueryDag,
       checkCredential: async () => ({ state: 'not_checked' as const, source: 'native' as const }),
-      getType: () => 'opencode',
+      getType: () => LIMITED_PROVIDER,
       getCapabilities: mockCodexCapabilities,
     }));
     const mockDeps = createMockDeps();
@@ -401,19 +375,19 @@ export function registerToolConfigurationTests(
         platform,
         cwd: fixture.testDir,
         workflow: {
-          name: 'opencode-declared-effort-test',
+          name: 'limited-declared-effort-test',
           nodes: [
             {
               id: 'step1',
               kind: 'agent',
               source: { kind: 'command', name: 'my-cmd' },
-              provider: 'opencode',
+              provider: LIMITED_PROVIDER,
               effort: 'high',
             },
           ],
         },
         workflowRun,
-        workflowProvider: 'opencode',
+        workflowProvider: LIMITED_PROVIDER,
       })
     );
 

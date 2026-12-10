@@ -39,8 +39,7 @@ describe('retry usage completeness', () => {
         store,
         node.id,
         { maxRetries: 1, delayMs: 0, onError: 'all' },
-        run,
-        unpriced
+        run
       );
       expect(run).toHaveBeenCalledTimes(2);
       expect(result.costUsd).toBe(0.03);
@@ -48,6 +47,26 @@ describe('retry usage completeness', () => {
       expect(result.state).toBe(last.state);
     }
   );
+
+  it('adds nothing for a negative attempt cost', async () => {
+    const run = mock(
+      async (): Promise<NodeExecutionResult> =>
+        run.mock.calls.length === 1
+          ? { ...unpriced, costPartial: undefined, costUsd: -0.5 }
+          : { state: 'completed', output: 'Done', costUsd: 0.03 }
+    );
+    const result = await runNodeRetryLoop(
+      node,
+      createMockPlatform(),
+      'conv',
+      makeWorkflowRun('retry'),
+      createMockStore(),
+      node.id,
+      { maxRetries: 1, delayMs: 0, onError: 'all' },
+      run
+    );
+    expect(result.costUsd).toBe(0.03);
+  });
 
   it('keeps an unpriced attempt when stopped between retries', async () => {
     const store = createMockStore();
@@ -61,8 +80,7 @@ describe('retry usage completeness', () => {
       store,
       node.id,
       { maxRetries: 1, delayMs: 0, onError: 'all' },
-      run,
-      unpriced
+      run
     );
     expect(run).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({
@@ -88,8 +106,7 @@ describe('retry usage completeness', () => {
       createMockStore(),
       'exec',
       { maxRetries: 1, delayMs: 0, onError: 'all' },
-      run,
-      unpriced
+      run
     );
     expect(run).toHaveBeenCalledTimes(2);
     expect(result.costUsd).toBeUndefined();
@@ -112,14 +129,23 @@ describe('retry usage completeness', () => {
     try {
       const deps = createMockDeps();
       const result = await assertCheckoutUntouched(
+        { cwd: '/unused', deps, logDir: '/unused', artifactsDir: '/unused/artifacts' },
         { ...node, mutates_checkout: false },
-        '/unused',
         [],
-        new Map([['changed', { status: ' M', content: { kind: 'file', value: 'before' } }]]),
-        { ...serializeNodeOutput(execution), costPartial: true },
-        deps,
-        '/unused',
-        undefined
+        {
+          paths: new Map([
+            [
+              'changed',
+              {
+                status: ' M',
+                content: { kind: 'file', value: 'before' },
+                absolute: '/unused/changed',
+              },
+            ],
+          ]),
+          absence: undefined,
+        },
+        { ...serializeNodeOutput(execution), costPartial: true }
       );
       expect(result).toMatchObject({
         state: 'failed',

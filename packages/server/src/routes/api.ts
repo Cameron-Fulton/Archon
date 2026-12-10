@@ -1,28 +1,60 @@
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import { cors } from 'hono/cors';
-import type { CloneOptions, ConversationLockManager } from '@archon/core';
+import { join } from 'node:path';
+import { loadConfig, type CloneOptions, type ConversationLockManager } from '@archon/core';
 import { webPushPayloadSchema } from '@archon/core/schemas/web-push';
-import { createSqlWorkflowOperations } from '@archon/core/workflows/sql-host';
+import {
+  createSqlWorkflowHost,
+  createSqlWorkflowOperations,
+  createWorkflowHostStore,
+} from '@archon/core/workflows/sql-host';
 import { createWorkflowStore } from '@archon/core/workflows/store-adapter';
+import * as codebaseDb from '@archon/core/db/codebases';
+import { listSlotOccupancy } from '@archon/core/db/resource-slots';
+import { attentionQueueSource } from '@archon/core/operations/attention-queue';
+import { changeMergeState, forgePluginsOnce, viewWorkItem } from '@archon/adapters/forge-host';
+import { getArchonHome } from '@archon/paths/archon-paths';
+import {
+  registeredProjectForPath,
+  registeredProjectKeyForPath,
+} from '@archon/core/services/codebase-checkout-resolver';
+import { createDiscoveryCache } from '@archon/core/workflows/discovery-cache';
+import { readPackGraph } from '@archon/core/workflows/pack-graph';
+import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
+import { getTriggersPath, launchProjectKey } from '@archon/core/workflows/run-ended';
+import { providerRegistry } from '@archon/providers';
 import type { WebAdapter } from '../adapters/web';
 import { dagNodeSseEventSchema } from '../adapters/web/workflow-event.schemas';
 import { isApiGateEnabled } from '../auth';
 import type { AttentionRouter } from '../services/attention-router';
+import {
+  createProjectForgeReader,
+  hostForgeAccess,
+  projectCredentialEnv,
+} from '../services/project-forge';
+import type { ItemTracker } from '@archon/adapters/item-tracker/item-tracker';
 import type { WebPushDestination } from '../services/web-push';
 import { createOrchestratorDispatch } from './api-message-dispatch';
-import { requireWebUser, resolveAuthContext } from './api-request-auth';
+import { identifyOptionalWebUser, requireWebUser, resolveAuthContext } from './api-request-auth';
 import { registerArtifactRoutes } from './api.artifacts';
 import { registerAuthRoutes } from './api.auth';
 import { registerCodebaseEnvironmentRoute, registerCodebaseRoutes } from './api.codebases';
 import { registerConfigRoutes } from './api.config';
 import { registerConversationRoutes } from './api.conversations';
 import { registerConversationProcessingRoute } from './api.conversation-processing';
+import { deliveredRunFrom, registerForgeRoutes } from './api.forge';
+import { forgeAnswerFile } from './forge-answer-file';
+import { getLog } from './api-route-kit';
 import { registerHealthRoutes } from './api.health';
+import { registerItemRoutes } from './api.items';
 import { registerMessageRoutes } from './api.messages';
-import { registerMetricsRoute } from './api.metrics';
+import { registerObservingRoute } from './api.observing';
+import { registerMetricViewsRoute, registerMetricsRoute } from './api.metrics';
+import { registerPackGraphRoute } from './api.packs';
+import { registerProjectForgeRoute } from './api.project-forge';
 import { registerProviderKeyRoutes } from './api.provider-keys';
 import { registerProviderRoutes } from './api.providers';
-import { registerRunAttentionRoutes } from './api.run-attention';
+import { registerAttentionStreamRoute, registerRunAttentionRoutes } from './api.run-attention';
 import { registerRunCleanupRoutes, registerRunControlRoutes } from './api.run-control';
 import { registerRunGateRoutes } from './api.run-gates';
 import { registerUserAiPrefsRoutes } from './api.user-ai-prefs';
@@ -30,7 +62,15 @@ import { registerWebPushRoutes } from './api.web-push';
 import { registerWorkflowRunLaunchRoute } from './api.workflow-run-launch';
 import { registerDashboardRunsRoute, registerWorkflowRunReadRoutes } from './api.workflow-runs';
 import { registerWorkflowDefinitionRoutes, registerWorkflowListRoute } from './api.workflows';
-import { RUN_ATTENTION_SCHEMA_NAME, runAttentionSchema } from './schemas/workflow.schemas';
+import type { AppCommit } from './schemas/system.schemas';
+import type { ObservingSource } from '@archon/core/workflows/source-plugins';
+import { readWakeLastPass } from '@archon/core/workflows/wake-last-pass';
+import {
+  RUN_ATTENTION_SCHEMA_NAME,
+  runAttentionSchema,
+  workflowEventTypeSchema,
+} from './schemas/workflow.schemas';
+import { START_CAUSE_SCHEMA_NAME, startCauseApiSchema } from './schemas/dashboard-runs.schemas';
 
 /**
  * Register all /api/* routes on the Hono app, one registrar per area.
@@ -39,20 +79,38 @@ import { RUN_ATTENTION_SCHEMA_NAME, runAttentionSchema } from './schemas/workflo
  * generated web client types, so `check:api-types` fails on any reorder. Each module
  * keeps its own Hono match-order constraints beside the routes they order.
  */
+/** What the server does with its API routes once it is listening. */
+export interface ApiRoutes {
+  /**
+   * Discovers each registered project's workflows once, one project at a time, so the first
+   * board after a start does not pay for discovery (DESIGN.md, "Speed is a requirement").
+   * Never throws.
+   */
+  warmPackDiscovery: () => Promise<void>;
+}
+
 export function registerApiRoutes(
   app: OpenAPIHono,
   webAdapter: WebAdapter,
   lockManager: ConversationLockManager,
   activePlatforms?: readonly string[],
-  attention?: { webPush: WebPushDestination; router: AttentionRouter },
-  registration: Pick<CloneOptions, 'githubAppAuth'> = {}
-): void {
+  attention?: {
+    webPush: WebPushDestination;
+    router: AttentionRouter;
+    tracker?: Pick<ItemTracker, 'health'>;
+  },
+  registration: Pick<CloneOptions, 'githubAppAuth'> = {},
+  commit?: AppCommit,
+  observing: readonly ObservingSource[] = []
+): ApiRoutes {
   const operations = createSqlWorkflowOperations();
   const dispatchToOrchestrator = createOrchestratorDispatch(webAdapter, lockManager);
 
   app.openAPIRegistry.register('DagNodeSseEvent', dagNodeSseEventSchema);
+  app.openAPIRegistry.register('WorkflowEventType', workflowEventTypeSchema);
   app.openAPIRegistry.register('WebPushPayload', webPushPayloadSchema);
   app.openAPIRegistry.register(RUN_ATTENTION_SCHEMA_NAME, runAttentionSchema);
+  app.openAPIRegistry.register(START_CAUSE_SCHEMA_NAME, startCauseApiSchema);
 
   // CORS for Web UI — allow-all is fine for a single-developer tool.
   // Override with WEB_UI_ORIGIN env var to restrict if exposing publicly.
@@ -88,8 +146,8 @@ export function registerApiRoutes(
   registerAuthRoutes(app);
   registerProviderKeyRoutes(app);
   registerUserAiPrefsRoutes(app);
-  registerConversationRoutes(app, { webAdapter, dispatchToOrchestrator });
-  registerMessageRoutes(app, { webAdapter, dispatchToOrchestrator });
+  registerConversationRoutes(app, { dispatchToOrchestrator });
+  registerMessageRoutes(app, { webAdapter, dispatchToOrchestrator, lockManager });
   registerCodebaseRoutes(app, registration);
 
   app.doc('/api/openapi.json', {
@@ -98,20 +156,111 @@ export function registerApiRoutes(
   });
 
   registerWorkflowListRoute(app);
-  registerWorkflowRunLaunchRoute(app, { webAdapter, dispatchToOrchestrator });
+  registerWorkflowRunLaunchRoute(app, { dispatchToOrchestrator });
   registerRunAttentionRoutes(app, operations);
+  registerItemRoutes(app);
+  // A host per stream keeps registration free of I/O; the API-types generator registers too.
+  registerAttentionStreamRoute(app, (listener, options) =>
+    createSqlWorkflowHost().engine.watchAttention(listener, options)
+  );
   registerDashboardRunsRoute(app);
   registerConversationProcessingRoute(app, { lockManager });
-  registerRunControlRoutes(app, { operations, dispatchToOrchestrator });
+  registerRunControlRoutes(app, { operations, webAdapter });
   registerRunGateRoutes(app, operations);
   registerRunCleanupRoutes(app, operations);
   registerWorkflowRunReadRoutes(app);
   registerMetricsRoute(app, createWorkflowStore());
+  registerMetricViewsRoute(app, {
+    codebaseCwd: async id => (await codebaseDb.getCodebase(id))?.default_cwd ?? null,
+    loadConfig,
+  });
+  registerObservingRoute(app, { observing, lastPass: () => readWakeLastPass() });
+  // One forge plugin search for every lookup these routes make (`forgePluginsOnce`), made on
+  // the first lookup: registering the routes reads nothing, not even the home.
+  let forgePlugins: ReturnType<typeof forgePluginsOnce> | undefined;
+  const forgeOptions = {
+    plugins: () => (forgePlugins ??= forgePluginsOnce(process.env))(),
+    env: process.env,
+  };
+  const queueSource = attentionQueueSource(
+    createWorkflowStore(),
+    createWorkflowHostStore().isolation
+  );
+  registerForgeRoutes(app, {
+    remote: async id => {
+      const codebase = await codebaseDb.getCodebase(id);
+      return codebase === null ? undefined : codebase.repository_url;
+    },
+    deliveredRun: deliveredRunFrom(createWorkflowStore(), run => queueSource.branchOf(run)),
+    changeMergeState: (lookup, branches) => changeMergeState(lookup, branches, forgeOptions),
+    viewWorkItem: (number, remote) => viewWorkItem(number, remote, forgeOptions),
+    answerFile: forgeAnswerFile(() => join(getArchonHome(), 'cache', 'forge-subjects.json')),
+  });
+  const packDiscovery = createDiscoveryCache(loadConfig, root =>
+    discoverWorkflowsWithConfig(root, loadConfig, providerRegistry)
+  );
+  const packCodebaseCwd = async (id: string): Promise<string | null> =>
+    (await codebaseDb.getCodebase(id))?.default_cwd ?? null;
+  const packGraphDeps = {
+    loadConfig,
+    providers: providerRegistry,
+    triggersDirectory: getTriggersPath,
+    slotOccupancy: listSlotOccupancy,
+    projectKeyOf: launchProjectKey(path => registeredProjectKeyForPath(path, codebaseDb)),
+    projectOf: (path: string) => registeredProjectForPath(path, codebaseDb),
+    // Discovery is kept while the files it reads are unchanged (discovery-cache.ts).
+    discover: packDiscovery,
+  };
+  registerPackGraphRoute(app, {
+    codebaseCwd: packCodebaseCwd,
+    readPackGraph: (cwd: string, pack: string, workflowSource?: string) =>
+      readPackGraph(
+        cwd,
+        pack,
+        packGraphDeps,
+        workflowSource === undefined ? {} : { workflowSource }
+      ),
+  });
   registerWorkflowDefinitionRoutes(app);
   registerArtifactRoutes(app);
   registerConfigRoutes(app);
   registerProviderRoutes(app);
   registerCodebaseEnvironmentRoute(app);
+  registerProjectForgeRoute(app, {
+    getCodebase: codebaseDb.getCodebase,
+    // The read uses the caller's own credential. A caller whose identity fails to resolve is
+    // refused instead of reading with the shared one; only an anonymous one may use it.
+    caller: async c =>
+      isApiGateEnabled()
+        ? requireWebUser(c, 'Authentication required')
+        : identifyOptionalWebUser(c),
+    readProjectForge: createProjectForgeReader({
+      ...hostForgeAccess(),
+      credentialEnv: projectCredentialEnv(() => createSqlWorkflowHost().deps),
+      now: () => new Date(),
+    }),
+  });
   registerWebPushRoutes(app, attention);
-  registerHealthRoutes(app, { lockManager, activePlatforms, attention });
+  registerHealthRoutes(app, { lockManager, activePlatforms, attention, commit });
+  return {
+    warmPackDiscovery: async () => {
+      let codebases: Awaited<ReturnType<typeof codebaseDb.listCodebases>>;
+      try {
+        codebases = await codebaseDb.listCodebases();
+      } catch (error) {
+        // Nothing is warmed; each graph route discovers on its first read as it would anyway.
+        getLog().warn({ err: error }, 'api.pack_discovery_warm_failed');
+        return;
+      }
+      for (const codebase of codebases) {
+        if (!codebase.default_cwd) continue;
+        try {
+          await packDiscovery(codebase.default_cwd);
+        } catch (error) {
+          // The graph route discovers again on its first read and reports the error there.
+          getLog().warn({ err: error, codebaseId: codebase.id }, 'api.pack_discovery_warm_failed');
+        }
+      }
+    },
+  };
 }

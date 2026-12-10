@@ -1,8 +1,10 @@
 // @archon-test-isolated
 import type { RunActor } from '../operations/run-authorization';
 import { describe, test, expect, mock, beforeEach } from 'bun:test';
-import type { DashboardWorkflowRun } from '@archon/workflows/schemas/workflow-run-listing';
+import type { ListedWorkflowRun } from '@archon/workflows/schemas/workflow-run-listing';
 import { pausedAttentionWait, type WorkflowRun } from '@archon/workflows/schemas/workflow-run';
+import { runAttentionLines } from '@archon/workflows/attention-text';
+import { AUTHORED_DECISIONS_GATE_RUN, RUN_ATTENTION_CASES } from '@archon/workflows/test-utils';
 import type {
   ApprovalOperationResult,
   RejectionOperationResult,
@@ -162,6 +164,7 @@ function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     id: 'r1abcdef-1234',
     workflow_name: 'archon-investigate',
     status: 'running',
+    active_phase_started_at: null,
     started_at: new Date('2026-06-01T00:00:00.000Z'),
     completed_at: null,
     metadata: {},
@@ -169,6 +172,7 @@ function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     conversation_id: 'conv-1',
     parent_conversation_id: null,
     outcome: null,
+    completed_outcome: null,
     user_message: 'Run the workflow',
     last_activity_at: new Date('2026-06-01T00:00:00.000Z'),
     working_path: null,
@@ -177,24 +181,24 @@ function makeRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
+    item_id: null,
     ...overrides,
   };
 }
 
-function makeDashboardRun(): DashboardWorkflowRun {
+function makeDashboardRun(): ListedWorkflowRun {
   return {
     ...makeRun(),
     codebase_name: null,
+    item_key: null,
+    item_title: null,
+    start_origin: null,
     platform_type: null,
     worker_platform_id: null,
     parent_platform_id: null,
     active_nodes: [],
-    current_step_name: null,
-    total_steps: null,
-    current_step_status: null,
-    agents_completed: null,
-    agents_failed: null,
-    agents_total: null,
+    queued_nodes: [],
   };
 }
 
@@ -325,20 +329,22 @@ describe('manage_run — reads', () => {
     expect(await tool.handler({ action: 'get' })).toContain('requires a runId');
   });
 
-  test('get is project-scoped — the lookup is constrained to this codebase', async () => {
-    // The query is scoped to the codebase, so a foreign run never comes back.
+  // Project scoping is proven by the undashed-UUID test, whose lookup answers only for CODEBASE_ID.
+  test('get with no match in the project says so', async () => {
     mockFindByPrefix.mockResolvedValue([]);
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
-    const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
-    expect(out).toContain('no run found');
-    expect(mockFindByPrefix).toHaveBeenCalledWith('r1abcdef', CODEBASE_ID);
+    expect(await tool.handler({ action: 'get', runId: 'r1abcdef' })).toBe(
+      "No workflow run 'r1abcdef' in this project."
+    );
   });
 
-  test('get with an ambiguous prefix asks for more characters', async () => {
+  test('get with an ambiguous prefix names the matching runs', async () => {
     mockFindByPrefix.mockResolvedValue([makeRun({ id: 'r1ab1111' }), makeRun({ id: 'r1ab2222' })]);
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
     const out = await tool.handler({ action: 'get', runId: 'r1ab' });
-    expect(out).toContain('matches more than one run');
+    expect(out).toBe(
+      "Run id 'r1ab' matches 2 runs in this project: r1ab1111, r1ab2222. Use more characters or the full id."
+    );
   });
 
   test('get returns detail for an in-project run resolved by short prefix', async () => {
@@ -355,12 +361,18 @@ describe('manage_run — reads', () => {
     );
   });
 
-  test('get renders a succeeded authored outcome beside paused status', async () => {
-    mockFindByPrefix.mockResolvedValue([makeRun({ status: 'paused', outcome: 'succeeded' })]);
+  test('get renders the outcome a run completed with, and none for a paused run', async () => {
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
-    const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
-    expect(out).toContain('status: paused');
-    expect(out).toContain('authored outcome: succeeded');
+    mockFindByPrefix.mockResolvedValue([
+      makeRun({ status: 'completed', outcome: null, completed_outcome: 'built' }),
+    ]);
+    expect(await tool.handler({ action: 'get', runId: 'r1abcdef' })).toContain(
+      'authored outcome: built'
+    );
+    mockFindByPrefix.mockResolvedValue([makeRun({ status: 'paused', outcome: 'succeeded' })]);
+    expect(await tool.handler({ action: 'get', runId: 'r1abcdef' })).not.toContain(
+      'authored outcome'
+    );
   });
 
   test('get sends a wait paused before answers to resume and abandon', async () => {
@@ -381,9 +393,9 @@ describe('manage_run — reads', () => {
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
     const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
 
-    expect(out).toContain('needs attention: Re-run CI, then resume.');
-    expect(out).toContain('archon workflow resume r1abcdef-1234');
-    expect(out).toContain('abandon it');
+    expect(out).toContain('Needs attention: Re-run CI, then resume.');
+    expect(out).toContain('When it is done, resume: `/workflow resume r1abcdef-1234`');
+    expect(out).toContain('Abandon: `/workflow abandon r1abcdef-1234`');
   });
 
   test('get describes an attention wait by its form, options and occurrence', async () => {
@@ -413,19 +425,16 @@ describe('manage_run — reads', () => {
       'Run r1abcdef · archon-investigate\n' +
         'status: paused\n' +
         'started: 2026-06-01T00:00:00.000Z\n' +
+        'Needs attention: Which base?\n' +
+        'use-main: `/workflow respond r1abcdef-1234 use-main [text]`\n' +
+        'use-dev: `/workflow respond r1abcdef-1234 use-dev [text]`\n' +
+        'Abandon: `/workflow abandon r1abcdef-1234`\n' +
         'occurrence: pause-1\n' +
-        'needs attention: Which base?\n' +
         'form: select\n' +
         'options: use-main, use-dev\n' +
         'labels: ci=other\n' +
-        'revision: 3\n' +
-        '-> answer with action=respond, decision=<one of the options>, optionally with message=<text>.'
+        'revision: 3'
     );
-    expect(out).toContain('options: use-main, use-dev');
-    expect(out).toContain('labels: ci=other');
-    expect(out).toContain('revision: 3');
-    expect(out).toContain('action=respond, decision=<one of the options>');
-    expect(out).not.toContain('workflow resume');
   });
 
   describe('respond at a multi_select attention wait', () => {
@@ -459,8 +468,8 @@ describe('manage_run — reads', () => {
       const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
       const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
       expect(out).toContain('options: lint, tests, build');
-      expect(out).toContain('decisions=<JSON array');
-      expect(out).not.toContain('--choose');
+      expect(out).toContain('Choose one or more of: lint, tests, build');
+      expect(out).toContain('action=respond, decisions=<JSON array of option ids>');
     });
 
     test('records every chosen option id with the text', async () => {
@@ -530,20 +539,14 @@ describe('manage_run — reads', () => {
     });
   });
 
-  test('get preserves the prior detail shape when outcome is undeclared', async () => {
-    mockFindByPrefix.mockResolvedValue([makeRun({ status: 'completed' })]);
-    const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
-    const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
-    expect(out).not.toContain('authored outcome:');
-  });
-
   test('get does not crash on SQLite rows where timestamps are strings (#2078)', async () => {
-    // SQLite hydrates started_at/completed_at as 'YYYY-MM-DD HH:MM:SS' TEXT
-    // even though the schema type says Date. formatRunDetail must not call
-    // Date methods unguarded — this used to throw and fail interactive resume.
+    // A SQLite row can carry started_at/completed_at as 'YYYY-MM-DD HH:MM:SS' UTC TEXT
+    // even though the schema type says Date. This used to throw and fail interactive
+    // resume; it renders as the same UTC instant.
     mockFindByPrefix.mockResolvedValue([
       makeRun({
         status: 'completed',
+        active_phase_started_at: null,
         started_at: '2026-07-10 18:26:36' as unknown as Date,
         completed_at: '2026-07-10 18:30:00' as unknown as Date,
       }),
@@ -551,8 +554,8 @@ describe('manage_run — reads', () => {
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
     const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
     expect(out).not.toContain('manage_run error');
-    expect(out).toContain('started: 2026-07-10 18:26:36');
-    expect(out).toContain('finished: 2026-07-10 18:30:00');
+    expect(out).toContain('started: 2026-07-10T18:26:36.000Z');
+    expect(out).toContain('finished: 2026-07-10T18:30:00.000Z');
   });
 
   test('get surfaces the structured gate state on a paused interactive_loop run (#2074 E)', async () => {
@@ -565,7 +568,8 @@ describe('manage_run — reads', () => {
     ]);
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
     const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
-    expect(out).toContain('gate: awaiting approval (node refine, iteration 3)');
+    expect(out).toContain("Waiting for a response at gate 'refine'");
+    expect(out).toContain('loop iteration: 3');
     expect(out).toContain('completionSignaled: true');
     // The finalize hint tells an AI approver how to accept without re-running.
     expect(out).toContain('FINALIZE');
@@ -580,6 +584,42 @@ describe('manage_run — reads', () => {
     const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
     expect(out).toContain('completionSignaled: false');
     expect(out).not.toContain('FINALIZE');
+  });
+
+  test.each(RUN_ATTENTION_CASES)(
+    'get shows the shared attention lines for %s',
+    async (_, fields) => {
+      const run = makeRun(fields);
+      mockFindByPrefix.mockResolvedValue([run]);
+      const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
+      const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
+      const lines = runAttentionLines({}, run);
+      expect(lines.length).toBeGreaterThan(0);
+      // Stall durations move with the clock; compare the call line up to them.
+      for (const line of lines) expect(out).toContain(line.replace(/ \(running .*$/u, ''));
+    }
+  );
+
+  test('get advises approve and reject at a plain gate', async () => {
+    mockFindByPrefix.mockResolvedValue([
+      makeRun({
+        status: 'paused',
+        metadata: { approval: { nodeId: 'review', message: 'Ready?' } },
+      }),
+    ]);
+    const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
+    const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
+    expect(out).toContain('`/workflow approve r1abcdef-1234 [text]`');
+    expect(out).toContain('`/workflow reject r1abcdef-1234 <reason>`');
+  });
+
+  test('get advises the declared decisions, not approve', async () => {
+    mockFindByPrefix.mockResolvedValue([makeRun(AUTHORED_DECISIONS_GATE_RUN)]);
+    const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
+    const out = await tool.handler({ action: 'get', runId: 'r1abcdef' });
+    expect(out).toContain('`/workflow respond r1abcdef-1234 ship [text]`');
+    expect(out).toContain('`/workflow respond r1abcdef-1234 rework [text]`');
+    expect(out).not.toContain('approve');
   });
 });
 
@@ -629,11 +669,12 @@ describe('manage_run — destructive confirmation gate', () => {
   // This covers the whole DESTRUCTIVE_ACTIONS set so dropping a member is caught.
   test('cancel without confirm previews and does NOT mutate', async () => {
     mockFindByPrefix.mockResolvedValue([makeRun()]);
+    mockCancel.mockClear();
     const tool = buildManageRunTool({ actor: operator, operations, codebaseId: CODEBASE_ID });
     const out = await tool.handler({ action: 'cancel', runId: 'r1abcdef' });
     expect(out).toContain('confirm: true');
     expect(out).toContain('irreversible');
-    expect(mockAbandon).not.toHaveBeenCalled();
+    expect(mockCancel).not.toHaveBeenCalled();
   });
 
   test('abandon without confirm previews and does NOT mutate', async () => {
@@ -1139,7 +1180,7 @@ describe('manage_run — gate continuation', () => {
 
     expect(hydration).toBeDefined();
     expect(await hydration).not.toBeNull();
-    expect(resumeClaim).toHaveBeenCalledWith(reloaded.id);
+    expect(resumeClaim).toHaveBeenCalledWith(reloaded.id, undefined, undefined);
   });
 
   test('approve hands the run to the continuation and acknowledges the request', async () => {
@@ -1343,6 +1384,7 @@ describe('manage_run authorization refusal', () => {
           findWorkflowRunsByIdPrefix: async () => [run],
           persistWorkflowEvent: unexpected,
           cancelWorkflowRun: unexpected,
+          requestOperatorPause: unexpected,
           resolveApprovalGate: unexpected,
           resolveAndCancelApprovalGate: unexpected,
           answerAttentionWait: unexpected,
@@ -1351,6 +1393,7 @@ describe('manage_run authorization refusal', () => {
           deleteWorkflowNodeSessions: unexpected,
           signalWorkflowWait: unexpected,
           deleteWorkflowRun: unexpected,
+          getCodebase: unexpected,
         },
         hostStore: {
           isolation: {
@@ -1359,17 +1402,17 @@ describe('manage_run authorization refusal', () => {
             listActive: unexpected,
             create: unexpected,
             updateStatus: unexpected,
-            withWorktreeRegistration: async () => {
+            readCheckoutHolder: unexpected,
+            withCheckoutRemoval: async () => {
               throw new Error('Unexpected worktree removal');
             },
-            markWorktreeDestroyed: unexpected,
             updateMetadata: unexpected,
             countActiveByCodebase: unexpected,
           },
         },
         requestDetachedRunStop: unexpected,
         isRunOwnedByThisProcess: () => false,
-        isRunOwnerAnswering: async () => false,
+        probeRunOwner: async () => 'absent',
         reclaimRunWorktree: unexpected,
         reclaimContainerEnv: unexpected,
       });

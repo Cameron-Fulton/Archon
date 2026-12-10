@@ -12,16 +12,16 @@ import {
   type ForgeResponse,
   type reviewThreadSchema,
 } from '@archon/forge/operations';
-import type { PrRef, RepoRef, SourceActor } from '@archon/forge';
+import type { PrRef, RepoRef } from '@archon/forge';
 import { GitHubError, githubGraphql, repositoryPath, type Fetch } from './api';
-import { applied, failure, refused, unverified } from './mutation-outcome';
+import { GRAPHQL_ACTOR_FIELDS, graphqlActor, graphqlActorSchema } from './actor';
+import { applied, failure, refused, unreadable, unverified } from './mutation-outcome';
 
-const graphqlActorSchema = z
-  .object({ login: z.string().min(1), databaseId: z.number().int().nullable().optional() })
-  .nullable();
 const threadCommentNodeSchema = z.object({
   id: z.string().min(1),
   author: graphqlActorSchema,
+  createdAt: z.string(),
+  originalCommit: z.object({ oid: z.string().min(1) }).nullable(),
   body: z.string(),
   url: z.url(),
 });
@@ -38,17 +38,7 @@ const threadNodeSchema = z.object({
   line: z.number().int().nullable(),
   comments: commentConnectionSchema,
 });
-const COMMENT_FIELDS = `pageInfo{hasNextPage endCursor} nodes{id author{login ... on User{databaseId} ... on Bot{databaseId}} body url}`;
-
-function threadActor(host: string, author: z.infer<typeof graphqlActorSchema>): SourceActor | null {
-  return author
-    ? {
-        host,
-        id: author.databaseId == null ? author.login : String(author.databaseId),
-        login: author.login,
-      }
-    : null;
-}
+const COMMENT_FIELDS = `pageInfo{hasNextPage endCursor} nodes{id author{${GRAPHQL_ACTOR_FIELDS}} createdAt originalCommit{oid} body url}`;
 
 /** The remaining comments of one thread, after the first page the thread query returned. */
 async function remainingThreadComments(
@@ -140,15 +130,25 @@ export async function handleGithubPrThreads(
             )),
           ]
         : node.comments.nodes;
+      const opening = comments[0];
+      if (!opening)
+        return failure(request.operationId, {
+          kind: 'invalid_response',
+          message: `GitHub returned review thread ${node.id} without its opening comment`,
+        });
       threads.push({
         id: node.id,
+        createdAt: opening.createdAt,
+        commit: opening.originalCommit?.oid ?? null,
         resolved: node.isResolved,
         outdated: node.isOutdated,
         path: node.path,
         line: node.line,
         comments: comments.map(comment => ({
           id: comment.id,
-          author: threadActor(request.ref.repo.host, comment.author),
+          author: graphqlActor(request.ref.repo.host, comment.author),
+          createdAt: comment.createdAt,
+          commit: comment.originalCommit?.oid ?? null,
           body: comment.body,
           url: comment.url,
         })),
@@ -287,8 +287,8 @@ export async function resolveThread(
   let after: { resolved: boolean } | null;
   try {
     after = await readThread(fetchImpl, token, request.ref, request.thread);
-  } catch {
-    return unverified(request, 'Resolved thread could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Resolved thread could not be read back', cause, leaveBehind);
   }
   return after?.resolved
     ? applied(request, { changed: true, thread: request.thread, resolved: true })

@@ -1,6 +1,7 @@
 // @archon-test-isolated
 import { describe, expect, it } from 'bun:test';
 import {
+  limitFailureProvider,
   nodeInvocationKey,
   parseNodeInvocationKey,
   readNodeRecordEvent,
@@ -69,6 +70,51 @@ describe('readNodeRecordEvent', () => {
     expect(record?.metadata).not.toHaveProperty('tokens');
     expect(record?.data.tokens).toBeUndefined();
     expect(record?.rawUsage.tokens).toBe('bad');
+  });
+
+  it('keeps the totals of a current record whose request evidence cannot be read', () => {
+    const envelope = { workflow_run_id: 'run-1', step_name: 'build', event_type: 'node_completed' };
+    const value = { input: 10, output: 5, calls: 'bad' };
+    const record = readNodeRecordEvent({
+      ...envelope,
+      data: {
+        ...metadata,
+        spend: { ...metadata.spend, tokens: { source: 'provider', value } },
+        tokens: value,
+      },
+    });
+    const expected = { input: 10, output: 5, callsPartial: true as const };
+    expect(record?.metadata?.spend.tokens).toEqual({ source: 'provider', value: expected });
+    expect(record?.rawUsage.tokens).toEqual(expected);
+    // Unrelated malformed metadata still refuses the record.
+    expect(() =>
+      readNodeRecordEvent({
+        ...envelope,
+        data: {
+          ...metadata,
+          invocation: null,
+          spend: { ...metadata.spend, tokens: { source: 'provider', value } },
+        },
+      })
+    ).toThrow();
+  });
+
+  it('keeps a deferred usage row whose request evidence cannot be read', () => {
+    const value = { input: 10, output: 5, calls: [{ input: 'x' }] };
+    const spend = { ...metadata.spend, tokens: { source: 'provider', value } };
+    const usage = readDeferredNodeUsageEvent({
+      workflow_run_id: 'run-1',
+      step_name: 'refine',
+      event_type: 'node_deferred_usage',
+      data: { spend, loopBaseline: spend, tokens: value },
+    });
+    const expected = {
+      source: 'provider' as const,
+      value: { input: 10, output: 5, callsPartial: true as const },
+    };
+    expect(usage?.data.spend?.tokens).toEqual(expected);
+    expect(usage?.data.loopBaseline?.tokens).toEqual(expected);
+    expect(usage?.rawUsage.tokens).toEqual(expected.value);
   });
 
   it('reads a failed row whose provider failure class is newer than this binary', () => {
@@ -194,3 +240,46 @@ it.each([...NODE_STATE_EVENT_TYPES, 'node_deferred_usage'])(
     expect(() => read(envelope)).toThrow();
   }
 );
+
+describe('limitFailureProvider', () => {
+  const quota = {
+    class: 'quota_exhausted',
+    evidence: 'limit',
+    resetAt: '2026-11-27T10:00:00.000Z',
+  };
+  const failed = (step: string, data: Record<string, unknown>) => ({ step_name: step, data });
+
+  it("names the provider the node's latest failure was bound to", () => {
+    const events = new Map([
+      [
+        'run',
+        [
+          failed('implement', { provider: 'claude', provider_failure: quota }),
+          failed('review', { provider: 'pi', provider_failure: quota }),
+          failed('implement', { provider: 'codex', provider_failure: quota }),
+          // An unrelated node that fails later does not change it.
+          failed('report', { provider: 'pi', provider_failure: quota }),
+        ],
+      ],
+    ]);
+    expect(limitFailureProvider(events, 'run', 'implement')).toBe('codex');
+    // A record bound to no provider names none.
+    expect(
+      limitFailureProvider(new Map([['run', [failed('implement', {})]]]), 'run', 'implement')
+    ).toBeUndefined();
+  });
+
+  it('names no provider for an aggregate, even when another record holds an equal limit', () => {
+    const events = new Map([
+      [
+        'run',
+        [
+          failed('fan__a__work', { provider: 'claude', provider_failure: quota }),
+          failed('fan', { provider_failure: quota }),
+          failed('report', { provider: 'codex', provider_failure: quota }),
+        ],
+      ],
+    ]);
+    expect(limitFailureProvider(events, 'run', 'fan')).toBeUndefined();
+  });
+});

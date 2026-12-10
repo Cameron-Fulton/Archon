@@ -5,28 +5,51 @@
  * return value so a doctor failure does not abort setup (the env file was
  * already written successfully).
  */
+import { cwdEnvStrip } from '@archon/paths/strip-cwd-env-boot';
 import { providerRegistry } from '@archon/providers';
 import { doctorLog, type CheckResult } from './doctor-check';
-import { checkConfigFiles, checkProviderDeprecation } from './doctor-config';
-import { checkInstalledProviders, checkProviderDiagnostics } from './doctor-providers';
+import {
+  checkChatConfig,
+  checkConfigFiles,
+  checkCwdEnvIsolation,
+  checkForgeConfig,
+} from './doctor-config';
+import {
+  checkInstalledProviders,
+  checkProviderDiagnostics,
+  unusedProviderDiagnostics,
+} from './doctor-providers';
 import { checkAssistantLogin } from './doctor-assistant-login';
 import { checkDatabase } from './doctor-database';
 import { checkFolderProject } from './doctor-folder-project';
 import { checkConnectedProviders } from './doctor-connected-providers';
 import { checkWorkspaceWritable, checkBundledDefaults, checkTelemetry } from './doctor-install';
 import { checkArchonSkill } from './doctor-skill';
-import { checkGitHubApp, checkSlack, checkTelegram } from './doctor-platforms';
+import { checkGitHubApp, checkSlack } from './doctor-platforms';
+import { checkWorkflows } from './doctor-workflow-providers';
 
 type CheckOutcome = Promise<CheckResult | CheckResult[]>;
 
-function runDefaultChecks(env: NodeJS.ProcessEnv): CheckOutcome[] {
+async function runDefaultChecks(env: NodeJS.ProcessEnv): Promise<CheckOutcome[]> {
+  const workflows = await checkWorkflows();
   return [
     checkConfigFiles(),
-    checkInstalledProviders(),
-    ...providerRegistry.list().map(provider => checkProviderDiagnostics(provider.id)),
+    checkForgeConfig(env),
+    checkChatConfig(env),
+    Promise.resolve(checkCwdEnvIsolation(cwdEnvStrip)),
+    Promise.resolve(workflows.files),
+    Promise.resolve(workflows.providers),
+    checkInstalledProviders(undefined, undefined, workflows.allowEmptyProviderInventory),
+    // When doctor cannot tell what is selected, every provider is diagnosed.
+    ...providerRegistry
+      .list()
+      .map(({ id }) =>
+        workflows.selectedProviders === undefined || workflows.selectedProviders.has(id)
+          ? checkProviderDiagnostics(id, { models: workflows.selectedProviders?.get(id) })
+          : Promise.resolve(unusedProviderDiagnostics(id))
+      ),
     checkGitHubApp(env),
     checkAssistantLogin(env),
-    checkProviderDeprecation(),
     checkDatabase(),
     checkFolderProject(),
     checkConnectedProviders(env),
@@ -35,7 +58,6 @@ function runDefaultChecks(env: NodeJS.ProcessEnv): CheckOutcome[] {
     checkArchonSkill(),
     checkTelemetry(),
     checkSlack(env),
-    checkTelegram(env),
   ];
 }
 
@@ -68,7 +90,7 @@ export async function doctorCommand(
   console.log('archon doctor — verifying your setup\n');
   doctorLog().info('doctor.run_started');
 
-  const promises = checks ? checks.map(fn => fn()) : runDefaultChecks(process.env);
+  const promises = checks ? checks.map(fn => fn()) : await runDefaultChecks(process.env);
   // Promise.allSettled so one unexpected rejection doesn't skip remaining checks.
   const statuses = (await Promise.allSettled(promises)).flatMap(reportSettled);
   const failures = statuses.filter(status => status === 'fail').length;

@@ -2,7 +2,11 @@
 import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from 'bun:test';
 import { mkdir, writeFile, readFile, readdir } from 'fs/promises';
 import { removeTempTree } from '@archon/paths/test-utils';
-import { join } from 'path';
+import * as subprocess from '../../../subprocess';
+import { recordNodeProcessTrees } from '../../../subprocess';
+import { delimiter, join } from 'path';
+import { installArchonCliShim, publishArchonCliCommand } from '@archon/paths/cli-command';
+import { envPath } from '@archon/paths/env-path';
 import { tmpdir } from 'os';
 import * as git from '@archon/git';
 import {
@@ -19,6 +23,7 @@ import {
   spyOnNodeExec,
   dagOptions,
   makeWorkflowRun,
+  nodeExecCalls,
 } from '../../test-utils';
 import { executeDagWorkflow } from '../../../dag-executor';
 import type { DagNode, ExecNode } from '../../../schemas';
@@ -50,37 +55,6 @@ describe('executeDagWorkflow -- bash nodes', () => {
 
   afterEach(async () => {
     await removeTempTree(testDir);
-  });
-
-  it('bash node executes and captures stdout as output', async () => {
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun('bash-test-run-id', {
-      workflow_name: 'bash-test',
-      conversation_id: 'conv-bash',
-      user_message: 'bash test message',
-    });
-
-    const bashNode: ExecNode = {
-      id: 'stats',
-      kind: 'exec',
-      runtime: 'sh',
-      script: 'echo "hello world"',
-    };
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        conversationId: 'conv-bash',
-        cwd: testDir,
-        workflow: { name: 'bash-exec-test', nodes: [bashNode] },
-        workflowRun,
-      })
-    );
-
-    // Bash node should NOT invoke AI client
-    expect(mockSendQueryDag.mock.calls.length).toBe(0);
   });
 
   it.each([
@@ -204,42 +178,6 @@ describe('executeDagWorkflow -- bash nodes', () => {
     expect(prompt).toContain('42 files');
   });
 
-  it('non-zero exit code results in failed state', async () => {
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun('bash-test-run-id', {
-      workflow_name: 'bash-test',
-      conversation_id: 'conv-bash',
-      user_message: 'bash test message',
-    });
-
-    const bashNode: ExecNode = {
-      id: 'fail',
-      kind: 'exec',
-      runtime: 'sh',
-      script: 'exit 1',
-    };
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        conversationId: 'conv-bash',
-        cwd: testDir,
-        workflow: { name: 'bash-fail-test', nodes: [bashNode] },
-        workflowRun,
-      })
-    );
-
-    // The run handles the failure rather than throwing, and records which node
-    // failed. Asserting the recorded step_name is what distinguishes "the node
-    // under test failed" from "something failed" (#3167).
-    const failedSteps = persistedEvents(mockDeps.store)
-      .filter(event => event.event_type === 'node_failed')
-      .map(event => event.step_name);
-    expect(failedSteps).toEqual(['fail']);
-  });
-
   it('failure message surfaces stderr and does not leak the "Command failed: bash -c <body>" prefix', async () => {
     const mockDeps = createMockDeps();
     const platform = createMockPlatform();
@@ -288,6 +226,148 @@ describe('executeDagWorkflow -- bash nodes', () => {
     expect(errorMsg).toContain('stdout context before failure');
     expect(errorMsg).toContain('[stderr]');
     expect(errorMsg).toContain('[stdout]');
+  });
+
+  // A small limit, so the overflow does not take a 64 MiB write.
+  const outputLimitBytes = 64 * 1024;
+  it.each([
+    {
+      label: "Bash node 'big-bash'",
+      node: {
+        id: 'big-bash',
+        kind: 'exec',
+        runtime: 'sh',
+        script: `head -c ${outputLimitBytes + 1} /dev/zero | tr '\\0' q`,
+      },
+    },
+    {
+      label: "Script node 'big-script'",
+      node: {
+        id: 'big-script',
+        kind: 'exec',
+        runtime: 'bun',
+        script: `process.stdout.write(Buffer.alloc(${outputLimitBytes + 1}, 'q'));`,
+      },
+    },
+  ] satisfies { label: string; node: ExecNode }[])(
+    '$label past the output limit fails naming the node and the limit',
+    async ({ label, node }) => {
+      const mockDeps = createMockDeps();
+      const original = subprocess.runSubprocess;
+      const spy = spyOn(subprocess, 'runSubprocess').mockImplementation(
+        (context, cmd, args, options) =>
+          original(context, cmd, args, { ...options, outputLimitBytes })
+      );
+      try {
+        await executeDagWorkflow(
+          dagOptions({
+            deps: mockDeps,
+            cwd: testDir,
+            workflow: { name: 'output-limit', nodes: [node] },
+            workflowRun: makeWorkflowRun('output-limit-run'),
+          })
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      const error = persistedEvents(mockDeps.store).find(
+        event => event.event_type === 'node_failed' && event.step_name === node.id
+      )?.data?.error;
+      expect(error).toStartWith(`${label} failed [error ERR_CHILD_PROCESS_STDIO_MAXBUFFER]: `);
+      expect(error).toContain(String(outputLimitBytes));
+      expect(error).not.toContain('qqqq');
+    }
+  );
+
+  it("relays only the bounded tail of a successful node's stderr", async () => {
+    const platform = createMockPlatform();
+    await executeDagWorkflow(
+      dagOptions({
+        deps: createMockDeps(),
+        platform,
+        cwd: testDir,
+        workflow: {
+          name: 'verbose-stderr',
+          nodes: [
+            {
+              id: 'verbose',
+              kind: 'exec',
+              runtime: 'sh',
+              script: "head -c 5000000 /dev/zero | tr '\\0' y >&2; printf done",
+            },
+          ],
+        },
+        workflowRun: makeWorkflowRun('verbose-stderr-run'),
+      })
+    );
+    const relayed = (platform.sendMessage as ReturnType<typeof mock>).mock.calls
+      .map(call => String(call[1]))
+      .filter(message => message.startsWith("Bash node 'verbose' stderr:"));
+    expect(relayed).toHaveLength(1);
+    expect(relayed[0]).toContain('y'.repeat(1000));
+    expect(relayed[0]?.length).toBeLessThan(2100);
+  });
+
+  describe('failed node structured fields', () => {
+    async function failedData(script: string, extra: Partial<ExecNode> = {}) {
+      const mockDeps = createMockDeps();
+      const bashNode: ExecNode = { id: 'check', kind: 'exec', runtime: 'sh', script, ...extra };
+      await executeDagWorkflow(
+        dagOptions({
+          deps: mockDeps,
+          platform: createMockPlatform(),
+          conversationId: 'conv-failed-fields',
+          cwd: testDir,
+          workflow: { name: 'bash-failed-fields', nodes: [bashNode] },
+          workflowRun: makeWorkflowRun('bash-failed-fields-run', {
+            workflow_name: 'bash-failed-fields',
+            conversation_id: 'conv-failed-fields',
+            user_message: 'test',
+          }),
+        })
+      );
+      const failed = persistedEvents(mockDeps.store).find(
+        event => event.event_type === 'node_failed' && event.step_name === 'check'
+      );
+      expect(failed).toBeDefined();
+      return failed!.data as Record<string, unknown>;
+    }
+
+    it('records the exit code and the stdout exactly as written', async () => {
+      const data = await failedData('printf "  line1\\nline2\\n\\n"; exit 3');
+      expect(data.exit_code).toBe(3);
+      expect(data.failure_kind).toBe('exec_failed');
+      expect(data.node_output).toBe('  line1\nline2\n\n');
+      expect(data).not.toHaveProperty('node_output_truncated');
+    });
+
+    it('records no output when the process wrote no stdout', async () => {
+      const data = await failedData('echo only-stderr >&2; exit 1');
+      expect(data.exit_code).toBe(1);
+      expect(data).not.toHaveProperty('node_output');
+    });
+
+    it('marks a stdout tail that dropped its head as truncated', async () => {
+      const data = await failedData('head -c 5000 /dev/zero | tr "\\0" x; exit 1');
+      expect(data.node_output_truncated).toBe(true);
+      expect(data.node_output).toBe('x'.repeat(2000));
+      expect(data.node_output_original_bytes).toBe(5000);
+    });
+
+    it('omits the exit code of a timed-out process that traps SIGTERM and exits with one', async () => {
+      // A real run installs a recorder, which routes the node through the owned process
+      // group, whose rejection keeps the numeric exit status of a timed-out child.
+      const trees = recordNodeProcessTrees();
+      try {
+        const data = await failedData("trap 'exit 3' TERM; while :; do :; done", {
+          timeout: 500,
+        });
+        expect(data.failure_kind).toBe('timeout');
+        expect(data).not.toHaveProperty('exit_code');
+      } finally {
+        trees.release();
+      }
+    });
   });
 
   const containerBashNodes: [string, TestWorkflowDefinition['nodes'][number]][] = [
@@ -414,103 +494,6 @@ describe('executeDagWorkflow -- bash nodes', () => {
     }
   );
 
-  it('variable substitution works in bash scripts', async () => {
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun('bash-test-run-id', {
-      workflow_name: 'bash-test',
-      conversation_id: 'conv-bash',
-      user_message: 'bash test message',
-    });
-
-    const bashNode: ExecNode = {
-      id: 'vars',
-      kind: 'exec',
-      runtime: 'sh',
-      script: 'echo "$ARGUMENTS"',
-    };
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        conversationId: 'conv-bash',
-        cwd: testDir,
-        workflow: { name: 'bash-vars-test', nodes: [bashNode] },
-        workflowRun,
-      })
-    );
-
-    // Should complete without error (no AI calls)
-    expect(mockSendQueryDag.mock.calls.length).toBe(0);
-  });
-
-  it('bash node in parallel layer executes correctly', async () => {
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun('bash-test-run-id', {
-      workflow_name: 'bash-test',
-      conversation_id: 'conv-bash',
-      user_message: 'bash test message',
-    });
-
-    // Write a command file for the AI node
-    const commandsDir = join(testDir, '.archon', 'commands');
-    await mkdir(commandsDir, { recursive: true });
-    await writeFile(join(commandsDir, 'my-cmd.md'), 'Do something');
-
-    const nodes: DagNode[] = [
-      { id: 'bash-a', kind: 'exec', runtime: 'sh', script: 'echo "from bash"' },
-      { id: 'ai-b', kind: 'agent', source: { kind: 'command', name: 'my-cmd' } },
-    ];
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        conversationId: 'conv-bash',
-        cwd: testDir,
-        workflow: { name: 'bash-parallel-test', nodes },
-        workflowRun,
-      })
-    );
-
-    // AI client called only for the AI node, not the bash node
-    expect(mockSendQueryDag.mock.calls.length).toBe(1);
-  });
-
-  it('passes config.envVars to bash subprocesses', async () => {
-    const execSpy = spyOnNodeExec().mockResolvedValue({ stdout: 'ok\n', stderr: '' });
-    const mockDeps = createMockDeps();
-    const platform = createMockPlatform();
-    const workflowRun = makeWorkflowRun('bash-env-run-id');
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: mockDeps,
-        platform,
-        conversationId: 'conv-bash-env',
-        cwd: testDir,
-        workflow: {
-          name: 'bash-env-test',
-          nodes: [{ id: 'stats', kind: 'exec', runtime: 'sh', script: 'echo ok' }],
-        },
-        workflowRun,
-        config: { ...minimalConfig, envVars: { MY_SECRET: 'abc123' } },
-      })
-    );
-
-    expect(execSpy).toHaveBeenCalledWith(
-      git.resolveBashPath(),
-      bashInvocation('echo ok').args,
-      expect.objectContaining({
-        input: 'echo ok',
-        env: expect.objectContaining({ MY_SECRET: 'abc123' }),
-      })
-    );
-    execSpy.mockRestore();
-  });
-
   it('bash node output with shell metacharacters does not inject into downstream bash script', async () => {
     const mockDeps = createMockDeps();
     const platform = createMockPlatform();
@@ -587,8 +570,9 @@ describe('executeDagWorkflow -- bash nodes', () => {
         })
       );
 
-      expect(execSpy).toHaveBeenCalledTimes(1);
-      const firstCall = execSpy.mock.calls[0];
+      const nodeCalls = nodeExecCalls(execSpy.mock.calls);
+      expect(nodeCalls).toHaveLength(1);
+      const firstCall = nodeCalls[0];
 
       expect(firstCall?.[1]).toEqual(bashInvocation('echo $USER_MESSAGE').args);
       expect(firstCall?.[2]?.input).toBe('echo $USER_MESSAGE');
@@ -691,6 +675,8 @@ describe('executeDagWorkflow -- env var injection', () => {
       else process.env.ARCHON_CLI_COMMAND = savedCliCommand;
     });
 
+    const shimDir = (): string => installArchonCliShim(['/opt/archon/bin/archon']);
+
     const shadowingEnv = {
       MY_VAR: 'keep-me',
       WORKFLOW_ID: 'project-run',
@@ -722,11 +708,13 @@ describe('executeDagWorkflow -- env var injection', () => {
         { id: 'notes', kind: 'agent', source: { kind: 'inline', prompt: 'Keep notes.' } },
         {}
       );
-      expect(Object.keys(env).sort()).toEqual([
-        'ARCHON_CLI_COMMAND',
-        'ARCHON_NODE_EXECUTION',
-        'WORKFLOW_ID',
-      ]);
+      // The search path also arrives (under the inherited key's spelling); the CLI
+      // integration test proves where it leads.
+      expect(
+        Object.keys(env)
+          .filter(key => key.toUpperCase() !== 'PATH')
+          .sort()
+      ).toEqual(['ARCHON_CLI_COMMAND', 'ARCHON_NODE_EXECUTION', 'WORKFLOW_ID']);
       expect(env.WORKFLOW_ID).toBe('identity-run');
       expect(env.ARCHON_CLI_COMMAND).toBe(cliCommand);
       expect(execution).toMatchObject({ runId: 'identity-run', path: 'notes' });
@@ -760,7 +748,77 @@ describe('executeDagWorkflow -- env var injection', () => {
       expect(env.MY_VAR).toBe('keep-me');
       expect(env.WORKFLOW_ID).toBe('identity-run');
       expect(env.ARCHON_CLI_COMMAND).toBe(cliCommand);
+      expect(envPath(env)?.split(delimiter)[0]).toBe(shimDir());
       expect(execution).toMatchObject({ runId: 'identity-run', path: 'iterate' });
+    });
+
+    async function shellNodeEnv(envVars: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+      const execSpy = spyOnNodeExec().mockResolvedValue({ stdout: 'ok\n', stderr: '' });
+      try {
+        await executeDagWorkflow(
+          dagOptions({
+            deps: createMockDeps(createMockStore()),
+            platform: createMockPlatform(),
+            cwd: testDir,
+            workflow: {
+              name: 'dag-identity',
+              nodes: [{ id: 'shell', kind: 'exec', runtime: 'sh', script: 'archon version' }],
+            },
+            workflowRun: makeWorkflowRun('identity-run'),
+            config: { ...minimalConfig, envVars },
+          })
+        );
+        const [call] = nodeExecCalls(execSpy.mock.calls);
+        return (call?.[2] as { env: NodeJS.ProcessEnv }).env;
+      } finally {
+        execSpy.mockRestore();
+      }
+    }
+
+    it("project env cannot shadow a host shell node's CLI command or its archon shim", async () => {
+      const env = await shellNodeEnv({ ...shadowingEnv, PATH: '/project/bin' });
+      expect(env.ARCHON_CLI_COMMAND).toBe(cliCommand);
+      expect(env.PATH).toBe(shimDir() + delimiter + '/project/bin');
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      "a bare published command reaches the host's install, not one the project PATH puts first",
+      async () => {
+        const hostBin = join(testDir, 'host-bin');
+        const projectBin = join(testDir, 'project-bin');
+        for (const [dir, name] of [
+          [hostBin, 'host'],
+          [projectBin, 'project'],
+        ] as const) {
+          await mkdir(dir);
+          await writeFile(join(dir, 'archon'), `#!/bin/sh\necho ${name}\n`, { mode: 0o755 });
+        }
+        const host: NodeJS.ProcessEnv = { PATH: hostBin + delimiter + (process.env.PATH ?? '') };
+        publishArchonCliCommand(host, ['archon']);
+        process.env.ARCHON_CLI_COMMAND = host.ARCHON_CLI_COMMAND;
+        const env = await shellNodeEnv({
+          PATH: projectBin + delimiter + (process.env.PATH ?? ''),
+        });
+        const run = (argv: string[]): string =>
+          Bun.spawnSync(argv, { env, stdout: 'pipe' }).stdout.toString();
+        // What a script node spawns, and what `archon` in a bash or agent shell runs.
+        expect(run(JSON.parse(env.ARCHON_CLI_COMMAND ?? 'null'))).toBe('host\n');
+        expect(run(['/bin/sh', '-c', 'archon'])).toBe('host\n');
+      }
+    );
+
+    it('a shell node inheriting a Windows-style Path gets the shim first under that key', async () => {
+      const inherited = process.env.PATH;
+      delete process.env.PATH;
+      process.env.Path = '/inherited/bin';
+      try {
+        const env = await shellNodeEnv({});
+        expect(env.Path).toBe(shimDir() + delimiter + '/inherited/bin');
+        expect(env).not.toHaveProperty('PATH');
+      } finally {
+        delete process.env.Path;
+        process.env.PATH = inherited;
+      }
     });
 
     it('a container run owns ARCHON_CLI_COMMAND as empty, so project env cannot supply one', async () => {

@@ -36,6 +36,7 @@ export const BASH_NODE_AI_FIELDS: readonly string[] = [
   'skills',
   'plugins',
   'agents',
+  'tools',
   'pi',
   'effort',
   'maxBudgetUsd',
@@ -46,9 +47,6 @@ export const BASH_NODE_AI_FIELDS: readonly string[] = [
   'sandbox',
   'persist_session',
 ];
-
-/** AI-specific fields that are meaningless on script nodes — same as bash nodes */
-export const SCRIPT_NODE_AI_FIELDS: readonly string[] = BASH_NODE_AI_FIELDS;
 
 /** Fields ignored by a loop's own provider call, derived from its authored projection. */
 export const LOOP_NODE_AI_FIELDS: readonly string[] = [
@@ -119,6 +117,8 @@ export const INCLUDE_NODE_IGNORED_FIELDS: readonly string[] = [
   'output_type',
   'always_run',
   'idle_timeout',
+  // The included nodes write their own output; `asks: true` belongs on the one that judges.
+  'asks',
 ];
 
 /**
@@ -175,5 +175,14 @@ export function ignoredFieldsForNode(
  * consulted, so its answer there is never reached.
  */
 export function isOutputFormatEnforced(node: DagNode | IncludeDirective): boolean {
-  return !ignoredFieldsForNode(node)?.fields.includes('output_format');
+  return !nodeIgnoresField(node, 'output_format');
+}
+
+/**
+ * Whether this node's kind accepts `field` in YAML but never reads it. The loader warns
+ * about such a field, and the resource validator skips checking what it names, since
+ * the run never loads it.
+ */
+export function nodeIgnoresField(node: DagNode | IncludeDirective, field: string): boolean {
+  return ignoredFieldsForNode(node)?.fields.includes(field) ?? false;
 }

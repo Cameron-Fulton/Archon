@@ -10,12 +10,14 @@ import type { WorktreeStatusBreakdown } from '@archon/isolation';
 import { isBranchMerged, isPatchEquivalent, toBranchName, toRepoPath } from '@archon/git';
 import type { RepoPath, BranchName } from '@archon/git';
 import type { PrLookup } from '@archon/isolation';
+import { holderLogFields } from '@archon/isolation/types';
 import {
   getRegisteredPlatformPolicies,
   retainsWorkspace,
   unknownPlatformReason,
 } from '../platforms/registry';
 import * as isolationEnvDb from '../db/isolation-environments';
+import { readCheckoutHolders } from '../db/isolation-env-users';
 import * as conversationDb from '../db/conversations';
 import * as sessionDb from '../db/sessions';
 import { SessionNotFoundError } from '../db/sessions';
@@ -23,36 +25,15 @@ import { ConversationNotFoundError } from '../types';
 import { getLog } from './cleanup/log';
 import { resolveRepoGitContext } from './cleanup/merge-verdict';
 import { statusDiagnostic } from './cleanup/status-diagnostic';
-import { checkRemoval, getLiveRunBlocker } from './cleanup/run-lock';
+import { checkRemoval, sweepRemoteTips } from './cleanup/run-lock';
 import { removeEnvironment } from './cleanup/remove-environment';
 import { reapContainerEnvironments, type ContainerCleanupReport } from './cleanup/containers';
 import { recordCleanupRemoval, type CleanupOperationResult } from './cleanup/merged-sweep';
 import { sweepScheduledEnvironment, type CleanupReport } from './cleanup/scheduled-sweep';
-
-function readPositiveIntegerEnv(
-  name: string,
-  defaultValue: number,
-  maximum = Number.MAX_SAFE_INTEGER
-): number {
-  const value = process.env[name];
-  if (value === undefined) return defaultValue;
-  const parsed = /^\d+$/.test(value.trim()) ? Number(value) : NaN;
-  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > maximum) {
-    const limit = maximum === Number.MAX_SAFE_INTEGER ? '' : `; maximum is ${String(maximum)}`;
-    throw new Error(
-      `${name} must be a positive integer; received ${JSON.stringify(value)}${limit}`
-    );
-  }
-  return parsed;
-}
+import { cleanupIntervalHours, readPositiveIntegerEnv } from './cleanup/cleanup-interval';
 
 const STALE_THRESHOLD_DAYS = readPositiveIntegerEnv('STALE_THRESHOLD_DAYS', 14);
-// Runtime timers clamp delays above the signed 32-bit millisecond limit to 1 ms.
-const CLEANUP_INTERVAL_HOURS = readPositiveIntegerEnv(
-  'CLEANUP_INTERVAL_HOURS',
-  6,
-  Math.floor(2_147_483_647 / (60 * 60 * 1000))
-);
+const CLEANUP_INTERVAL_HOURS = cleanupIntervalHours();
 const SESSION_RETENTION_DAYS = readPositiveIntegerEnv('SESSION_RETENTION_DAYS', 30);
 
 // Export configuration for use by other modules
@@ -129,21 +110,19 @@ export async function onConversationClosed(
   // read before the null-out below: a top-level run attaches to its env ONLY
   // through this conversation's reference, so clearing first would erase the
   // pin and let the env be removed under a running or paused run.
-  const liveRun = await getLiveRunBlocker(envId);
-  if (liveRun) {
-    getLog().info(
-      { envId, runId: liveRun.runId, runStatus: liveRun.runStatus },
-      'env_has_live_run'
-    );
+  const { holder } = await readCheckoutHolders(envId);
+  if (holder) {
+    getLog().info({ envId, ...holderLogFields(holder) }, 'env_has_live_run');
     return;
   }
 
   const result = await removeEnvironment(env, {
-    force: false,
     deleteRemoteBranch: options?.merged,
   });
-  if (result.skippedReason && result.skippedReason !== 'already destroyed') {
-    throw new Error(`Conversation cleanup retained environment ${envId}: ${result.skippedReason}`);
+  const { outcome } = result;
+  // Already destroyed is the end state this cleanup wants; anything else kept the checkout.
+  if (outcome.kind !== 'removed' && outcome.reason !== 'already destroyed') {
+    throw new Error(`Conversation cleanup retained environment ${envId}: ${outcome.reason}`);
   }
 
   // Clear this conversation's reference (best-effort - conversation may be deleted).
@@ -167,6 +146,8 @@ export async function onConversationClosed(
  * Run full scheduled cleanup cycle
  * 1. Find and remove merged branches
  * 2. Find and remove stale environments
+ * 3. Delete old inactive sessions
+ * 4. Remove the files of ended runs past `retention.days`, keeping their rows
  */
 export async function runScheduledCleanup(): Promise<CleanupReport> {
   // Fail before any sweep can mutate rows, even when there are no environments.
@@ -186,6 +167,7 @@ export async function runScheduledCleanup(): Promise<CleanupReport> {
     const sweep = {
       staleDays: STALE_THRESHOLD_DAYS,
       prStateCache: new Map<string, PrLookup>(),
+      remoteTips: sweepRemoteTips(),
       report,
     };
     for (const env of environments) {
@@ -211,6 +193,19 @@ export async function runScheduledCleanup(): Promise<CleanupReport> {
     const err = error as Error;
     getLog().error({ err: error }, 'session_cleanup_failed');
     report.errors.push({ id: 'session-cleanup', error: err.message });
+  }
+
+  try {
+    // Loaded here, not at module load: the pass reads the workflow store, which pulls in
+    // the whole engine, and is built only when retention is on.
+    const { runConfiguredRetention } = await import('./cleanup/run-retention');
+    report.retention = await runConfiguredRetention(async () =>
+      (await import('../workflows/store-adapter')).createWorkflowStore()
+    );
+  } catch (error) {
+    const err = error as Error;
+    getLog().error({ err: error }, 'run_files_retention_failed');
+    report.errors.push({ id: 'retention', error: err.message });
   }
 
   getLog().info(
@@ -351,6 +346,7 @@ export async function cleanupStaleWorktrees(
     releasedFailedRuns: [],
   };
   const repoPath = toRepoPath(mainRepoPath);
+  const remoteTips = sweepRemoteTips();
   getRegisteredPlatformPolicies();
   const environments = (await isolationEnvDb.listByCodebaseWithAge(codebaseId)).filter(
     env => env.provider === 'worktree'
@@ -371,12 +367,13 @@ export async function cleanupStaleWorktrees(
       const check = await checkRemoval(env, repoPath, {
         kind: 'stale',
         staleDays: STALE_THRESHOLD_DAYS,
+        remoteTips,
       });
       if (check.blocker) {
         result.skipped.push({ branchName: env.branch_name, reason: check.blocker.display });
         continue;
       }
-      const removeResult = await removeEnvironment(env);
+      const removeResult = await removeEnvironment(env, { release: check.release });
       recordCleanupRemoval(result, env.branch_name, removeResult, check.released);
     } catch (error) {
       const err = error as Error;

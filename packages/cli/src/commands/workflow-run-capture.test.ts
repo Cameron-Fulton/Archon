@@ -1,3 +1,4 @@
+import { makeContinuationRun } from '../test-support/workflow-continuation-fixture';
 import {
   mockFolderBackendPrepare,
   recordCapturedSourceCalls,
@@ -9,11 +10,15 @@ import {
 
 import { describe, it, expect, beforeEach, afterEach, spyOn, mock } from 'bun:test';
 import { existsSync } from 'node:fs';
-
-import { join } from 'node:path';
+import { mkdir, mkdtemp, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { trackTempRoots } from '@archon/paths/test-utils';
 
 import { makeTestResolvedWorkflow, makeTestWorkflowWithSource } from '@archon/workflows/test-utils';
 import { workflowRunCommand } from './workflow-run-owned';
+
+const trackTempRoot = trackTempRoots();
 
 describe('workflowRunCommand — continuation and capture ownership (#2646)', () => {
   let consoleSpy: ReturnType<typeof spyOn>;
@@ -52,17 +57,14 @@ describe('workflowRunCommand — continuation and capture ownership (#2646)', ()
     });
   });
 
-  it('executes the graph the run froze on `run <name> --resume`, not the one in the checkout', () =>
+  it('executes the graph the continued run froze, not the one in the checkout', () =>
     recordCapturedSourceCalls(async capturedSourceOwnerCalls => {
-      // The name form names its run indirectly, so it used to reach the resumable row only
-      // after the graph was already chosen from live discovery — while the executor still
-      // fed that graph the frozen commands and scripts. Two vintages in one run, on the one
-      // resume form that never carried a run object.
+      // Choosing the graph from live discovery while the executor feeds it the frozen
+      // commands and scripts would run two vintages in one run.
       const { executeWorkflow } = await import('@archon/workflows/executor');
       const { hydrateResumableRun } = await import('@archon/workflows/run-resume');
       const conversationDb = await import('@archon/core/db/conversations');
       const codebaseDb = await import('@archon/core/db/codebases');
-      const workflowDb = await import('@archon/core/db/workflows');
       const { discoverWorkflowsWithConfig } = await import('@archon/workflows/workflow-discovery');
 
       const frozen = makeTestResolvedWorkflow({ name: 'review-block', description: 'frozen' });
@@ -84,11 +86,6 @@ describe('workflowRunCommand — continuation and capture ownership (#2646)', ()
       mockResolveContinuationWorkflow
         .mockResolvedValueOnce(frozenContinuation)
         .mockResolvedValueOnce(frozenContinuation);
-      (workflowDb.findResumableRun as ReturnType<typeof mock>).mockResolvedValueOnce({
-        id: 'run-prior',
-        working_path: null,
-        workflow_name: 'review-block',
-      });
       (hydrateResumableRun as ReturnType<typeof mock>).mockResolvedValueOnce({
         preCreatedRun: { id: 'run-prior', workflow_name: 'review-block' },
         priorCompletedNodes: new Map([['node-a', 'done']]),
@@ -109,6 +106,12 @@ describe('workflowRunCommand — continuation and capture ownership (#2646)', ()
       try {
         await workflowRunCommand(createTestWorkflowHost(), '/repo/root', 'review-block', 'go', {
           resume: true,
+          continuationRun: makeContinuationRun({
+            id: 'run-prior',
+            working_path: tmpdir(),
+            workflow_name: 'review-block',
+            codebase_id: null,
+          }),
         });
       } finally {
         discoverMock.mockResolvedValue({ workflows: [], errors: [] });
@@ -248,10 +251,31 @@ describe('workflowRunCommand — continuation and capture ownership (#2646)', ()
       ]);
     }));
 
-  it('binds the run artifacts directory into the container, created on the host first', () =>
+  it('binds the run artifacts directory and its shared source link into the container', () =>
     recordCapturedSourceCalls(async () => {
       const { discoverWorkflowsWithConfig } = await import('@archon/workflows/workflow-discovery');
+      const { finalizeWorkflowSource, prepareWorkflowSource } = await import(
+        '@archon/workflows/run-source'
+      );
       const codebaseDb = await import('@archon/core/db/codebases');
+      // Finalizing publishes the capture into the shared store and leaves the run's source
+      // path as a directory link to it; that link is what the container must mount.
+      const home = trackTempRoot(await mkdtemp(join(tmpdir(), 'run-capture-link-')));
+      const entry = join(home, 'workflow-source', 'store', 'a'.repeat(64));
+      const sourceLink = join(home, 'workflow-source', 'runs', 'test-run-id');
+      await mkdir(entry, { recursive: true });
+      await mkdir(dirname(sourceLink), { recursive: true });
+      await symlink(
+        relative(dirname(sourceLink), entry),
+        sourceLink,
+        process.platform === 'win32' ? 'junction' : 'dir'
+      );
+      (finalizeWorkflowSource as ReturnType<typeof mock>).mockImplementationOnce(
+        async (_deps: unknown, prepared: Awaited<ReturnType<typeof prepareWorkflowSource>>) => ({
+          ...prepared,
+          anchor: { ...prepared.anchor, root: sourceLink },
+        })
+      );
 
       (discoverWorkflowsWithConfig as ReturnType<typeof mock>).mockResolvedValueOnce({
         workflows: [makeTestWorkflowWithSource({ name: 'assist' })],
@@ -285,7 +309,7 @@ describe('workflowRunCommand — continuation and capture ownership (#2646)', ()
 
       expect(mockFolderBackendPrepare).toHaveBeenCalledWith(
         expect.objectContaining({
-          sourceMount: '/test/capture',
+          sourceMount: sourceLink,
           artifactsMount: expectedArtifacts,
         })
       );

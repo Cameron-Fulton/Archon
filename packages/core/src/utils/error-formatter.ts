@@ -11,10 +11,7 @@ import { WorkflowAdoptionError } from '../operations/workflow-adoption';
 import type { ProviderFailure } from '@archon/provider-contract';
 import { MissingProjectDirectoryError } from '@archon/isolation';
 import { ConnectedCredentialUnavailableError } from '../credentials/unavailable-error';
-import {
-  collectCredentialValues,
-  redactCredentialValues,
-} from '@archon/paths/credential-redaction';
+import { redactCredentialValues } from '@archon/paths/credential-redaction';
 
 const SHOWN_EVIDENCE_MAX_CHARS = 600;
 const CREDENTIAL_MARKERS = ['password', 'token', 'secret', 'key='];
@@ -58,6 +55,8 @@ export function formatProviderFailure(failure: ProviderFailure): string {
       return `⚠️ The AI provider is at capacity${detail}. Wait and try again.`;
     case 'transient':
       return `⚠️ The AI provider failed temporarily${detail}. Try again.`;
+    case 'schema_unmet':
+      return `⚠️ The AI could not produce output matching the required format${detail}. Try again.`;
     case 'unknown':
       return `⚠️ AI error${detail}. Try /reset if issue persists.`;
     default: {
@@ -118,6 +117,6 @@ export function classifyAndFormatError(error: Error, surface: WorkflowCommandSur
   ) {
     return '⚠️ An unexpected error occurred.';
   }
-  const safeMessage = redactCredentialValues(message, collectCredentialValues(process.env));
+  const safeMessage = redactCredentialValues(message);
   return `⚠️ Error: ${safeMessage}`;
 }

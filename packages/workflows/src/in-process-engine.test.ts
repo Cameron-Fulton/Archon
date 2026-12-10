@@ -12,7 +12,8 @@ import { WorkflowExecutionHandoffError } from './engine-port';
  * `./executor` or `@archon/workflows/executor` itself.
  */
 import { providerRegistry } from '@archon/providers';
-import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { opsCwd } from './engine-contract-fixtures';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -39,10 +40,7 @@ mock.module('@archon/paths', () => ({
   createLogger: mock(() => mockLogger),
   parseOwnerRepo: mock(() => null),
   resolveRepoProjectIdentity: mock(() => null),
-  getRunArtifactsPath: mock(() => '/tmp/artifacts'),
-  getProjectLogsPath: mock(() => '/tmp/logs'),
-  getProjectArtifactsPath: mock(() => '/tmp/artifacts-root'),
-  resolveProjectStorageKey: mock(() => ({ kind: 'cwd', cwd: '/tmp/ops' })),
+  resolveProjectStorageKey: mock(() => ({ kind: 'cwd', cwd: opsCwd() })),
   getProjectStoragePaths: mock(() => ({
     root: '/tmp/ws',
     artifactsRoot: '/tmp/ws/artifacts',
@@ -59,11 +57,6 @@ mock.module('@archon/paths', () => ({
   })),
   isInsideArchonHome: mock(() => true),
   slugifyFolderName: mock((name: string) => name),
-  getFolderRunArtifactsPath: mock(
-    (slug: string, runId: string) => `/tmp/_folder/${slug}/artifacts/runs/${runId}`
-  ),
-  getFolderProjectLogsPath: mock((slug: string) => `/tmp/_folder/${slug}/logs`),
-  getFolderProjectArtifactsPath: mock((slug: string) => `/tmp/_folder/${slug}/artifacts`),
   getScopeArtifactsPath: mock(
     (root: string, wf: string, scope: string) => `${root}/scopes/${wf}/${scope}`
   ),
@@ -71,6 +64,7 @@ mock.module('@archon/paths', () => ({
 }));
 
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   getDefaultBranch: mock(async () => 'main'),
   getDefaultRemote: mock(async () => 'origin'),
   toRepoPath: mock((p: string) => p),
@@ -121,7 +115,7 @@ import { createFileWorkflowStore } from './file-store';
 import { resolveWorkflow } from './graph-plan';
 import type { IWorkflowPlatform, WorkflowDeps } from './deps';
 import type { WorkflowRunDelivery } from './engine-port';
-import { executionClaim, type IWorkflowStore } from './store';
+import { ResumeCheckoutMissingError, executionClaim, type IWorkflowStore } from './store';
 import type { WorkflowRun } from './schemas/workflow-run';
 
 runWorkflowEngineContractTests(providerRegistry, deps => new InProcessWorkflowEngine(deps), {
@@ -130,6 +124,9 @@ runWorkflowEngineContractTests(providerRegistry, deps => new InProcessWorkflowEn
 
 describe('InProcessWorkflowEngine', () => {
   const roots = trackTempRoots();
+  beforeEach(() => {
+    roots(opsCwd());
+  });
   const originalArchonHome = process.env.ARCHON_HOME;
   afterEach(() => {
     dagBody = undefined;
@@ -244,7 +241,7 @@ describe('InProcessWorkflowEngine', () => {
           engine.submit({
             platform,
             conversationId: 'conv-1',
-            cwd: '/tmp/ops',
+            cwd: opsCwd(),
             workflow: parent,
             userMessage: '',
             options: {
@@ -278,7 +275,7 @@ describe('InProcessWorkflowEngine', () => {
         engine.submit({
           platform,
           conversationId: 'conv-1',
-          cwd: '/tmp/ops',
+          cwd: opsCwd(),
           workflow: parent,
           userMessage: '',
           options: { preCreatedRun: pending },
@@ -297,6 +294,7 @@ describe('InProcessWorkflowEngine', () => {
       const run = await store.createWorkflowRun({
         workflow_name: parent.name,
         user_message: '',
+        working_path: opsCwd(),
         metadata: { ai_configuration: { version: 2 } },
       });
       let owned = await store.claimPendingWorkflowRun(run.id);
@@ -311,7 +309,7 @@ describe('InProcessWorkflowEngine', () => {
       }
       const before = await store.getWorkflowRun(run.id);
       await expect(
-        executeWorkflow(deps, platform, 'conv-1', '/tmp/ops', parent, '', undefined, {
+        executeWorkflow(deps, platform, 'conv-1', opsCwd(), parent, '', undefined, {
           preCreatedRun: owned,
           priorCompletedNodes: new Map(),
         })
@@ -330,9 +328,37 @@ describe('InProcessWorkflowEngine', () => {
       data: { node_output: step },
     });
 
+  it('refuses a run whose working path is gone, before anything claims it', async () => {
+    const { engine, store } = await makeEngine();
+    const gone = join(roots(await mkdtemp(join(tmpdir(), 'archon-gone-'))), 'removed-worktree');
+    const run = await store.createWorkflowRun({
+      workflow_name: parent.name,
+      user_message: '',
+      working_path: gone,
+    });
+    await store.failWorkflowRun(run.id, 'interrupted');
+    const failed = await store.getWorkflowRun(run.id);
+    if (!failed) throw new Error('expected failed run');
+    await expect(
+      engine.resume({
+        platform,
+        conversationId: 'conv-1',
+        cwd: gone,
+        userMessage: '',
+        run: failed,
+        legacyWorkflow: parent,
+      })
+    ).rejects.toBeInstanceOf(ResumeCheckoutMissingError);
+    expect(await store.getWorkflowRun(run.id)).toEqual(failed);
+  });
+
   it('preserves a configuration load failure with exactly one terminal write on resume', async () => {
     const { engine, store, deps } = await makeEngine();
-    const run = await store.createWorkflowRun({ workflow_name: parent.name, user_message: '' });
+    const run = await store.createWorkflowRun({
+      workflow_name: parent.name,
+      user_message: '',
+      working_path: opsCwd(),
+    });
     await completeNode(store, run.id, 'first');
     await store.failWorkflowRun(run.id, 'interrupted');
     const failed = await store.getWorkflowRun(run.id);
@@ -347,12 +373,11 @@ describe('InProcessWorkflowEngine', () => {
       const admission = await engine.resume({
         platform,
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         legacyWorkflow: parent,
       });
-      if (!admission.accepted) throw new Error('expected resume');
       await expect(admission.settled).rejects.toBe(cause);
       expect(failRun).toHaveBeenCalledTimes(1);
       expect(await store.getWorkflowRun(run.id)).toMatchObject({
@@ -372,6 +397,7 @@ describe('InProcessWorkflowEngine', () => {
       const run = await store.createWorkflowRun({
         workflow_name: parent.name,
         user_message: '',
+        working_path: opsCwd(),
         metadata:
           phase === 'configuration'
             ? { ai_configuration: { version: 2 } }
@@ -387,21 +413,21 @@ describe('InProcessWorkflowEngine', () => {
       const admission = engine.resume({
         platform,
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         legacyWorkflow: parent,
         prepareExecution: async () => {
           await store.failWorkflowRun(run.id, 'replaced');
-          replacement = await store.resumeWorkflowRun(run.id);
+          await store.resumeWorkflowRun(run.id);
+          replacement = (await store.getWorkflowRun(run.id)) ?? undefined;
           if (phase === 'preparation') throw new Error('preparation refused');
-          return { cwd: '/tmp/ops' };
+          return { cwd: opsCwd() };
         },
       });
       if (phase === 'preparation') await expect(admission).rejects.toThrow('preparation refused');
       else {
         const accepted = await admission;
-        if (!accepted.accepted) throw new Error('expected resume');
         await expect(accepted.settled).rejects.toThrow(
           phase === 'configuration'
             ? 'Invalid recorded run AI configuration'
@@ -420,6 +446,7 @@ describe('InProcessWorkflowEngine', () => {
       const run = await store.createWorkflowRun({
         workflow_name: parent.name,
         user_message: '',
+        working_path: opsCwd(),
         metadata: phase === 'stamp' ? { continuation: { mode: 'unsupported' } } : {},
       });
       await completeNode(store, run.id, 'first');
@@ -430,19 +457,18 @@ describe('InProcessWorkflowEngine', () => {
       const admission = engine.resume({
         platform,
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         legacyWorkflow: parent,
         prepareExecution: async () => {
           if (phase === 'preparation') throw cause;
-          return { cwd: '/tmp/ops' };
+          return { cwd: opsCwd() };
         },
       });
       if (phase === 'preparation') await expect(admission).rejects.toBe(cause);
       else {
         const accepted = await admission;
-        if (!accepted.accepted) throw new Error('expected resume');
         await expect(accepted.settled).rejects.toThrow('Invalid recorded continuation metadata');
       }
       expect(await store.getWorkflowRun(run.id)).toMatchObject({
@@ -463,6 +489,7 @@ describe('InProcessWorkflowEngine', () => {
         const run = await store.createWorkflowRun({
           workflow_name: parent.name,
           user_message: '',
+          working_path: opsCwd(),
           metadata: phase === 'stamp' ? { continuation: { mode: 'unsupported' } } : {},
         });
         await completeNode(store, run.id, 'first');
@@ -477,7 +504,7 @@ describe('InProcessWorkflowEngine', () => {
           const admission = await engine.resume({
             platform,
             conversationId: 'conv-1',
-            cwd: '/tmp/ops',
+            cwd: opsCwd(),
             userMessage: '',
             run: failed,
             legacyWorkflow:
@@ -496,10 +523,9 @@ describe('InProcessWorkflowEngine', () => {
                 await store.resumeWorkflowRun(run.id);
               }
               before = await store.getWorkflowRun(run.id);
-              return { cwd: '/tmp/ops' };
+              return { cwd: opsCwd() };
             },
           });
-          if (!admission.accepted) throw new Error('expected resume');
           const refusal =
             phase === 'stamp' ? 'Invalid recorded continuation metadata' : "node 'child'";
           await expect(admission.settled).rejects.toThrow(refusal);
@@ -530,6 +556,7 @@ describe('InProcessWorkflowEngine', () => {
       const run = await store.createWorkflowRun({
         workflow_name: parent.name,
         user_message: '',
+        working_path: opsCwd(),
         metadata: { isolation: 'container', isolation_env_id: 'env-x' },
       });
       await completeNode(store, run.id, 'first');
@@ -543,17 +570,17 @@ describe('InProcessWorkflowEngine', () => {
           sendMessage: async () => {
             if (claim === 'replaced') {
               await store.failWorkflowRun(run.id, 'replaced');
-              replacement = await store.resumeWorkflowRun(run.id);
+              await store.resumeWorkflowRun(run.id);
+              replacement = (await store.getWorkflowRun(run.id)) ?? undefined;
             }
           },
         },
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         legacyWorkflow: parent,
       });
-      if (!accepted.accepted) throw new Error('expected resume');
       const result = await accepted.settled;
       expect(result).toMatchObject({ success: false, error: expect.stringContaining('CLI') });
       if (claim === 'replaced') {
@@ -574,7 +601,11 @@ describe('InProcessWorkflowEngine', () => {
     'returns the original %s resume result without another terminal write or required status read',
     async status => {
       const { engine, store } = await makeEngine();
-      const run = await store.createWorkflowRun({ workflow_name: parent.name, user_message: '' });
+      const run = await store.createWorkflowRun({
+        workflow_name: parent.name,
+        user_message: '',
+        working_path: opsCwd(),
+      });
       await completeNode(store, run.id, 'first');
       await store.failWorkflowRun(run.id, 'interrupted');
       const failed = await store.getWorkflowRun(run.id);
@@ -600,12 +631,11 @@ describe('InProcessWorkflowEngine', () => {
         const admission = await engine.resume({
           platform,
           conversationId: 'conv-1',
-          cwd: '/tmp/ops',
+          cwd: opsCwd(),
           userMessage: '',
           run: failed,
           legacyWorkflow: parent,
         });
-        if (!admission.accepted) throw new Error('expected resume');
         expect(await admission.settled).toEqual({
           success: false,
           workflowRunId: run.id,
@@ -630,6 +660,7 @@ describe('InProcessWorkflowEngine', () => {
     const run = await store.createWorkflowRun({
       workflow_name: parent.name,
       user_message: '',
+      working_path: opsCwd(),
       metadata: { isolation: 'container', isolation_env_id: 'env-x' },
     });
     await completeNode(store, run.id, 'first');
@@ -642,12 +673,11 @@ describe('InProcessWorkflowEngine', () => {
       const admission = await engine.resume({
         platform,
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         legacyWorkflow: parent,
       });
-      if (!admission.accepted) throw new Error('expected resume');
       await expect(admission.settled).rejects.toMatchObject({
         name: 'TerminalStatusWriteError',
         cause: persistError,
@@ -672,7 +702,7 @@ describe('InProcessWorkflowEngine', () => {
     const result = await engine.submit({
       platform,
       conversationId: 'conv-1',
-      cwd: '/tmp/ops',
+      cwd: opsCwd(),
       workflow: parent,
       userMessage: '',
       options: { preCreatedRun: pending },
@@ -690,7 +720,11 @@ describe('InProcessWorkflowEngine', () => {
     'preserves ownership across a %s rejection on resume',
     async kind => {
       const { engine, store } = await makeEngine();
-      const run = await store.createWorkflowRun({ workflow_name: parent.name, user_message: '' });
+      const run = await store.createWorkflowRun({
+        workflow_name: parent.name,
+        user_message: '',
+        working_path: opsCwd(),
+      });
       await completeNode(store, run.id, 'first');
       await store.failWorkflowRun(run.id, 'interrupted');
       const failed = await store.getWorkflowRun(run.id);
@@ -726,12 +760,11 @@ describe('InProcessWorkflowEngine', () => {
         const admission = await engine.resume({
           platform,
           conversationId: 'conv-1',
-          cwd: '/tmp/ops',
+          cwd: opsCwd(),
           userMessage: '',
           run: failed,
           legacyWorkflow: parent,
         });
-        if (!admission.accepted) throw new Error('expected resume');
         if (kind === 'pre-publication') {
           expect(await admission.settled).toMatchObject({ success: false, error: cause.message });
         } else {
@@ -752,7 +785,11 @@ describe('InProcessWorkflowEngine', () => {
 
   it('keeps the execution error when resume cannot mark the run failed', async () => {
     const { engine, store } = await makeEngine();
-    const run = await store.createWorkflowRun({ workflow_name: parent.name, user_message: '' });
+    const run = await store.createWorkflowRun({
+      workflow_name: parent.name,
+      user_message: '',
+      working_path: opsCwd(),
+    });
     await completeNode(store, run.id, 'first');
     await store.failWorkflowRun(run.id, 'interrupted');
     const failed = await store.getWorkflowRun(run.id);
@@ -763,7 +800,7 @@ describe('InProcessWorkflowEngine', () => {
       const admission = await engine.resume({
         platform,
         conversationId: 'conv-1',
-        cwd: '/tmp/ops',
+        cwd: opsCwd(),
         userMessage: '',
         run: failed,
         // The executor refuses a run budget over a `workflow:` node before its own
@@ -775,7 +812,6 @@ describe('InProcessWorkflowEngine', () => {
           nodes: [{ id: 'child', kind: 'workflow', workflow: 'child' }],
         }),
       });
-      if (!admission.accepted) throw new Error('expected resume');
       await expect(admission.settled).rejects.toMatchObject({
         name: 'TerminalStatusWriteError',
         cause: persistError,
@@ -795,6 +831,7 @@ describe('InProcessWorkflowEngine', () => {
     const run = await store.createWorkflowRun({
       workflow_name: parent.name,
       user_message: '',
+      working_path: root,
     });
     await store.updateWorkflowRun(run.id, { output_root: root });
     await completeNode(store, run.id, 'first');
@@ -819,7 +856,6 @@ describe('InProcessWorkflowEngine', () => {
       legacyWorkflow: parent,
       options: { deferScratchCleanup: cleanup => cleanups.push(cleanup) },
     });
-    if (!admission.accepted) throw new Error('expected resume');
     const result = await admission.settled;
 
     expect(result).toMatchObject({ success: true, workflowRunId: run.id });
@@ -842,7 +878,7 @@ describe('InProcessWorkflowEngine', () => {
           parent_run_id: workflowRun.id,
         });
         childRunId = childRun.id;
-        await executeWorkflow(deps, platform, 'conv-1', '/tmp/ops', child, '', undefined, {
+        await executeWorkflow(deps, platform, 'conv-1', opsCwd(), child, '', undefined, {
           preCreatedRun: childRun,
         });
         await completeNode(deps.store, workflowRun.id, 'child');
@@ -865,7 +901,7 @@ describe('InProcessWorkflowEngine', () => {
     const result = await engine.submit({
       platform,
       conversationId: 'conv-1',
-      cwd: '/tmp/ops',
+      cwd: opsCwd(),
       workflow: parent,
       userMessage: '',
       options: { preCreatedRun: pending },
@@ -910,7 +946,7 @@ describe('InProcessWorkflowEngine', () => {
     const first = await engine.submit({
       platform,
       conversationId: 'conv-1',
-      cwd: '/tmp/ops',
+      cwd: opsCwd(),
       workflow: parent,
       userMessage: '',
       options: { onExecutionClaimed },
@@ -923,13 +959,12 @@ describe('InProcessWorkflowEngine', () => {
     const admission = await engine.resume({
       platform,
       conversationId: 'conv-1',
-      cwd: '/tmp/ops',
+      cwd: opsCwd(),
       userMessage: '',
       run: failed,
       legacyWorkflow: parent,
       options: { onExecutionClaimed },
     });
-    if (!admission.accepted) throw new Error('expected resume');
     await admission.settled;
     expect(claims[0]).toBeNull();
     expect(typeof claims[1]).toBe('string');

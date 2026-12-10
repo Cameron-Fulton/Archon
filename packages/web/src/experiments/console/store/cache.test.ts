@@ -516,3 +516,64 @@ describe('invalidation during a subscribed load', () => {
     }
   );
 });
+
+describe('invalidation during a load its last subscriber abandons', () => {
+  test('the stale result is not kept: a remount loads fresh', async () => {
+    const key = 'test:abandoned-stale-load';
+    let resolveFirst: (value: string) => void = () => {};
+    const unsubscribe = subscribeKey(
+      key,
+      () => {},
+      () =>
+        new Promise<string>(resolve => {
+          resolveFirst = resolve;
+        })
+    );
+    // The server state changes while the first load is in flight, then the page unmounts.
+    invalidate(key);
+    unsubscribe();
+    resolveFirst('before the change');
+    await flush();
+
+    let loads = 0;
+    const unsubscribe2 = subscribeKey(
+      key,
+      () => {},
+      () => {
+        loads += 1;
+        return Promise.resolve('after the change');
+      }
+    );
+    await flush();
+    expect(loads).toBe(1);
+    expect(get(key)).toBe('after the change');
+    unsubscribe2();
+  });
+});
+
+describe('subscribeKey — revalidateOnSubscribe', () => {
+  test('a warm key reloads on its first resubscribe, keeping the old value until the new lands', async () => {
+    const key = 'test:revalidate-on-subscribe';
+    let release: (value: string) => void = () => {};
+    const values = ['v1', 'v2'];
+    let loads = 0;
+    const loader = (): Promise<string> => {
+      const value = values[loads] ?? 'unexpected';
+      loads += 1;
+      return loads === 1 ? Promise.resolve(value) : new Promise(resolve => (release = resolve));
+    };
+    subscribeKey(key, () => {}, loader, { revalidateOnSubscribe: true })();
+    await flush();
+    expect(get(key)).toBe('v1');
+
+    const first = subscribeKey(key, () => {}, loader, { revalidateOnSubscribe: true });
+    const second = subscribeKey(key, () => {}, loader, { revalidateOnSubscribe: true });
+    expect(loads).toBe(2); // the second, concurrent subscriber starts no load of its own
+    expect(get(key)).toBe('v1');
+    release('v2');
+    await flush();
+    expect(get(key)).toBe('v2');
+    first();
+    second();
+  });
+});

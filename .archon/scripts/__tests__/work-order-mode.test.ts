@@ -836,11 +836,20 @@ Object.defineProperty(Bun, 'spawnSync', { value: (argv, settings) => {
       Object.assign(process.env, saved);
     }
 
+    const mergeLaunchSpyPreload = `
+const origSpawn = Bun.spawnSync.bind(Bun);
+Object.defineProperty(Bun, 'spawnSync', { value: (argv, settings) => {
+  if (Array.isArray(argv) && argv.includes('archon-merge-queue')) {
+    appendFileSync('{ARTIFACTS}/merge-queue-launches.log', argv.join(' ') + '\\n');
+  }
+  return origSpawn(argv, settings);
+} });
+`;
     const ruling = runPackScript('merge-queue/scripts/ruling', {
       source: 'gh',
       cwd: checkout,
       forge: { kind: 'command', argv: [process.execPath, FAKE_ARCHON] },
-      preload: NO_ISSUES_READ_PRELOAD,
+      preload: NO_ISSUES_READ_PRELOAD + mergeLaunchSpyPreload,
       inputs: {
         ...env,
         WORKFLOW_ID: 'merge-run-2',
@@ -864,6 +873,8 @@ Object.defineProperty(Bun, 'spawnSync', { value: (argv, settings) => {
     expect(JSON.parse(ruling.stdout)).toMatchObject({ decision: 'merge', section: '' });
     expect(ruling.bodies).toEqual([]);
     expect(readLines(join(ruling.artifacts, 'forbidden-issue-calls.log'))).toEqual([]);
+    // Script nodes carry no Claude login in work-order mode, so no follow-up run starts here.
+    expect(readLines(join(ruling.artifacts, 'merge-queue-launches.log'))).toEqual([]);
   }, 20_000);
 
   it('ruling with effect=return writes no issue body and skips launching archon-build-queue in work-order mode', () => {

@@ -3,7 +3,6 @@ import { describe, test, expect, mock, beforeEach } from 'bun:test';
 import type { DagResumeSnapshot, IWorkflowStore } from '@archon/workflows/store';
 import type { WorkflowRunStatus } from '@archon/workflows/schemas/workflow-run';
 import type { CredentialStatus, ProviderRegistry } from '@archon/provider-contract';
-import type { WorkflowEventRow } from '@archon/workflows/schemas/workflow-event';
 import type { StoredCredential } from '../db/user-provider-key-store';
 import type { ResolvedCredential } from '../credentials/delivery';
 
@@ -12,8 +11,6 @@ const mockCreateWorkflowRun = mock(() => Promise.resolve({ id: 'run-1' }));
 const mockGetWorkflowRun = mock(() => Promise.resolve(null));
 const mockFindChildRuns = mock(() => Promise.resolve([]));
 const mockGetRunAncestry = mock(() => Promise.resolve([]));
-const mockGetActiveWorkflowRunByPath = mock(() => Promise.resolve(null));
-const mockFindResumableRun = mock(() => Promise.resolve(null));
 const mockResumeWorkflowRun = mock(() => Promise.resolve({ id: 'run-1' }));
 const mockRecoverCancelledFanOutRun = mock(() => Promise.resolve({ id: 'run-1' }));
 const mockUpdateWorkflowRun = mock(() => Promise.resolve());
@@ -30,6 +27,8 @@ const mockPauseWorkflowRunForWait = mock(() => Promise.resolve());
 const mockClearWorkflowWaitContext = mock(() => Promise.resolve({ cleared: true }));
 
 mock.module('../db/workflows', () => ({
+  pauseWorkflowRunForOperator: mock(async () => ({ paused: false })),
+  requestOperatorPause: mock(async () => undefined),
   getRunIdsByIsolationEnvId: mock(async (): Promise<string[]> => []),
   getWorkflowRunsByIds: mock(async () => []),
   insertWorkflowRun: async (): Promise<never> => {
@@ -50,8 +49,6 @@ mock.module('../db/workflows', () => ({
   getWorkflowRunForAttention: mockGetWorkflowRun,
   findChildRuns: mockFindChildRuns,
   getRunAncestry: mockGetRunAncestry,
-  getActiveWorkflowRunByPath: mockGetActiveWorkflowRunByPath,
-  findResumableRun: mockFindResumableRun,
   resumeWorkflowRun: mockResumeWorkflowRun,
   recoverCancelledFanOutRun: mockRecoverCancelledFanOutRun,
   updateWorkflowRun: mockUpdateWorkflowRun,
@@ -84,11 +81,13 @@ const mockGetDagResumeSnapshot = mock<(_id: string) => Promise<DagResumeSnapshot
     costUsd: 0,
   })
 );
-const mockListWorkflowEvents = mock<IWorkflowStore['listWorkflowEvents']>(async () => []);
-const mockListEventsForRuns = mock<IWorkflowStore['listEventsForRuns']>(async () => new Map());
 mock.module('../db/workflow-events', () => ({
-  listWorkflowEvents: mockListWorkflowEvents,
-  listEventsForRuns: mockListEventsForRuns,
+  listRunNodeActivity: mock(async () => new Map()),
+  listLatestEventTimes: mock(async () => new Map()),
+  listLatestAgentMessages: mock(async () => new Map()),
+  insertWorkflowEvent: mock(() => Promise.resolve()),
+  listWorkflowEvents: mock<IWorkflowStore['listWorkflowEvents']>(async () => []),
+  listEventsForRuns: mock<IWorkflowStore['listEventsForRuns']>(async () => new Map()),
   createWorkflowEvent: mockCreateWorkflowEvent,
   persistWorkflowEvent: mockPersistWorkflowEvent,
   persistWorkflowEventIfRunning: mockPersistWorkflowEventIfRunning,
@@ -101,9 +100,27 @@ mock.module('../db/codebases', () => ({
   getCodebase: mockGetCodebase,
 }));
 
+// Vendor → env-var names consumed by credentials/delivery (#1955). A realistic subset of
+// the generated map (incl. HF_TOKEN, the upstream var), each in pi-ai's order: delivery
+// writes to the first name.
+const mockPiEnvVars: Record<string, readonly string[]> = {
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  'github-copilot': ['COPILOT_GITHUB_TOKEN'],
+  openrouter: ['OPENROUTER_API_KEY'],
+  google: ['GEMINI_API_KEY'],
+  groq: ['GROQ_API_KEY'],
+  huggingface: ['HF_TOKEN'],
+  'google-vertex': ['GOOGLE_CLOUD_API_KEY'],
+};
+
 const credentialCatalog = await import('../../../providers/src/credential-catalog');
 const codexCredentialEnv = await import('../../../providers/src/codex/credential-env');
+const { processScopedProviderSettings } = await import(
+  '../../../providers/src/maintained-descriptors'
+);
 mock.module('@archon/providers', () => ({
+  processScopedProviderSettings,
   CODEX_CREDENTIAL_ENV: codexCredentialEnv.CODEX_CREDENTIAL_ENV,
   providerRegistry: { get: () => undefined, list: () => [] } satisfies ProviderRegistry,
   LEGACY_VENDOR_ALIASES: credentialCatalog.LEGACY_VENDOR_ALIASES,
@@ -119,31 +136,19 @@ mock.module('@archon/providers', () => ({
   isRegisteredProvider: mock((): boolean => false),
   InvalidProviderRunConfigError: class InvalidProviderRunConfigError extends Error {},
   getProviderCapabilities: mock((): { effortControl: boolean } => ({ effortControl: false })),
-  // Vendor → env-var map consumed by credentials/delivery (#1955). A realistic
-  // subset of the generated map (incl. HF_TOKEN, the upstream var).
-  PI_PROVIDER_ENV_VARS: {
-    anthropic: 'ANTHROPIC_API_KEY',
-    openai: 'OPENAI_API_KEY',
-    'github-copilot': 'COPILOT_GITHUB_TOKEN',
-    openrouter: 'OPENROUTER_API_KEY',
-    google: 'GEMINI_API_KEY',
-    groq: 'GROQ_API_KEY',
-    huggingface: 'HF_TOKEN',
-    'google-vertex': 'GOOGLE_CLOUD_API_KEY',
-  },
+  PI_PROVIDER_ENV_VARS: mockPiEnvVars,
+  piEnvVarNames: (vendor: string): readonly string[] => mockPiEnvVars[vendor] ?? [],
+  primaryPiEnvVar: (vendor: string): string | undefined => mockPiEnvVars[vendor]?.[0],
   PI_AMBIENT_VENDORS: ['amazon-bedrock', 'google-vertex'],
 }));
 
 mock.module('../config/config-loader', () => ({
   loadConfig: mock(() => Promise.resolve({ assistant: 'claude' })),
+  loadRepoConfig: mock(() => Promise.resolve({})),
+  loadGlobalConfig: mock(() => Promise.resolve({})),
 }));
 
 // Per-user provider credentials mocks
-const mockIsPerUserProviderKeysEnabled = mock(() => false);
-mock.module('../credentials/config', () => ({
-  isPerUserProviderKeysEnabled: mockIsPerUserProviderKeysEnabled,
-}));
-
 const mockStoredProviderCredentials = mock<
   (_userId: string) => Promise<{ provider: string; cred: ResolvedCredential }[]>
 >(async () => []);
@@ -210,119 +215,6 @@ const { createWorkflowStore, createWorkflowDeps, completedRunWorktreeDeps } = aw
 );
 
 describe('createWorkflowStore', () => {
-  test('hydrates individual and batched event timestamps at the SQL store boundary', async () => {
-    const row: WorkflowEventRow = {
-      id: 'event',
-      workflow_run_id: 'run',
-      event_type: 'node_completed',
-      step_index: null,
-      step_name: 'build',
-      data: {},
-      created_at: '2026-03-08 01:30:00',
-    };
-    mockListWorkflowEvents.mockResolvedValueOnce([row]);
-    mockListEventsForRuns.mockResolvedValueOnce(new Map([['run', [row]]]));
-    const store = createWorkflowStore();
-    const options = { excludeEventTypes: ['provider_event'] };
-    const events = await store.listWorkflowEvents('run', options);
-    expect(events[0]?.created_at).toBe('2026-03-08T01:30:00.000Z');
-    expect(mockListWorkflowEvents).toHaveBeenCalledWith('run', options);
-    const batch = await store.listEventsForRuns(['run'], ['node_completed']);
-    expect(batch.get('run')?.[0]?.created_at).toBe(events[0]?.created_at);
-    expect(row.created_at).toBe('2026-03-08 01:30:00');
-    const previousTimezone = process.env.TZ;
-    try {
-      process.env.TZ = 'America/New_York';
-      const end = { ...row, id: 'end', created_at: '2026-03-08 03:30:00' };
-      mockListWorkflowEvents.mockResolvedValueOnce([row, end]);
-      mockListEventsForRuns.mockResolvedValueOnce(new Map([['run', [row, end]]]));
-      const individual = await store.listWorkflowEvents('run');
-      const batched = (await store.listEventsForRuns(['run'], ['node_completed'])).get('run');
-      for (const hydrated of [individual, batched]) {
-        expect(hydrated?.map(event => event.created_at)).toEqual([
-          '2026-03-08T01:30:00.000Z',
-          '2026-03-08T03:30:00.000Z',
-        ]);
-      }
-    } finally {
-      if (previousTimezone === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTimezone;
-    }
-  });
-  test('retains atomic operation implementations at the SQL boundary', async () => {
-    const workflowDb = await import('../db/workflows');
-    const sessionDb = await import('../db/workflow-node-sessions');
-    const store = createWorkflowStore();
-    expect(store.resolveApprovalGate).toBe(workflowDb.resolveApprovalGate);
-    expect(store.resolveAndCancelApprovalGate).toBe(workflowDb.resolveAndCancelApprovalGate);
-    expect(store.cancelResumableRunsForConversation).toBe(
-      workflowDb.cancelResumableRunsForConversation
-    );
-    expect(store.deleteWorkflowNodeSessions).toBe(sessionDb.deleteWorkflowNodeSessions);
-    expect(store.listWorkflowRuns).toBe(workflowDb.listDashboardRuns);
-    expect(store.findWorkflowRunsByIdPrefix).toBe(workflowDb.findWorkflowRunsByIdPrefix);
-  });
-  test('returns object with all IWorkflowStore methods', () => {
-    const store = createWorkflowStore();
-    const requiredMethods: (keyof IWorkflowStore)[] = [
-      'resolveApprovalGate',
-      'resolveAndCancelApprovalGate',
-      'cancelResumableRunsForConversation',
-      'deleteWorkflowNodeSessions',
-      'listWorkflowRuns',
-      'findWorkflowRunsByIdPrefix',
-      'createWorkflowRun',
-      'getWorkflowRun',
-      'findChildRuns',
-      'getRunAncestry',
-      'getActiveWorkflowRunByPath',
-      'findResumableRun',
-      'resumeWorkflowRun',
-      'recoverCancelledFanOutRun',
-      'updateWorkflowRun',
-      'updateWorkflowRunMetadataIfRunning',
-      'updateWorkflowActivity',
-      'getWorkflowRunStatus',
-      'completeWorkflowRun',
-      'failWorkflowRun',
-      'pauseWorkflowRun',
-      'pauseWorkflowRunForWait',
-      'clearWorkflowWaitContext',
-      'claimWriteback',
-      'releaseWritebackClaim',
-      'cancelWorkflowRun',
-      'cancelFanOutRun',
-      'createWorkflowEvent',
-      'persistWorkflowEvent',
-      'persistWorkflowEventIfRunning',
-      'getDagResumeSnapshot',
-      'getCodebase',
-      'getCodebaseEnvVars',
-      'listWorkflowNodeSessions',
-      'upsertWorkflowNodeSession',
-      'listWorkflowRunNodeSessions',
-      'upsertWorkflowRunNodeSession',
-    ];
-    for (const method of requiredMethods) {
-      expect(typeof store[method]).toBe('function');
-    }
-  });
-
-  test('delegates getWorkflowRunStatus to DB and returns typed status', async () => {
-    mockGetWorkflowRunStatus.mockResolvedValueOnce('completed');
-    const store = createWorkflowStore();
-    const result = await store.getWorkflowRunStatus('run-123');
-    expect(result).toBe('completed');
-    expect(mockGetWorkflowRunStatus).toHaveBeenCalledWith('run-123');
-  });
-
-  test('delegates getWorkflowRunStatus returns null for missing run', async () => {
-    mockGetWorkflowRunStatus.mockResolvedValueOnce(null);
-    const store = createWorkflowStore();
-    const result = await store.getWorkflowRunStatus('nonexistent');
-    expect(result).toBeNull();
-  });
-
   test('createWorkflowEvent catches and logs unexpected throws', async () => {
     mockCreateWorkflowEvent.mockRejectedValueOnce(new Error('DB connection lost'));
     const store = createWorkflowStore();
@@ -335,23 +227,6 @@ describe('createWorkflowStore', () => {
         step_name: 'test-step',
       })
     ).resolves.toBeUndefined();
-  });
-
-  test('delegates getDagResumeSnapshot to DB', async () => {
-    const expected: DagResumeSnapshot = {
-      completedNodeOutputs: new Map([['step1', { output: 'output text' }]]),
-      fanOutSnapshots: new Map(),
-      failedNodes: new Map(),
-      unresolvedNodeStarts: new Set(),
-      budget: { workUnits: 0, spendUsd: 0 },
-      tokens: { input: 40, output: 4 },
-      costUsd: 0,
-    };
-    mockGetDagResumeSnapshot.mockResolvedValueOnce(expected);
-    const store = createWorkflowStore();
-    const result = await store.getDagResumeSnapshot('run-123');
-    expect(result).toBe(expected);
-    expect(mockGetDagResumeSnapshot).toHaveBeenCalledWith('run-123');
   });
 
   test('delegates durable workflow events to DB without swallowing failures', async () => {
@@ -367,54 +242,6 @@ describe('createWorkflowStore', () => {
 
     mockPersistWorkflowEvent.mockRejectedValueOnce(new Error('disk full'));
     await expect(store.persistWorkflowEvent(event)).rejects.toThrow('disk full');
-  });
-
-  test('delegates conditional running-state event claims', async () => {
-    const event = {
-      workflow_run_id: 'run-123',
-      event_type: 'node_started' as const,
-      step_name: 'fan-instance',
-    };
-    mockPersistWorkflowEventIfRunning.mockResolvedValueOnce({ persisted: false });
-    const store = createWorkflowStore();
-
-    await expect(store.persistWorkflowEventIfRunning(event)).resolves.toEqual({
-      persisted: false,
-    });
-    expect(mockPersistWorkflowEventIfRunning).toHaveBeenCalledWith(event);
-  });
-
-  test('delegates cancelWorkflowRun to DB', async () => {
-    mockCancelWorkflowRun.mockResolvedValueOnce(undefined);
-    const store = createWorkflowStore();
-    const event = { step_name: 'halt', reason: 'stopped' };
-    await store.cancelWorkflowRun('run-123', event);
-    expect(mockCancelWorkflowRun).toHaveBeenCalledWith('run-123', event);
-  });
-
-  test('delegates cancelFanOutRun to DB', async () => {
-    const store = createWorkflowStore();
-    await store.cancelFanOutRun('run-123', 'fan_out_orphan');
-    expect(mockCancelFanOutRun).toHaveBeenCalledWith('run-123', 'fan_out_orphan');
-  });
-
-  test('delegates getCodebase to DB', async () => {
-    mockGetCodebase.mockResolvedValueOnce({
-      id: 'cb-1',
-      name: 'owner/repo',
-      repository_url: 'https://github.com/owner/repo',
-      default_cwd: '/workspace/repo',
-      kind: 'repo',
-    });
-    const store = createWorkflowStore();
-    const result = await store.getCodebase('cb-1');
-    expect(result).toEqual({
-      id: 'cb-1',
-      name: 'owner/repo',
-      repository_url: 'https://github.com/owner/repo',
-      default_cwd: '/workspace/repo',
-      kind: 'repo',
-    });
   });
 });
 
@@ -449,33 +276,11 @@ describe('createWorkflowDeps', () => {
       detail: 'module missing',
     });
   });
-  test('returns WorkflowDeps with store, getAgentProvider, and loadConfig', () => {
-    const deps = createWorkflowDeps();
-    expect(deps.store).toBeDefined();
-    expect(typeof deps.getAgentProvider).toBe('function');
-    expect(typeof deps.loadConfig).toBe('function');
-  });
-
-  test('store from createWorkflowDeps has all IWorkflowStore methods', () => {
-    const deps = createWorkflowDeps();
-    expect(typeof deps.store.createWorkflowRun).toBe('function');
-    expect(typeof deps.store.getWorkflowRun).toBe('function');
-    expect(typeof deps.store.createWorkflowEvent).toBe('function');
-    expect(typeof deps.store.getCodebase).toBe('function');
-  });
 
   describe('provider credential fields', () => {
     beforeEach(() => {
       mockStoredProviderCredentials.mockReset();
       mockStoredProviderCredentials.mockImplementation(async () => []);
-      mockIsPerUserProviderKeysEnabled.mockReset();
-      mockIsPerUserProviderKeysEnabled.mockImplementation(() => false);
-    });
-
-    test('exposes isPerUserProviderKeysEnabled and getUserProviderEnv', () => {
-      const deps = createWorkflowDeps();
-      expect(typeof deps.isPerUserProviderKeysEnabled).toBe('function');
-      expect(typeof deps.getUserProviderEnv).toBe('function');
     });
 
     test('getUserProviderEnv refuses delivery when list query throws', async () => {

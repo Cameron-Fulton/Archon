@@ -9,8 +9,13 @@
  *   or `refetch()`, any key with an active subscriber reloads automatically.
  * - `patch` and `set` are for the SSE dispatcher and skill-layer optimistic
  *   updates only.
+ * - `reload(key, loader)` is one load through another loader, for a read the
+ *   key's own loader cannot ask for (a refresh past a server cache).
  * - After the last unsubscribe, `cache`/`errors` are deliberately retained so
- *   a remount reads warm; only the per-key version counter is released.
+ *   a remount reads warm; only the per-key version counter is released. A key
+ *   whose value goes stale without any server push (a relative time window)
+ *   passes `revalidateOnSubscribe`: its first subscriber still reads warm, and
+ *   reloads it in place.
  *   `invalidate()` fully releases subscriber-less keys.
  * - A resubscribe that arrives while a previous, abandoned load for the key is
  *   still in flight starts its OWN loader; the orphaned load can no longer
@@ -50,7 +55,13 @@ function notify(key: string): void {
   for (const l of subs) l();
 }
 
-function runLoad(key: string, loader: () => Promise<unknown>): void {
+/**
+ * Loads `key` once through `loader` instead of the key's own, for a read that must differ
+ * from an ordinary one (a refresh that bypasses a server cache). It settles as every load
+ * does: the value is swapped in, or the error is recorded beside the value already shown,
+ * and a load still in flight for the key can no longer land. The promise never rejects.
+ */
+export function reload(key: string, loader: () => Promise<unknown>): Promise<void> {
   const token = Symbol();
   latestLoad.set(key, token);
   const p = loader()
@@ -75,13 +86,14 @@ function runLoad(key: string, loader: () => Promise<unknown>): void {
       }
     });
   inflight.set(key, p);
+  return p;
 }
 
 function ensureLoad(key: string): void {
   if (cache.has(key) || inflight.has(key)) return;
   const loader = loaders.get(key);
   if (loader === undefined) return;
-  runLoad(key, loader);
+  void reload(key, loader);
 }
 
 export function get(key: string): unknown {
@@ -123,7 +135,7 @@ function revalidate(key: string): void {
     pendingRevalidation.add(key);
     return;
   }
-  runLoad(key, loader);
+  void reload(key, loader);
 }
 
 export function invalidate(keyPrefix: string): void {
@@ -151,14 +163,6 @@ export function invalidate(keyPrefix: string): void {
   }
 }
 
-export function keysStartingWith(prefix: string): string[] {
-  const out: string[] = [];
-  for (const k of cache.keys()) {
-    if (k.startsWith(prefix)) out.push(k);
-  }
-  return out;
-}
-
 /**
  * Module-level subscription primitive backing `useEntity`. A plain function
  * (not a hook) so the subscribe/unsubscribe lifecycle is unit-testable — the
@@ -167,20 +171,30 @@ export function keysStartingWith(prefix: string): string[] {
  * Exported for tests; production code subscribes via `useEntity`, whose
  * `useSyncExternalStore` wiring guarantees the returned cleanup runs.
  */
+export interface SubscribeOptions {
+  revalidateOnSubscribe?: boolean;
+}
+
 export function subscribeKey(
   key: string,
   onStoreChange: Listener,
-  loader: () => Promise<unknown>
+  loader: () => Promise<unknown>,
+  options: SubscribeOptions = {}
 ): () => void {
   let subs = listeners.get(key);
   if (subs === undefined) {
     subs = new Set();
     listeners.set(key, subs);
   }
+  const first = subs.size === 0;
   subs.add(onStoreChange);
 
   loaders.set(key, loader);
-  ensureLoad(key);
+  if (options.revalidateOnSubscribe === true && first && cache.has(key) && !inflight.has(key)) {
+    void reload(key, loader);
+  } else {
+    ensureLoad(key);
+  }
 
   return (): void => {
     const remainingSubs = listeners.get(key);
@@ -205,7 +219,11 @@ export function subscribeKey(
       // arriving before it settles runs its OWN loader via `ensureLoad` instead
       // of inheriting this abandoned request's eventual result (#2101).
       inflight.delete(key);
-      pendingRevalidation.delete(key);
+      // An invalidation that arrived during that load is still owed a fresh read.
+      // With no subscriber left to make it, settle it the way `invalidate` settles
+      // a subscriber-less key: otherwise the abandoned load, already known stale,
+      // lands in the cache and the next mount reads it warm and never reloads.
+      if (pendingRevalidation.delete(key)) revalidate(key);
     }
   };
 }
@@ -233,14 +251,19 @@ export interface EntityView<T> {
  * remount. `notify` is the store's change signal; `getSnapshot` reads the per-key
  * version counter (see below) so error transitions re-render too.
  */
-export function useEntity<T>(key: string, loader: () => Promise<T>): EntityView<T> {
+export function useEntity<T>(
+  key: string,
+  loader: () => Promise<T>,
+  options: SubscribeOptions = {}
+): EntityView<T> {
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
+  const { revalidateOnSubscribe } = options;
 
   const subscribe = useCallback(
     (onStoreChange: () => void): (() => void) =>
-      subscribeKey(key, onStoreChange, () => loaderRef.current()),
-    [key]
+      subscribeKey(key, onStoreChange, () => loaderRef.current(), { revalidateOnSubscribe }),
+    [key, revalidateOnSubscribe]
   );
 
   // Snapshot the per-key version counter (a number bumped on every `notify`), not

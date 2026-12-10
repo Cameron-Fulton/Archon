@@ -1,6 +1,20 @@
 import { z } from 'zod';
 import { providerFailureSchema } from './failure';
 
+/** One model request, before a provider turn or workflow node aggregates usage. */
+export const modelCallUsageSchema = z.object({
+  /** Provider-native identity; absent when the SDK does not expose it. */
+  responseId: z.string().optional(),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  /** Gross input, including cache reads and writes. Output includes reasoning. */
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cacheRead: z.number().int().nonnegative().optional(),
+  cacheWrite: z.number().int().nonnegative().optional(),
+});
+export type ModelCallUsage = z.infer<typeof modelCallUsageSchema>;
+
 /** Token usage statistics from AI provider responses. */
 export const tokenUsageSchema = z.object({
   /** Gross prompt input, including cache reads and writes reported separately. */
@@ -22,6 +36,16 @@ export const tokenUsageSchema = z.object({
   /** Total of gross input, output, and any provider-reported reasoning tokens. */
   total: z.number().optional(),
   cost: z.number().optional(),
+  /**
+   * Request-level evidence, one entry per model request. Absent means no request
+   * breakdown is available. Never reconstructed from aggregate token counts.
+   */
+  calls: z.array(modelCallUsageSchema).optional(),
+  /**
+   * Some contributing usage had no request breakdown, so `calls`, when present, does not
+   * cover the totals. May appear without `calls`.
+   */
+  callsPartial: z.literal(true).optional(),
 });
 export type TokenUsage = z.infer<typeof tokenUsageSchema>;
 
@@ -137,6 +161,17 @@ export function mergeTokenUsage(usages: readonly TokenUsage[]): TokenUsage | und
   if (partial && (merged.cacheRead !== undefined || merged.cacheWrite !== undefined)) {
     merged.cachePartial = true;
   }
+  // `calls` follows the same rule as a cache axis: kept when any entry reports it, and an
+  // entry without it makes the aggregate partial. With no reporter at all, absence already
+  // says "no breakdown", unless an entry itself carried `callsPartial`.
+  const callReporters = usages.filter(usage => usage.calls !== undefined);
+  if (callReporters.length > 0) merged.calls = callReporters.flatMap(usage => usage.calls ?? []);
+  if (
+    usages.some(usage => usage.callsPartial === true) ||
+    (callReporters.length > 0 && callReporters.length < usages.length)
+  ) {
+    merged.callsPartial = true;
+  }
   return merged;
 }
 
@@ -149,10 +184,20 @@ export interface ResultUsageTotal {
 }
 
 /**
+ * The one rule for whether a provider-reported cost counts: a finite number of zero or
+ * more. Anything else (negative, NaN, infinite, not a number) is no cost. Callers keep
+ * their own reaction to an invalid cost: a warn, a partial marker, an unavailable reason.
+ */
+export function reportedCostUsd(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
  * Add one `result` chunk to a turn's running total. A turn can stream several results
  * (Claude sends another when background agents finish), and each carries only its own
- * usage. Unknown tokens stay unknown, as the `tokensUnknown` contract requires, and a
- * non-finite cost or token count contributes nothing. Pure, so callers own logging.
+ * usage. Unknown tokens stay unknown, as the `tokensUnknown` contract requires. A
+ * non-finite token count, or a cost `reportedCostUsd` rejects, contributes nothing. Pure,
+ * so callers own logging.
  */
 export function addResultUsage(
   total: ResultUsageTotal,
@@ -170,10 +215,8 @@ export function addResultUsage(
         : mergeTokenUsage([total.tokens, incoming]);
     if (tokens) next.tokens = tokens;
   }
-  const cost =
-    result.cost !== undefined && Number.isFinite(result.cost)
-      ? (total.cost ?? 0) + result.cost
-      : total.cost;
+  const incoming = reportedCostUsd(result.cost);
+  const cost = incoming === undefined ? total.cost : (total.cost ?? 0) + incoming;
   if (cost !== undefined) next.cost = cost;
   return next;
 }

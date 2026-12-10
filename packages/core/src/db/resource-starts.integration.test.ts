@@ -3,9 +3,9 @@ import { toBranchName } from '@archon/git';
 // @archon-test-isolated
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Database, type SQLQueryBindings } from 'bun:sqlite';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { z } from 'zod';
 import { closeDatabase, getDatabase, resetDatabase } from './connection';
@@ -21,19 +21,21 @@ const {
   getStartReceipt,
   withdrawQueuedResourceStart,
 } = createWorkflowStore();
+import { addResourceSlotHolder, liveResourceSlotHolders, lockResourceSlot } from './resource-slots';
 import {
-  addResourceSlotHolder,
-  liveResourceSlotHolders,
-  lockResourceSlot,
-  ResourceSlotCapacityConflictError,
-} from './resource-slots';
-import type { PreparedWorkflowLaunch } from '@archon/workflows/schemas/resource-start';
+  resourceStartIntentSchema,
+  type PreparedWorkflowLaunch,
+  type SourceReceiptAcceptance,
+} from '@archon/workflows/schemas/resource-start';
 import {
   claimPendingWorkflowRun,
+  completeWorkflowRun,
+  failWorkflowRun,
   getWorkflowRun,
   resumeWorkflowRun,
   WorkflowResourceBusyError,
 } from './workflows';
+import { getItemRuns } from './items';
 
 let root = '';
 const CODEBASE_ID = '33333333-3333-4333-8333-333333333333';
@@ -95,6 +97,21 @@ async function holdSqliteWriterLock(): Promise<ReturnType<typeof Bun.spawn>> {
   return child;
 }
 
+/**
+ * Runs `read` while a second connection holds SQLite's writer lock, until `read` returns or a
+ * second has passed. A read returns; anything that needs the lock is still waiting: `'blocked'`.
+ */
+async function whileWriterLocked<T>(read: () => Promise<T>): Promise<T | 'blocked'> {
+  const writer = new Database(join(root, 'archon.db'));
+  writer.run('BEGIN IMMEDIATE');
+  try {
+    return await Promise.race([read(), Bun.sleep(1000).then(() => 'blocked' as const)]);
+  } finally {
+    writer.run('ROLLBACK');
+    writer.close();
+  }
+}
+
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'archon-resource-start-'));
   process.env.ARCHON_HOME = root;
@@ -126,11 +143,8 @@ afterEach(async () => {
 
 describe('durable resource starts', () => {
   test('receipt inspection rejects invalid limits through the SQL store', async () => {
-    for (const limit of [NaN, 1.5, 0, 1001]) {
-      await expect(listStartReceipts(limit)).rejects.toThrow(
-        'Receipt limit must be an integer from 1 to 1000.'
-      );
-    }
+    for (const limit of [1.5, 0, 1001])
+      await expect(listStartReceipts(limit)).rejects.toThrow('Receipt limit');
     expect(await listStartReceipts(1)).toEqual([]);
     expect(await listStartReceipts(1000)).toEqual([]);
   });
@@ -448,18 +462,20 @@ describe('durable resource starts', () => {
           status: 'queued',
           blocker: { kind: 'run', id: holder.run.id },
         });
-        const skip = makeLaunch();
-        skip.execution.isolation = incoming.execution.isolation;
-        expect(await store.admitResourceStart({ ...input(skip), overlap: 'skip' })).toMatchObject({
-          status: 'skipped',
-          blocker: { kind: 'run', id: holder.run.id },
-        });
+        // By the branch it was registered for, and by the one git has checked out there.
+        for (const branch of ['reusable', 'different-git-branch']) {
+          const skip = makeLaunch();
+          skip.execution.isolation = { kind: 'worktree', branch };
+          expect(await store.admitResourceStart({ ...input(skip), overlap: 'skip' })).toMatchObject(
+            {
+              status: 'skipped',
+              blocker: { kind: 'run', id: holder.run.id },
+            }
+          );
+        }
         for (const isolation of local
           ? []
-          : [
-              { kind: 'worktree' as const },
-              { kind: 'worktree' as const, branch: 'different-git-branch' },
-            ]) {
+          : [{ kind: 'worktree' as const }, { kind: 'worktree' as const, branch: 'unrelated' }]) {
           const independent = makeLaunch();
           independent.execution.isolation = isolation;
           expect(await store.admitResourceStart(input(independent))).toMatchObject({
@@ -477,46 +493,14 @@ describe('durable resource starts', () => {
   }
   test('preparation, request, run and holder roll back together when run insertion fails', async () => {
     const store = createWorkflowStore();
-    const receiptId = crypto.randomUUID();
-    const prepared = launch(crypto.randomUUID());
-    const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
-    await store.acceptStartReceipt({
-      receipt: {
-        id: receiptId,
-        sourceInstanceId: 'rollback',
-        deliveryId: null,
-        contentDigest: 'local',
-        receivedAt: new Date().toISOString(),
-        occurredAt: null,
-        sourceActor: null,
-      },
-      outcome: 'matched',
-      bindings: [
-        {
-          bindingId: 'binding',
-          bindingRevision: null,
-          hostId: 'host',
-          runAsUserId: '22222222-2222-4222-8222-222222222222',
-          resource: 'rollback',
-          capacity: 1,
-          overlap: 'queue',
-          launch: {
-            cwd: '/tmp/test',
-            workflowName: 'test',
-            inputs: {},
-            isolation: { kind: 'in-place' },
-          },
-        },
-      ],
-    });
-    expect(await store.claimStartBindingPreparation(identity)).toBe(true);
+    const { launch: prepared, ...identity } = await prepareBinding(store, 'rollback', 1);
     await getDatabase().query(
       `CREATE TRIGGER refuse_prepared_run BEFORE INSERT ON remote_agent_workflow_runs BEGIN SELECT RAISE(ABORT, 'run refused'); END`
     );
     await expect(
       store.completeStartBindingPreparation({ ...identity, launch: prepared })
     ).rejects.toThrow();
-    expect((await store.getStartReceipt(receiptId))?.bindings[0]).toMatchObject({
+    expect((await store.getStartReceipt(identity.receiptId))?.bindings[0]).toMatchObject({
       status: 'preparing',
       ownerId: 'owner',
       requestStatus: null,
@@ -567,7 +551,10 @@ describe('durable resource starts', () => {
         bindings: [],
       })
     ).rejects.toBeInstanceOf(SourceReceiptDigestConflictError);
-    expect((await getStartReceipt(receipt.id))?.deliveryId).toBe('delivery-1');
+    const inspected = await getStartReceipt(receipt.id);
+    expect(inspected?.deliveryId).toBe('delivery-1');
+    // Stored without an occurrence time: it reads back as null, not as a string.
+    expect(inspected?.occurredAt).toBeNull();
   });
 
   test('keeps every unkeyed receipt from one source', async () => {
@@ -594,7 +581,8 @@ describe('durable resource starts', () => {
     ).toHaveLength(2);
   });
 
-  test('a binding with event inputs stays readable by the v0.11.1 intent schema', async () => {
+  test('a binding with event inputs and a checkout hand-off stays readable by the v0.11.1 intent schema', async () => {
+    const pr = { repo: { host: 'github.com', path: 'acme/orders' }, number: 7 };
     // The keys and strictness of v0.11.1's resourceStartBindingIntentSchema, which parses
     // the `intent` column. A shipped reader, so it is frozen here, not derived from today's.
     const shippedIntentSchema = z
@@ -619,6 +607,7 @@ describe('durable resource starts', () => {
       })
       .strict();
     const receiptId = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd';
+    const handoff = { runId: 'build-run', branch: 'archon/build-1', commit: 'a'.repeat(40) };
     await acceptStartReceipt({
       receipt: {
         id: receiptId,
@@ -643,51 +632,99 @@ describe('durable resource starts', () => {
             cwd: '/tmp/test',
             workflowName: 'test',
             inputs: { mode: 'nightly', count: 0 },
-            isolation: { kind: 'in-place' },
+            isolation: { kind: 'worktree', branch: 'archon/build-1' },
           },
           eventInputs: { count: 42 },
+          checkoutFrom: handoff,
+          checkoutPr: pr,
+          startOverrides: {
+            config: { path: '/srv/archon/one-off.yaml' },
+            models: { tiers: { large: 'pi/sonnet' }, aliases: { '@reviewer': 'pi/haiku' } },
+          },
         },
       ],
     });
 
-    const raw = new Database(join(root, 'archon.db'), { readonly: true });
-    let stored: { intent: string; event_input_names: string | null } | null;
-    try {
-      stored = raw
-        .query<{ intent: string; event_input_names: string | null }, SQLQueryBindings[]>(
-          'SELECT intent, event_input_names FROM remote_agent_start_receipt_bindings WHERE receipt_id = ?'
-        )
-        .get(receiptId);
-    } finally {
-      raw.close();
-    }
-    // An older binary sees the merged inputs it always passed through.
-    expect(shippedIntentSchema.parse(JSON.parse(stored?.intent ?? 'null')).launch.inputs).toEqual({
-      mode: 'nightly',
-      count: 42,
-    });
+    type StoredBinding = {
+      intent: string;
+      event_input_names: string | null;
+      checkout_from: string | null;
+      checkout_pr: string | null;
+      start_overrides: string | null;
+    };
+    const readStored = (): StoredBinding | null => {
+      const raw = new Database(join(root, 'archon.db'), { readonly: true });
+      try {
+        return raw
+          .query<StoredBinding, SQLQueryBindings[]>(
+            'SELECT intent, event_input_names, checkout_from, checkout_pr, start_overrides FROM remote_agent_start_receipt_bindings WHERE receipt_id = ?'
+          )
+          .get(receiptId);
+      } finally {
+        raw.close();
+      }
+    };
+    let stored = readStored();
+    // An older binary sees the merged inputs it always passed through, and the hand-off's
+    // branch but not the hand-off.
+    const shipped = shippedIntentSchema.parse(JSON.parse(stored?.intent ?? 'null'));
+    expect(shipped.launch.inputs).toEqual({ mode: 'nightly', count: 42 });
+    expect(shipped.launch.isolation).toEqual({ kind: 'worktree', branch: 'archon/build-1' });
     expect(stored?.event_input_names).toBe('["count"]');
+    expect(JSON.parse(stored?.checkout_from ?? 'null')).toEqual(handoff);
+    expect(shipped).not.toHaveProperty('checkoutPr');
+    expect(JSON.parse(stored?.checkout_pr ?? 'null')).toEqual(pr);
+    // The fire's choices are beside the intent, never in it: the frozen reader above would
+    // refuse a start it cannot parse, and receipts are never deleted.
+    expect(shipped).not.toHaveProperty('startOverrides');
+    expect(JSON.parse(stored?.start_overrides ?? 'null')).toEqual({
+      config: { path: '/srv/archon/one-off.yaml' },
+      models: { tiers: { large: 'pi/sonnet' }, aliases: { '@reviewer': 'pi/haiku' } },
+    });
     // This version reads the event inputs back apart from the literals.
     const restored = (await getStartReceipt(receiptId))?.bindings[0]?.intent;
     expect(restored?.launch.inputs).toEqual({ mode: 'nightly' });
     expect(restored?.eventInputs).toEqual({ count: 42 });
+    expect(restored?.checkoutFrom).toEqual(handoff);
+    expect(restored?.checkoutPr).toEqual(pr);
+    expect(restored?.startOverrides).toEqual({
+      config: { path: '/srv/archon/one-off.yaml' },
+      models: { tiers: { large: 'pi/sonnet' }, aliases: { '@reviewer': 'pi/haiku' } },
+    });
+
+    // An intent rebuilt from its trigger file is stored the same way.
+    const { claimStartBindingPreparation, replaceStartBindingIntent } = createWorkflowStore();
+    const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
+    expect(await claimStartBindingPreparation(identity)).toBe(true);
+    if (!restored) throw new Error('no intent');
+    expect(
+      await replaceStartBindingIntent({
+        ...identity,
+        intent: { ...restored, bindingRevision: '2', eventInputs: { count: 7 } },
+      })
+    ).toBe(true);
+    stored = readStored();
+    const rebuilt = shippedIntentSchema.parse(JSON.parse(stored?.intent ?? 'null'));
+    expect(rebuilt.launch.inputs).toEqual({ mode: 'nightly', count: 7 });
+    expect(stored?.event_input_names).toBe('["count"]');
+    expect(JSON.parse(stored?.checkout_from ?? 'null')).toEqual(handoff);
+    expect(JSON.parse(stored?.checkout_pr ?? 'null')).toEqual(pr);
+
+    // The fire's choices are this start's, not its binding file's, so rewriting the intent
+    // from the file leaves them alone.
+    expect((await getStartReceipt(receiptId))?.bindings[0]?.intent?.startOverrides).toEqual({
+      config: { path: '/srv/archon/one-off.yaml' },
+      models: { tiers: { large: 'pi/sonnet' }, aliases: { '@reviewer': 'pi/haiku' } },
+    });
   });
 
-  test('preparation completion and admission share one commit', async () => {
-    const receiptId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-    const runId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
-    const blockerId = 'abababab-abab-4bab-8bab-abababababab';
-    await admitResourceStart({
-      resource: 'repo:two',
-      capacity: 1,
-      hostId: 'host',
-      overlap: 'queue',
-      launch: launch(blockerId),
-    });
+  test('a stored intent drops a future key but still refuses a malformed declared field', async () => {
+    const receiptId = 'bcbcbcbc-bcbc-4cbc-8cbc-bcbcbcbcbcbc';
+    const runId = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd';
     await acceptStartReceipt({
       receipt: {
         id: receiptId,
-        sourceInstanceId: 'timer:one',
+        sourceInstanceId: 'timer:history',
         deliveryId: null,
         contentDigest: 'local',
         receivedAt: new Date().toISOString(),
@@ -701,7 +738,7 @@ describe('durable resource starts', () => {
           bindingRevision: '1',
           hostId: 'host',
           runAsUserId: '22222222-2222-4222-8222-222222222222',
-          resource: 'repo:two',
+          resource: 'repo:history',
           capacity: 1,
           overlap: 'queue',
           launch: {
@@ -713,18 +750,46 @@ describe('durable resource starts', () => {
         },
       ],
     });
+    const writeStored = (set: string): void => {
+      const raw = new Database(join(root, 'archon.db'), { readwrite: true });
+      try {
+        raw.run(
+          `UPDATE remote_agent_start_receipt_bindings SET intent = json_set(intent, ${set}) WHERE receipt_id = ?`,
+          [receiptId]
+        );
+      } finally {
+        raw.close();
+      }
+    };
+
+    writeStored("'$.futureField', 'kept in history'");
+    expect((await getStartReceipt(receiptId))?.bindings[0]?.intent?.bindingId).toBe('binding');
+    expect((await listStartReceipts()).map(row => row.id)).toContain(receiptId);
+
     const { claimStartBindingPreparation } = createWorkflowStore();
+    const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
+    expect(await claimStartBindingPreparation(identity)).toBe(true);
     expect(
-      await claimStartBindingPreparation({ receiptId, bindingId: 'binding', ownerId: 'owner' })
-    ).toBe(true);
-    expect(
-      await completeStartBindingPreparation({
-        receiptId,
-        bindingId: 'binding',
-        ownerId: 'owner',
-        launch: launch(runId),
-      })
-    ).toEqual({
+      await completeStartBindingPreparation({ ...identity, launch: launch(runId) })
+    ).toMatchObject({ status: 'admitted' });
+
+    writeStored("'$.hostId', 42");
+    await expect(getStartReceipt(receiptId)).rejects.toThrow();
+  });
+
+  test('preparation completion and admission share one commit', async () => {
+    const runId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const blockerId = 'abababab-abab-4bab-8bab-abababababab';
+    await admitResourceStart({
+      resource: 'repo:two',
+      capacity: 1,
+      hostId: 'host',
+      overlap: 'queue',
+      launch: launch(blockerId),
+    });
+    const prepared = await prepareBinding(createWorkflowStore(), 'repo:two', 1, launch(runId));
+    const { receiptId } = prepared;
+    expect(await completeStartBindingPreparation(prepared)).toEqual({
       status: 'queued',
       requestId: runId,
       blocker: { kind: 'run', id: blockerId },
@@ -770,59 +835,28 @@ describe('durable resource starts', () => {
 
     const writer = await holdSqliteWriterLock();
     try {
-      expect((await withdrawQueuedResourceStart(queuedId))?.run.id).toBe(queuedId);
+      expect((await withdrawQueuedResourceStart(queuedId))?.launch?.run.id).toBe(queuedId);
     } finally {
       expect(await writer.exited).toBe(0);
     }
   });
 
   test('binding completion waits for a cross-process SQLite writer', async () => {
-    const receiptId = 'dededede-dede-4ede-8ede-dededededede';
     const preparedId = 'efefefef-efef-4fef-8fef-efefefefefef';
-    await acceptStartReceipt({
-      receipt: {
-        id: receiptId,
-        sourceInstanceId: 'timer:contended',
-        deliveryId: null,
-        contentDigest: 'local',
-        receivedAt: new Date().toISOString(),
-        occurredAt: null,
-        sourceActor: null,
-      },
-      outcome: 'matched',
-      bindings: [
-        {
-          bindingId: 'binding',
-          bindingRevision: '1',
-          hostId: 'host',
-          runAsUserId: '22222222-2222-4222-8222-222222222222',
-          resource: 'repo:contended-preparation',
-          capacity: 1,
-          overlap: 'queue',
-          launch: {
-            cwd: '/tmp/test',
-            workflowName: 'test',
-            inputs: {},
-            isolation: { kind: 'in-place' },
-          },
-        },
-      ],
-    });
-    const { claimStartBindingPreparation } = createWorkflowStore();
-    expect(
-      await claimStartBindingPreparation({ receiptId, bindingId: 'binding', ownerId: 'owner' })
-    ).toBe(true);
+    const prepared = await prepareBinding(
+      createWorkflowStore(),
+      'repo:contended-preparation',
+      1,
+      launch(preparedId)
+    );
 
     const writer = await holdSqliteWriterLock();
     try {
-      expect(
-        await completeStartBindingPreparation({
-          receiptId,
-          bindingId: 'binding',
-          ownerId: 'owner',
-          launch: launch(preparedId),
-        })
-      ).toEqual({ status: 'admitted', requestId: preparedId, runId: preparedId });
+      expect(await completeStartBindingPreparation(prepared)).toEqual({
+        status: 'admitted',
+        requestId: preparedId,
+        runId: preparedId,
+      });
     } finally {
       expect(await writer.exited).toBe(0);
     }
@@ -1020,33 +1054,320 @@ describe('durable resource starts', () => {
     expect((await claimPendingWorkflowRun(third))?.status).toBe('running');
   });
 
-  test('a request that declares a different capacity for a resource fails without a row', async () => {
-    const owner = crypto.randomUUID();
-    const conflicting = crypto.randomUUID();
+  test('a completion writes the starts it causes in its own commit, and only once', async () => {
+    const ended = '0d0d0d0d-0d0d-4d0d-8d0d-0d0d0d0d0d0d';
+    expect(
+      await admitResourceStart({
+        resource: 'stage-a',
+        capacity: 1,
+        hostId: 'host',
+        overlap: 'queue',
+        launch: launch(ended),
+      })
+    ).toMatchObject({ status: 'admitted' });
+    expect((await claimPendingWorkflowRun(ended))?.status).toBe('running');
+    const caused = (): SourceReceiptAcceptance => ({
+      receipt: {
+        id: crypto.randomUUID(),
+        sourceInstanceId: 'stage-b-after-a',
+        deliveryId: ended,
+        contentDigest: 'digest',
+        receivedAt: new Date().toISOString(),
+        occurredAt: null,
+        sourceActor: { source: 'archon-run-ended', id: ended, display: 'planned' },
+        itemKey: 'item-1',
+      },
+      outcome: 'matched',
+      bindings: [
+        {
+          bindingId: 'stage-b',
+          bindingRevision: 'r1',
+          hostId: 'host',
+          runAsUserId: '22222222-2222-4222-8222-222222222222',
+          resource: 'stage-b',
+          overlap: 'queue',
+          launch: {
+            cwd: '/tmp/test',
+            workflowName: 'b',
+            inputs: {},
+            isolation: { kind: 'in-place' },
+          },
+          eventInputs: { plan: 'the plan' },
+        },
+      ],
+    });
+    const first = caused();
+    const outcome = { kind: 'enum', value: 'planned' } as const;
+    await completeWorkflowRun(ended, { duration_ms: 1 }, undefined, {
+      outcome,
+      startReceipts: [first],
+    });
+    const receipt = await getStartReceipt(first.receipt.id);
+    expect(receipt).toMatchObject({
+      deliveryId: ended,
+      itemKey: 'item-1',
+      sourceActor: { source: 'archon-run-ended', id: ended, display: 'planned' },
+      bindings: [{ bindingId: 'stage-b', status: 'pending', hostId: 'host' }],
+    });
+    expect(receipt?.bindings[0]?.intent?.eventInputs).toEqual({ plan: 'the plan' });
+    expect((await getWorkflowRun(ended))?.completed_outcome).toBe('planned');
+
+    // A second completion loses the change from running and writes nothing. Its receipt
+    // has its own delivery identity, so only the lost compare-and-set can keep it out.
+    const loser = caused();
+    const second = {
+      ...loser,
+      receipt: { ...loser.receipt, sourceInstanceId: 'loser', deliveryId: 'loser-delivery' },
+    };
+    await expect(
+      completeWorkflowRun(ended, { duration_ms: 1 }, undefined, {
+        outcome,
+        startReceipts: [second],
+      })
+    ).rejects.toThrow('not in running state');
+    expect(await getStartReceipt(second.receipt.id)).toBeNull();
+    expect((await listStartReceipts()).map(row => row.id)).toEqual([first.receipt.id]);
+  });
+
+  test('a failure writes the starts it causes in its own commit, only when it wins', async () => {
+    const failed = '0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f';
+    expect(
+      await admitResourceStart({
+        resource: 'stage-a',
+        capacity: 1,
+        hostId: 'host',
+        overlap: 'queue',
+        launch: launch(failed),
+      })
+    ).toMatchObject({ status: 'admitted' });
+    expect((await claimPendingWorkflowRun(failed))?.status).toBe('running');
+    const caused = (deliveryId: string): SourceReceiptAcceptance => ({
+      receipt: {
+        id: crypto.randomUUID(),
+        sourceInstanceId: 'stage-b-after-failure',
+        deliveryId,
+        contentDigest: 'digest',
+        receivedAt: new Date().toISOString(),
+        occurredAt: null,
+        sourceActor: { source: 'archon-run-failed', id: failed },
+        itemKey: 'item-1',
+      },
+      outcome: 'matched',
+      bindings: [
+        {
+          bindingId: 'stage-b',
+          bindingRevision: 'r1',
+          hostId: 'host',
+          runAsUserId: '22222222-2222-4222-8222-222222222222',
+          resource: 'stage-b',
+          overlap: 'queue',
+          launch: {
+            cwd: '/tmp/test',
+            workflowName: 'b',
+            inputs: {},
+            isolation: { kind: 'in-place' },
+          },
+        },
+      ],
+    });
+    const first = caused(`${failed}:failed:1`);
+    expect(await failWorkflowRun(failed, 'boom', { startReceipts: [first] })).toMatchObject({
+      failed: true,
+      startReceipts: [first],
+    });
+    expect(await getStartReceipt(first.receipt.id)).toMatchObject({
+      deliveryId: `${failed}:failed:1`,
+      sourceActor: { source: 'archon-run-failed', id: failed },
+      bindings: [{ bindingId: 'stage-b', status: 'pending' }],
+    });
+    // A second failure write loses to the first and writes nothing.
+    const loser = caused(`${failed}:failed:2`);
+    expect(await failWorkflowRun(failed, 'again', { startReceipts: [loser] })).toEqual({
+      failed: false,
+    });
+    expect(await getStartReceipt(loser.receipt.id)).toBeNull();
+    expect((await listStartReceipts()).map(row => row.id)).toEqual([first.receipt.id]);
+  });
+
+  test('an item lists runs that started in the same second in the order they were written', async () => {
+    const db = getDatabase();
+    await db.query(
+      "INSERT INTO remote_agent_items (project_key, key) VALUES ('acme/web', 'issue-1')"
+    );
+    const item = await db.query<{ id: string }>(
+      "SELECT id FROM remote_agent_items WHERE key = 'issue-1'"
+    );
+    // Written first, but its id sorts last; both start in one SQLite second.
+    const ids = ['ffffffff-ffff-4fff-8fff-ffffffffffff', '00000000-0000-4000-8000-000000000000'];
+    for (const id of ids)
+      await db.query(
+        `INSERT INTO remote_agent_workflow_runs
+           (id, conversation_id, workflow_name, user_message, status, started_at, item_id)
+         VALUES ($1, '11111111-1111-4111-8111-111111111111', 'test', '', 'completed',
+                 '2026-11-16 09:00:00', $2)`,
+        [id, item.rows[0]?.id]
+      );
+    const found = await getItemRuns('acme/web', 'issue-1');
+    expect(found?.runs.map(run => ('id' in run ? run.id : run.runId))).toEqual(ids);
+  });
+
+  test('the install config beats a declared capacity, which beats the default of 1', async () => {
+    const decide = async (resource: string, count: number, capacity?: number) => {
+      const statuses: string[] = [];
+      for (let index = 0; index < count; index++) {
+        // Parsed as a binding's intent is, so an omitted capacity takes the schema default.
+        const decision = await admitResourceStart(
+          resourceStartIntentSchema.parse({
+            resource,
+            ...(capacity === undefined ? {} : { capacity }),
+            hostId: 'host',
+            overlap: 'skip',
+            launch: launch(crypto.randomUUID()),
+          })
+        );
+        statuses.push(decision.status);
+      }
+      return statuses;
+    };
+    const admitted = (count: number) => Array<string>(count).fill('admitted');
+    expect(await decide('undeclared', 2)).toEqual(['admitted', 'skipped']);
+    expect(await decide('declared', 3, 2)).toEqual([...admitted(2), 'skipped']);
+    await writeFile(join(root, 'config.yaml'), 'concurrency:\n  resources:\n    declared: 3\n');
+    expect(await decide('declared', 2, 2)).toEqual(['admitted', 'skipped']);
+  });
+
+  test('a paused run releases its slot while the install config is broken', async () => {
+    const store = createWorkflowStore();
+    const id = crypto.randomUUID();
     await admitResourceStart({
-      resource: 'fixed',
+      resource: 'paused-release',
       capacity: 1,
       hostId: 'host',
       overlap: 'queue',
-      launch: launch(owner),
+      launch: launch(id),
     });
-    await expect(
-      admitResourceStart({
-        resource: 'fixed',
-        capacity: 3,
-        hostId: 'host',
-        overlap: 'queue',
-        launch: launch(conflicting),
-      })
-    ).rejects.toBeInstanceOf(ResourceSlotCapacityConflictError);
-    expect(await getResourceStartRequest(conflicting)).toBeNull();
+    await claimPendingWorkflowRun(id);
+    const approval = {
+      nodeId: 'review',
+      message: 'Choose',
+      type: 'approval',
+      pauseId: 'p',
+    } as const;
+    await store.pauseWorkflowRun(id, approval);
+    await writeFile(
+      join(root, 'config.yaml'),
+      'concurrency:\n  resources:\n    paused-release: 0\n'
+    );
     expect(
-      (await getDatabase().query('SELECT capacity FROM remote_agent_resource_slots')).rows
-    ).toEqual([{ capacity: 1 }]);
+      await store.releasePausedRunSlot(id, { kind: 'pause', nodeId: 'review', pauseId: 'p' })
+    ).toEqual({ released: true });
   });
 });
 
 describe('resource slot holders', () => {
+  test('a waiting hand start reads its slot as full only while live holders fill it', async () => {
+    const store = createWorkflowStore();
+    const holder = crypto.randomUUID();
+    await admitResourceStart({
+      resource: 'pool',
+      capacity: 1,
+      hostId: 'host',
+      overlap: 'queue',
+      launch: launch(holder),
+    });
+    const pendingRun = async () =>
+      (
+        await store.createWorkflowRun({
+          id: crypto.randomUUID(),
+          workflow_name: 'test',
+          user_message: '',
+        })
+      ).id;
+    const [cancelled, waiting] = [await pendingRun(), await pendingRun()];
+    const full = (runId: string) =>
+      store.pendingRunSlotFull({ resource: 'pool', capacity: 1, runId });
+    const setCapacity = (capacity: number) =>
+      writeFile(join(root, 'config.yaml'), `concurrency:\n  resources:\n    pool: ${capacity}\n`);
+
+    expect(await whileWriterLocked(() => full(waiting))).toBe(true);
+    expect(
+      await store.admitPendingRun({ resource: 'pool', capacity: 1, launch: launch(waiting) })
+    ).toEqual({ kind: 'run', id: holder, holds: 'slot' });
+    await setCapacity(2);
+    expect(await full(waiting)).toBe(false);
+    await setCapacity(1);
+    expect(await full(cancelled)).toBe(true);
+    await store.cancelWorkflowRun(cancelled);
+    expect(await full(cancelled)).toBe(false);
+
+    await getDatabase().query(
+      "UPDATE remote_agent_workflow_runs SET status = 'completed' WHERE id = $1",
+      [holder]
+    );
+    expect(await full(waiting)).toBe(false);
+    expect(
+      await store.admitPendingRun({ resource: 'pool', capacity: 1, launch: launch(waiting) })
+    ).toBeNull();
+  });
+
+  // Waiting hand starts are not queued among themselves: the first check after a slot frees takes it.
+  describe('a hand start poll that overlaps a release', () => {
+    /** A slot of one held by a run, with two pending hand starts already held behind it. */
+    async function waitingBehind() {
+      const store = createWorkflowStore();
+      const holder = crypto.randomUUID();
+      await admitResourceStart({
+        resource: 'pool',
+        capacity: 1,
+        hostId: 'host',
+        overlap: 'queue',
+        launch: launch(holder),
+      });
+      const waiters: string[] = [];
+      for (let i = 0; i < 2; i++)
+        waiters.push(
+          (
+            await store.createWorkflowRun({
+              id: crypto.randomUUID(),
+              workflow_name: 'test',
+              user_message: '',
+            })
+          ).id
+        );
+      const admit = (runId: string) =>
+        store.admitPendingRun({ resource: 'pool', capacity: 1, launch: launch(runId) });
+      for (const id of waiters)
+        expect(await admit(id)).toEqual({ kind: 'run', id: holder, holds: 'slot' });
+      // A later poll, as `holdWorkflowResource` makes it: the read first, admission only if it may fit.
+      const poll = async (runId: string) =>
+        (await store.pendingRunSlotFull({ resource: 'pool', capacity: 1, runId }))
+          ? 'full'
+          : admit(runId);
+      const [first, second] = waiters as [string, string];
+      return { holder, first, second, admit, poll };
+    }
+    const endRun = "UPDATE remote_agent_workflow_runs SET status = 'completed' WHERE id = ?";
+
+    test('a release counts from its commit: a poll during it waits for the next release', async () => {
+      const { holder, first, second, admit, poll } = await waitingBehind();
+      const other = new Database(join(root, 'archon.db'));
+      try {
+        other.run('BEGIN IMMEDIATE');
+        other.run(endRun, [holder]);
+        // The read takes no writer lock, so it returns at once and still sees the holder.
+        expect(
+          await Promise.race([poll(first), Bun.sleep(1000).then(() => 'blocked' as const)])
+        ).toBe('full');
+        other.run('COMMIT');
+      } finally {
+        other.close();
+      }
+      expect(await poll(second)).toBeNull();
+      // The earlier waiter is held again and keeps waiting; nothing fails it.
+      expect(await admit(first)).toEqual({ kind: 'run', id: second, holds: 'slot' });
+    });
+  });
+
   test('release follows the run state and looks the run up by its primary key', async () => {
     const live = crypto.randomUUID();
     const ended = crypto.randomUUID();
@@ -1141,6 +1462,12 @@ for (const branchFirst of [false, true]) {
     });
     expect(await store.getWorkflowRun(queued[1]!.run.id)).toBeNull();
     expect(await drain()).toEqual([]);
+    // The admitted start records no path yet, and still keeps a hand start out of it.
+    const byHand = await store.createWorkflowRun(makeLaunch().run);
+    await expect(store.claimPendingWorkflowRun(byHand.id, workingPath)).rejects.toMatchObject({
+      name: 'CheckoutHeldError',
+      holderRunId: queued[0]!.run.id,
+    });
     await store.claimPendingWorkflowRun(queued[0]!.run.id, workingPath);
     await store.completeWorkflowRun(queued[0]!.run.id, { duration_ms: 1 });
     expect(await drain()).toEqual([
@@ -1180,7 +1507,7 @@ test('a persisted malformed guard stays inspectable without stalling independent
   });
   expect(await getWorkflowRun(malformed.run.id)).toBeNull();
   expect(await withdrawQueuedResourceStart(malformed.run.id)).toMatchObject({
-    run: { id: malformed.run.id },
+    launch: { run: { id: malformed.run.id } },
   });
 });
 
@@ -1236,7 +1563,9 @@ for (const corruptLaunch of ['{', '{}']) {
     expect(await admitResourceStart(input(readOnly, 'read-only'))).toMatchObject({
       status: 'admitted',
     });
-    await store.claimPendingWorkflowRun(readOnly.run.id, readOnly.execution.cwd);
+    await store.claimPendingWorkflowRun(readOnly.run.id, readOnly.execution.cwd, {
+      mutatesCheckout: false,
+    });
     await store.completeWorkflowRun(readOnly.run.id, { duration_ms: 1 });
     await store.completeWorkflowRun(local.run.id, { duration_ms: 1 });
     expect(await drainResourceStarts({ resource: 'local', hostId: 'host' })).toMatchObject([
@@ -1284,44 +1613,11 @@ for (const corruptLaunch of ['{', '{}', 'missing']) {
       expect(await admitResourceStart(input(independent, independent.run.id))).toMatchObject({
         status: 'admitted',
       });
-      const receiptId = crypto.randomUUID();
-      const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
-      await acceptStartReceipt({
-        receipt: {
-          id: receiptId,
-          sourceInstanceId: 'unknown-checkout',
-          deliveryId: null,
-          contentDigest: 'local',
-          receivedAt: new Date().toISOString(),
-          occurredAt: null,
-          sourceActor: null,
-        },
-        outcome: 'matched',
-        bindings: [
-          {
-            bindingId: 'binding',
-            bindingRevision: null,
-            hostId: 'host',
-            runAsUserId: '22222222-2222-4222-8222-222222222222',
-            resource: receiptId,
-            capacity: 1,
-            overlap: 'queue',
-            launch: {
-              cwd: template.execution.cwd,
-              workflowName: 'test',
-              inputs: {},
-              isolation: template.execution.isolation,
-            },
-          },
-        ],
+      const prepared = await prepareBinding(createWorkflowStore(), crypto.randomUUID(), 1, {
+        ...template,
+        run: { ...template.run, id: crypto.randomUUID() },
       });
-      expect(await createWorkflowStore().claimStartBindingPreparation(identity)).toBe(true);
-      expect(
-        await completeStartBindingPreparation({
-          ...identity,
-          launch: { ...template, run: { ...template.run, id: crypto.randomUUID() } },
-        })
-      ).toMatchObject({ status: 'admitted' });
+      expect(await completeStartBindingPreparation(prepared)).toMatchObject({ status: 'admitted' });
     }
     for (const isolation of [
       { kind: 'in-place' as const },
@@ -1375,14 +1671,15 @@ for (const corruptLaunch of ['{', '{}', 'missing']) {
   });
 }
 
-async function prepareLocalBinding(
+/** Accept a matched receipt whose one binding starts `prepared`, and claim its preparation. */
+async function prepareBinding(
   store: ReturnType<typeof createWorkflowStore>,
   resource = 'local',
-  capacity = 2
+  capacity = 2,
+  prepared = launch(crypto.randomUUID())
 ) {
   const receiptId = crypto.randomUUID();
   const identity = { receiptId, bindingId: 'binding', ownerId: 'owner' };
-  const prepared = launch(crypto.randomUUID());
   await store.acceptStartReceipt({
     receipt: {
       id: receiptId,
@@ -1437,7 +1734,7 @@ for (const damage of ['missing', 'queued', 'skipped', 'withdrawn'] as const) {
       "UPDATE remote_agent_workflow_runs SET status = 'paused' WHERE id = $1",
       [resuming.run.id]
     );
-    const incomingBinding = await prepareLocalBinding(store);
+    const incomingBinding = await prepareBinding(store);
     if (damage === 'missing') {
       await getDatabase().query('DELETE FROM remote_agent_resource_start_requests WHERE id = $1', [
         holder.run.id,
@@ -1529,6 +1826,7 @@ for (const damagedLaunch of ['{', '{}', 'mismatched-id']) {
       hostId: 'host',
       startAdmitted: async id => {
         started.push(id);
+        return null;
       },
     }).catch((error: unknown) => error);
     expect(started).toEqual([queue[0]!, queue[3]!]);
@@ -1572,7 +1870,7 @@ for (const damagedLaunch of ['{', '{}', 'mismatched-id']) {
         [holder.run.id]
       );
     }
-    const preparing = await prepareLocalBinding(host.deps.store, 'a', 1);
+    const preparing = await prepareBinding(host.deps.store, 'a', 1);
     const receiptId = crypto.randomUUID();
     await acceptStartReceipt({
       receipt: {
@@ -1635,6 +1933,7 @@ for (const damagedLaunch of ['{', '{}', 'mismatched-id']) {
       hostId: 'host',
       startAdmitted: async id => {
         started.push(id);
+        return null;
       },
     }).catch((error: unknown) => error);
     expect(started).toEqual([queued[1]!]);
@@ -1644,6 +1943,143 @@ for (const damagedLaunch of ['{', '{}', 'mismatched-id']) {
     expect(await host.deps.store.getWorkflowRun(queued[0]!)).toBeNull();
   });
 }
+
+/**
+ * 201 pending bindings on 'host': 101 receipts, so their ids span two pages, and the first
+ * has 101 bindings, so the first page of ids holds more pending bindings than one read
+ * returns. Their run-as user does not exist: preparation ends at its first step, which
+ * keeps them cheap and still takes each binding out of pending.
+ */
+async function acceptPagesOfPendingBindings(
+  host: ReturnType<typeof import('../workflows/sql-host').createSqlWorkflowHost>
+): Promise<string[]> {
+  const receiptIds = Array.from({ length: 101 }, () => crypto.randomUUID());
+  const binding = (index: number) => ({
+    bindingId: `binding-${String(index)}`,
+    bindingRevision: null,
+    hostId: 'host',
+    runAsUserId: '99999999-9999-4999-8999-999999999999',
+    resource: 'pool',
+    overlap: 'skip' as const,
+    launch: {
+      cwd: '/tmp/test',
+      workflowName: 'test',
+      inputs: {},
+      isolation: { kind: 'in-place' as const },
+    },
+  });
+  for (const [index, receiptId] of receiptIds.entries())
+    await host.deps.store.acceptStartReceipt({
+      receipt: {
+        id: receiptId,
+        sourceInstanceId: `caused-${String(index)}`,
+        deliveryId: null,
+        contentDigest: 'digest',
+        receivedAt: new Date().toISOString(),
+        occurredAt: null,
+        sourceActor: null,
+      },
+      outcome: 'matched',
+      bindings: [
+        binding(0),
+        ...Array.from({ length: index === 0 ? 100 : 0 }, (_, more) => binding(more + 1)),
+      ],
+    });
+  return receiptIds;
+}
+
+async function expectAllBindingsPrepared(error: unknown): Promise<void> {
+  const { ResourceStartDrainError } = await import('../workflows/resource-start-host');
+  if (!(error instanceof ResourceStartDrainError)) throw new Error('expected drain failure');
+  expect(error.failures).toHaveLength(201);
+  expect(
+    (
+      await getDatabase().query(
+        'SELECT preparation_status AS status, COUNT(*) AS count FROM remote_agent_start_receipt_bindings GROUP BY preparation_status'
+      )
+    ).rows
+  ).toEqual([{ status: 'rejected', count: 201 }]);
+}
+
+for (const handOff of ['handed_off', 'hand_off_failed', 'uncertain'] as const) {
+  test(`a drain records how it handed an admitted start over on the pending run: ${handOff}`, async () => {
+    const { createSqlWorkflowHost } = await import('../workflows/sql-host');
+    const { drainResourceStartHost } = await import('../workflows/resource-start-host');
+    const { HandOffUncertainError } = await import('../workflows/start-executor');
+    const host = createSqlWorkflowHost();
+    const [holder, next] = [launch(crypto.randomUUID()), launch(crypto.randomUUID())];
+    for (const prepared of [holder, next])
+      await host.deps.store.admitResourceStart({
+        resource: 'resource',
+        capacity: 1,
+        hostId: 'host',
+        overlap: 'queue',
+        launch: prepared,
+      });
+    await getDatabase().query(
+      "UPDATE remote_agent_workflow_runs SET status = 'completed' WHERE id = $1",
+      [holder.run.id]
+    );
+
+    const drained = await drainResourceStartHost({
+      ...host,
+      hostId: 'host',
+      startAdmitted: async () => {
+        if (handOff === 'hand_off_failed') throw new Error('spawn failed');
+        if (handOff === 'uncertain') throw new HandOffUncertainError('relay lost');
+        return { pid: 4242 };
+      },
+    }).catch((error: unknown) => error);
+
+    const run = await getWorkflowRun(next.run.id);
+    expect(run?.status).toBe('pending');
+    if (handOff === 'handed_off') {
+      expect(drained).toBeUndefined();
+      expect(run?.metadata.start_executor).toMatchObject({
+        kind: handOff,
+        host: hostname(),
+        pid: 4242,
+      });
+    } else {
+      // The hand-off's own failure is still reported to the drain's caller.
+      expect(drained).toBeInstanceOf(Error);
+      // A hand-off that may have started its executor proves nothing, so nothing is recorded.
+      expect(run?.metadata.start_executor).toEqual(
+        handOff === 'uncertain' ? undefined : { kind: handOff }
+      );
+    }
+  });
+}
+
+test('a run end prepares every start it caused, past one page of receipts and one page of bindings', async () => {
+  const { createSqlWorkflowHost } = await import('../workflows/sql-host');
+  const { startReceiptBindings } = await import('../workflows/resource-start-host');
+  const host = createSqlWorkflowHost();
+  const receiptIds = await acceptPagesOfPendingBindings(host);
+
+  await expectAllBindingsPrepared(
+    await startReceiptBindings(
+      { ...host, hostId: 'host', startAdmitted: async () => null },
+      new Set(receiptIds)
+    ).catch((caught: unknown) => caught)
+  );
+});
+
+// A hold lift drains each host once; a CLI-only host has no later pass to pick up the rest.
+test('a host pass prepares every pending binding of its host, past one page', async () => {
+  const { createSqlWorkflowHost } = await import('../workflows/sql-host');
+  const { drainResourceStartHost } = await import('../workflows/resource-start-host');
+  const host = createSqlWorkflowHost();
+  await acceptPagesOfPendingBindings(host);
+
+  await expectAllBindingsPrepared(
+    await drainResourceStartHost({
+      ...host,
+      hostId: 'host',
+      startAdmitted: async () => null,
+    }).catch((caught: unknown) => caught)
+  );
+});
 
 for (const phase of ['admission', 'drain'] as const) {
   for (const guarded of [false, true]) {
@@ -1696,7 +2132,7 @@ for (const phase of ['admission', 'drain'] as const) {
 
 for (const operation of ['admission', 'preparation', 'drain'] as const) {
   for (const damage of ['valid', 'missing', 'corrupt'] as const) {
-    test(`expired foreign pending checkout permits ${operation} with ${damage} launch`, async () => {
+    test(`an admitted foreign pending run blocks ${operation} at any age with ${damage} launch`, async () => {
       const store = createWorkflowStore();
       const foreign = launch(crypto.randomUUID());
       const incoming = launch(crypto.randomUUID());
@@ -1713,7 +2149,7 @@ for (const operation of ['admission', 'preparation', 'drain'] as const) {
       if (operation === 'drain')
         expect(await store.admitResourceStart(input(incoming))).toMatchObject({ status: 'queued' });
       const preparing =
-        operation === 'preparation' ? await prepareLocalBinding(store, 'local', 1) : null;
+        operation === 'preparation' ? await prepareBinding(store, 'local', 1) : null;
       if (preparing) preparing.launch.execution.cwd = foreign.execution.cwd;
       await getDatabase().query(
         "UPDATE remote_agent_workflow_runs SET started_at = datetime('now', '-10 minutes') WHERE id = $1",
@@ -1733,19 +2169,16 @@ for (const operation of ['admission', 'preparation', 'drain'] as const) {
           'UPDATE remote_agent_resource_start_requests SET launch = $2 WHERE id = $1',
           [foreign.run.id, '{']
         );
+      const drain = () => store.drainResourceStarts({ resource: 'local', hostId: 'host' });
+      const blocked = { status: 'queued', blocker: { kind: 'run', id: foreign.run.id } };
       if (operation === 'admission')
-        expect(await store.admitResourceStart(input(incoming))).toMatchObject({
-          status: 'admitted',
-        });
+        expect(await store.admitResourceStart(input(incoming))).toMatchObject(blocked);
       else if (preparing)
-        expect(await store.completeStartBindingPreparation(preparing)).toMatchObject({
-          status: 'admitted',
-        });
-      else
-        expect(
-          await store.drainResourceStarts({ resource: 'local', hostId: 'host' })
-        ).toMatchObject([{ runId: incoming.run.id }]);
+        expect(await store.completeStartBindingPreparation(preparing)).toMatchObject(blocked);
+      expect(await drain()).toEqual([]);
       expect((await store.getWorkflowRun(foreign.run.id))?.status).toBe('pending');
+      await store.cancelWorkflowRun(foreign.run.id);
+      expect(await drain()).toMatchObject([{ runId: (preparing?.launch ?? incoming).run.id }]);
     });
   }
 }

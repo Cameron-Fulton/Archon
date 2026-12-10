@@ -1,6 +1,9 @@
+import type { ExecutionContext } from '@archon/provider-contract';
+import { archonCliShimPath } from '@archon/paths/cli-command';
+import { parseWorkOrderMode, trustedHostEnv } from '@archon/paths/work-order-env';
 import type { NodeExecutionMetadata } from './schemas/node-execution';
 import { USER_CONTROLLED_VARIABLES } from './user-controlled-variables';
-import { currentPackDir } from './workflow-variables';
+import { currentNodeScratchDir, currentPackDir, currentRunRepository } from './workflow-variables';
 import { packDirOrThrow, type PackDirScope } from './pack-dir';
 
 /** The part of a node's execution record its own process may read. */
@@ -40,25 +43,18 @@ export interface ExecNodeEnvironmentContext {
   inputEnvKeys: readonly string[];
 }
 
-const WORK_ORDER_TRUTHY = new Set(['1', 'true']);
-const WORK_ORDER_FALSY = new Set(['', '0', 'false']);
-
 /**
- * Whether the host process enabled work-order mode via `ARCHON_WORK_ORDER_MODE`.
+ * Whether the host process enabled work-order mode via `ARCHON_WORK_ORDER_MODE`, read from
+ * the host environment as it stood before a repository's `.archon/.env` loaded.
  * Fails closed on invalid values so a typo cannot silently disable isolation.
  */
-export function hostWorkOrderMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = (env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (WORK_ORDER_FALSY.has(raw)) return false;
-  if (WORK_ORDER_TRUTHY.has(raw)) return true;
-  throw new Error(
-    `ARCHON_WORK_ORDER_MODE must be "true", "false", "1", or "0", not "${(env.ARCHON_WORK_ORDER_MODE ?? '').trim()}"`
-  );
+export function hostWorkOrderMode(env: NodeJS.ProcessEnv = trustedHostEnv()): boolean {
+  return parseWorkOrderMode(env.ARCHON_WORK_ORDER_MODE);
 }
 
 export function buildExecNodeEnvironment(
   context: ExecNodeEnvironmentContext,
-  hostEnv: NodeJS.ProcessEnv = process.env
+  hostEnv: NodeJS.ProcessEnv = trustedHostEnv()
 ): NodeJS.ProcessEnv {
   const workOrder = hostWorkOrderMode(hostEnv);
   const userVariables: Record<string, string> = {};
@@ -74,6 +70,9 @@ export function buildExecNodeEnvironment(
     // forget it. Empty for a workflow outside a pack, as ADOPTED_RUN_DIR is without one;
     // a pack the run's source does not hold fails the node instead of reading ''.
     PACK_DIR: packDirEnvValue(currentPackDir()),
+    // From the dispatch scope too. Empty only outside dispatch, where the reserved-name
+    // set below is computed; every node invocation runs inside the scope.
+    NODE_SCRATCH_DIR: currentNodeScratchDir() ?? '',
     // $WORKFLOW_ID substitutes into the body, but a heredoc'd python/node block
     // reads os.environ and found it missing while its siblings above were all
     // present. Deliver it the same way.
@@ -84,6 +83,8 @@ export function buildExecNodeEnvironment(
     // project env and node bindings spread before this bag, so neither can shadow it.
     TYPED_ARTIFACTS_FILE: context.typedArtifactsFile,
     NODE_OUTCOMES_FILE: context.nodeOutcomesFile,
+    // From the run's scope too; empty outside it and in a container run.
+    ARCHON_RUN_REPOSITORY: currentRunRepository() ?? '',
     ARCHON_RUN_ENV_KEYS: '',
     ARCHON_NODE_EXECUTION:
       context.nodeExecution === null ? '' : nodeExecutionEnvValue(context.nodeExecution),
@@ -107,23 +108,45 @@ function nodeExecutionEnvValue(execution: NodeExecutionIdentity): string {
 /**
  * The run identity an AI node's provider subprocess carries, so an `archon state`
  * write from the agent's shell records this run and node (#4059). Spread after the
- * configured project env so none of these keys can be shadowed by it. `ARCHON_CLI_COMMAND`
- * is always owned here, empty when the host has none to give (a container does not have the
- * host executable), so a project-env value never stands in for it.
+ * configured project env so none of these keys can be shadowed by it. `cliEnv` is
+ * {@link hostCliEnvironment}'s bag: which engine `archon` reaches from the agent's shell.
  */
 export function buildAiNodeEnvironment(
   execution: NodeExecutionIdentity,
-  cliCommand: string | undefined,
-  hostEnv: NodeJS.ProcessEnv = process.env
+  cliEnv: Record<string, string>,
+  hostEnv: NodeJS.ProcessEnv = trustedHostEnv()
 ): Record<string, string> {
   const workOrder = hostWorkOrderMode(hostEnv);
   return {
     WORKFLOW_ID: execution.runId,
     ARCHON_NODE_EXECUTION: nodeExecutionEnvValue(execution),
-    ARCHON_CLI_COMMAND: cliCommand ?? '',
+    ...cliEnv,
     // Emitted LAST so repo `.archon/config.yaml` envVars cannot clear it and container
     // AI runs always receive it.
     ...(workOrder ? { ARCHON_WORK_ORDER_MODE: '1' } : {}),
+  };
+}
+
+/**
+ * The engine-owned keys through which a node's process reaches the engine that runs the
+ * run: `ARCHON_CLI_COMMAND`, and on the host a search path whose first entry is an
+ * `archon` shim running that same argv (see `archonCliShimPath`), so `archon` typed in an
+ * agent or bash shell cannot resolve to another install later on PATH (#6525). Spread
+ * after the configured project env, so a project value shadows neither. `baseEnv` is the
+ * env the node already lays over the process env; its search path follows the shim.
+ *
+ * A container gets an empty command and no search path: the host executable is not
+ * assumed to exist there.
+ */
+export function hostCliEnvironment(
+  execContext: ExecutionContext,
+  baseEnv: Readonly<Record<string, string | undefined>>
+): Record<string, string> {
+  if (execContext.kind !== 'host') return { ARCHON_CLI_COMMAND: '' };
+  const shimPath = archonCliShimPath({ ...process.env, ...baseEnv });
+  return {
+    ARCHON_CLI_COMMAND: process.env.ARCHON_CLI_COMMAND ?? '',
+    ...(shimPath ? { [shimPath[0]]: shimPath[1] } : {}),
   };
 }
 

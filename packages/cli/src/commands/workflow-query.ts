@@ -1,43 +1,41 @@
-import { getPluginsPath } from '@archon/paths';
-import { scanReceipts } from '@archon/plugin-manifest/store';
-import { getTerminalRecord } from '@archon/workflows/terminal-record';
-import { loadConfig } from '@archon/core/config/config-loader';
+import { formatAge } from '@archon/paths/duration';
+import {
+  listedRunThroughput,
+  printModelThroughput,
+  printListedRunThroughput,
+} from './workflow-throughput';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
-import type { DashboardWorkflowRun } from '@archon/workflows/schemas/workflow-run-listing';
-import type { WorkflowEventRow } from '@archon/workflows/schemas/workflow-event';
-import { resolveDryRunEnvironment } from './workflow-dry-run';
-import { createCliWorkflowHost } from '../utils/workflow-host';
-import { findCodebaseForCheckoutPath } from '@archon/core/services/codebase-checkout-resolver';
+import {
+  attentionQueueSource,
+  projectRefForCodebase,
+} from '@archon/core/operations/attention-queue';
+import { readOpenWorkRuns } from '@archon/core/operations/open-work';
+import { readItem, readItemOfRun } from '@archon/workflows/item-read';
+import { itemReadLines, startOriginText } from './workflow-item-text';
+import { attentionItemLines } from './workflow-attention-text';
+import { refusedStartItems } from '@archon/workflows/queue-items-without-run';
+import { servedHosts } from '../utils/install-hosts';
+import {
+  activeNodeLabels,
+  type DashboardWorkflowRun,
+  type ListedWorkflowRun,
+} from '@archon/workflows/schemas/workflow-run-listing';
+import { describeHolds } from '@archon/workflows/schemas/hold';
+import { heldStartLine, readHeldStarts } from './workflow-held-starts';
 import { waitForRunAttention } from '@archon/core/services/run-attention-watch';
 import type { RunWaitResult } from '@archon/core/services/run-attention-watch';
-import { resolveWorkflowName, suggestWorkflowNames } from '@archon/workflows/router';
-import { workflowSourceConfigFrom } from '@archon/workflows/run-source';
-import { formatFixtureReport, runFixtures } from '@archon/workflows/fixture-runner';
-import type { WorkflowLoadError, WorkflowWithSource } from '@archon/workflows/schemas/workflow';
-import { workflowRunStatusSchema, runAttention } from '@archon/workflows/schemas/workflow-run';
+import { latestWorkflowNotices } from '@archon/workflows/workflow-notice';
+import {
+  displayedRunOutcome,
+  workflowRunStatusSchema,
+} from '@archon/workflows/schemas/workflow-run';
 import type { WorkflowRun, WorkflowRunStatus } from '@archon/workflows/schemas/workflow-run';
 import { TERMINAL_WORKFLOW_STATUSES } from '@archon/workflows/schemas/workflow-run';
-import {
-  loadWorkflows,
-  projectWorkflowDescription,
-  WORKFLOW_DESCRIPTION_TRUNCATION_MARKER,
-  type WorkflowJsonEntry,
-} from './workflow-list';
-import {
-  buildNodeSummaries,
-  fetchVerboseEvents,
-  listRunEvents,
-  withRunDetail,
-} from './workflow-node-summaries';
-import { writeJsonLine, writeStderr, writeStdout } from '../utils/stdout';
-import { type RequestedBy, requestedBy } from '../utils/requested-by';
-import {
-  formatAge,
-  getLog,
-  inheritedWorkflowCodebase,
-  resolveRunIdArg,
-  resolveRunTranscriptPath,
-} from './workflow-shared';
+import { operatorPause } from '@archon/workflows/schemas/operator-pause';
+import { withRunDetail } from './workflow-node-summaries';
+import { runItemsOf } from './workflow-run-items';
+import { writeJsonLine, writeStderr } from '../utils/stdout';
+import { getLog, resolveRunIdArg, resolveRunTranscriptPath } from './workflow-shared';
 import {
   TRANSCRIPT_POLL_INTERVAL_MS,
   type TranscriptFormat,
@@ -47,293 +45,44 @@ import {
   finishTranscriptDecode,
   transcriptUnavailableMessage,
 } from './workflow-transcript';
+import { announceWaitAttached, writeWaitOutcome } from './workflow-inspect';
 import {
-  printStatusRun,
-  announceWaitAttached,
-  writeWaitOutcome,
-  type LeaveBehind,
-  buildLeaveBehind,
-  readParseWarningEvents,
-  printRunDetail,
-} from './workflow-inspect';
-
-async function reportUnavailablePlugins(): Promise<void> {
-  // Discovery reports scan failures alongside any independently loaded workflows.
-  const scan = await scanReceipts(getPluginsPath()).catch(() => undefined);
-  if (!scan) return;
-  const { broken } = scan;
-  for (const entry of broken) {
-    if (entry.unavailableReason) await writeStderr(`${entry.message}\n`);
-  }
-}
-
-export interface WorkflowListOptions {
-  json?: boolean;
-  name?: string;
-  full?: boolean;
-}
-
-export class WorkflowListLookupError extends Error {
-  readonly loadErrors: readonly WorkflowLoadError[];
-
-  constructor(message: string, loadErrors: readonly WorkflowLoadError[]) {
-    super(message);
-    this.name = 'WorkflowListLookupError';
-    this.loadErrors = loadErrors;
-  }
-}
-
-/**
- * Run every declared dry-run fixture and report per-fixture pass/fail (#2772).
- *
- * Read-only by construction — the only execution path is `dryRunWorkflow`, so no
- * run state is created and no provider is contacted. Returns the process exit code:
- * 0 when everything passes (including the nothing-declared case), 1 when any fixture
- * fails, a workflow cannot load, or an explicitly named target has none.
- */
-export async function workflowTestCommand(
-  invokingCwd: string,
-  target: string | undefined,
-  options: { json?: boolean } = {}
-): Promise<number> {
-  const { resolveDiscoveryCwd } = await import('../utils/project-cwd');
-  const cwd = await resolveDiscoveryCwd(invokingCwd);
-  if (options.json) await reportUnavailablePlugins();
-  const { workflows, errors } = await loadWorkflows(cwd);
-  // The fixture runner freezes this repo's source before executing anything, exactly as
-  // `workflow run` does, and this config decides which directories get frozen. A malformed
-  // one would silently narrow that set, so it fails here instead; `loadConfig` returns
-  // defaults when there is simply no config file.
-  const config = await loadConfig(cwd).catch((error: unknown) => {
-    throw new Error(
-      `Cannot read the workflow source configuration in ${cwd}: ${(error as Error).message}`
-    );
-  });
-  let report: Awaited<ReturnType<typeof runFixtures>>;
-  try {
-    report = await runFixtures({
-      workflows,
-      cwd,
-      targetCwd: invokingCwd,
-      sourceConfig: workflowSourceConfigFrom(config),
-      config,
-      resolveExecConfig: async () =>
-        resolveDryRunEnvironment(await createCliWorkflowHost(), invokingCwd, config),
-      ...(target !== undefined ? { target } : {}),
-    });
-  } catch (error) {
-    if (errors.length === 0) throw error;
-    await writeFixtureFailure(error, errors, options.json);
-    return 1;
-  }
-
-  if (options.json) {
-    await writeJsonLine({
-      results: report.results.map(r => ({
-        ...r,
-        missingStubs: [...r.missingStubs],
-        toleratedMissingStubs: [...r.toleratedMissingStubs],
-        unusedStubs: [...r.unusedStubs],
-      })),
-      passed: report.passed,
-      failed: report.failed,
-      errors: workflowLoadErrorsJson(errors),
-    });
-  } else {
-    await writeStdout(`${formatFixtureReport(report)}\n${formatFixtureLoadErrors(errors)}`);
-  }
-
-  if (
-    errors.length > 0 ||
-    report.failed > 0 ||
-    (target !== undefined && report.results.length === 0)
-  ) {
-    return 1;
-  }
-  return 0;
-}
-
-function workflowLoadErrorsJson(errors: readonly WorkflowLoadError[]) {
-  return errors.map(e => ({ filename: e.filename, error: e.error, errorType: e.errorType }));
-}
-
-function formatFixtureLoadErrors(errors: readonly WorkflowLoadError[]): string {
-  if (errors.length === 0) return '';
-  return `\n${errors.length} workflow(s) failed to load:\n\n${errors
-    .map(error => `  ${error.filename}: ${error.error}\n`)
-    .join('')}`;
-}
-
-async function writeFixtureFailure(
-  error: unknown,
-  errors: readonly WorkflowLoadError[],
-  json: boolean | undefined
-): Promise<void> {
-  const message = error instanceof Error ? error.message : String(error);
-  if (json) {
-    await writeJsonLine({ ok: false, error: message, errors: workflowLoadErrorsJson(errors) });
-  } else {
-    await writeStdout(`Error: ${message}\n${formatFixtureLoadErrors(errors)}`);
-  }
-}
-
-function selectWorkflowEntries(
-  workflowEntries: readonly WorkflowWithSource[],
-  errors: readonly WorkflowLoadError[],
-  name: string | undefined
-): readonly WorkflowWithSource[] {
-  if (name !== undefined) {
-    const workflow = resolveWorkflowName(
-      name,
-      workflowEntries.map(entry => entry.workflow)
-    );
-    if (workflow === undefined) {
-      const suggestedWorkflows = suggestWorkflowNames(
-        name,
-        workflowEntries.map(entry => entry.workflow)
-      )
-        .map(candidate => `  - ${candidate}`)
-        .join('\n');
-      throw new WorkflowListLookupError(
-        `Workflow '${name}' not found.\n\nDid you mean:\n${suggestedWorkflows || '  (none)'}`,
-        errors
-      );
-    }
-    return workflowEntries.filter(entry => entry.workflow.name === workflow.name);
-  }
-
-  return workflowEntries;
-}
-
-function workflowJsonEntry(
-  { workflow: w, parseWarnings, declared }: WorkflowWithSource,
-  full: boolean
-): WorkflowJsonEntry {
-  const description = projectWorkflowDescription(w.description, full);
-  const entry: WorkflowJsonEntry = {
-    name: w.name,
-    description: description.description,
-    descriptionTruncated: description.truncated,
-  };
-  if (declared?.provider !== undefined) entry.provider = declared.provider;
-  if (declared?.model !== undefined) entry.model = declared.model;
-  if (declared?.effort !== undefined) entry.effort = declared.effort;
-  if (w.webSearchMode !== undefined) entry.webSearchMode = w.webSearchMode;
-  if (parseWarnings && parseWarnings.length > 0) entry.parseWarnings = [...parseWarnings];
-  return entry;
-}
-
-function printWorkflowEntry(
-  { workflow, parseWarnings, declared }: WorkflowWithSource,
-  full: boolean
-): void {
-  const description = projectWorkflowDescription(workflow.description, full);
-  console.log(`  ${workflow.name}`);
-  console.log(
-    `    ${description.description}${description.truncated ? WORKFLOW_DESCRIPTION_TRUNCATION_MARKER : ''}`
-  );
-  if (declared?.provider) {
-    console.log(`    Provider: ${declared.provider}`);
-  }
-  for (const warning of parseWarnings ?? []) {
-    console.log(`    Warning: ${warning}`);
-  }
-  console.log('');
-}
-
-/**
- * List available workflows in the current directory
- */
-export async function workflowListCommand(
-  cwd: string,
-  options: WorkflowListOptions = {}
-): Promise<void> {
-  if (options.json) await reportUnavailablePlugins();
-  const { workflows: workflowEntries, errors } = await loadWorkflows(cwd);
-  const listedEntries = selectWorkflowEntries(workflowEntries, errors, options.name);
-
-  if (options.json) {
-    const output = {
-      // `declared` rather than the expanded workflow: composition collapses these fields
-      // onto the nodes and removes them (#1764), so the listing reports what the author
-      // wrote. `webSearchMode` is the one that stays on the definition — it has no
-      // per-node form to collapse onto.
-      workflows: listedEntries.map(entry => workflowJsonEntry(entry, options.full === true)),
-      errors: workflowLoadErrorsJson(errors),
-    };
-    await writeJsonLine(output);
-    return;
-  }
-
-  console.log(`Discovering workflows in: ${cwd}`);
-
-  if (listedEntries.length === 0 && errors.length === 0) {
-    console.log('\nNo workflows found.');
-    console.log('Workflows should be in .archon/workflows/ directory.');
-    return;
-  }
-
-  if (listedEntries.length > 0) {
-    console.log(`\nFound ${listedEntries.length} workflow(s):\n`);
-
-    for (const entry of listedEntries) printWorkflowEntry(entry, options.full === true);
-  }
-
-  if (errors.length > 0) {
-    console.log(`\n${errors.length} workflow(s) failed to load:\n`);
-    for (const e of errors) {
-      console.log(`  ${e.filename}: ${e.error}`);
-    }
-    console.log('');
-  }
-}
-
-async function verboseStatusRuns(
-  host: WorkflowHost,
-  runs: DashboardWorkflowRun[],
-  rawEvents = false
-) {
-  const fetchedPerRun = await Promise.all(
-    runs.map(run => fetchVerboseEvents(host, run.id, rawEvents))
-  );
-  if (fetchedPerRun.some(result => result.failed)) {
-    throw new Error('Failed to fetch workflow events for verbose status.');
-  }
-  return runs.map((run, i) => {
-    const runEvents = fetchedPerRun[i]?.events ?? [];
-    return rawEvents
-      ? { ...run, attention: runAttention(run), events: runEvents }
-      : { ...run, attention: runAttention(run), nodes: buildNodeSummaries(runEvents) };
-  });
-}
-
-async function resolveStatusCodebase(host: WorkflowHost, cwd: string, all: boolean | undefined) {
-  try {
-    const codebase = await inheritedWorkflowCodebase(host, all);
-    if (codebase === undefined && !all) {
-      return await findCodebaseForCheckoutPath(cwd, host.records.codebases);
-    }
-    return codebase;
-  } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, cwd }, 'cli.workflow_status_codebase_lookup_failed');
-    throw new Error(`Failed to resolve workflow status project: ${err.message}`, { cause: err });
-  }
-}
+  lostOnly,
+  printStatusText,
+  resolveStatusCodebase,
+  statusOwners,
+  writeStatusJson,
+} from './workflow-status';
+import { findRunsCodebase, type RunsCodebase } from './workflow-item-runs';
 
 /** Show active workflow runs for the current project, or every project with `--all`. */
 export async function workflowStatusCommand(
   host: WorkflowHost,
   cwd: string,
-  opts: { json?: boolean; verbose?: boolean; rawEvents?: boolean; all?: boolean } = {}
+  opts: {
+    json?: boolean;
+    verbose?: boolean;
+    rawEvents?: boolean;
+    all?: boolean;
+    lost?: boolean;
+  } = {}
 ): Promise<void> {
   const codebase = await resolveStatusCodebase(host, cwd, opts.all);
   let runs: DashboardWorkflowRun[];
+  let notices: Awaited<ReturnType<typeof latestWorkflowNotices>>;
   try {
-    const result = await host.operations.getWorkflowStatus(
-      codebase ? { codebaseId: codebase.id } : undefined
-    );
+    // `--lost` answers "which runs were left behind", so it reads every active run rather
+    // than the dashboard's bounded listing.
+    const result = await host.operations.getWorkflowStatus({
+      ...(codebase ? { codebaseId: codebase.id } : {}),
+      every: opts.lost === true,
+    });
     runs = result.runs;
+    // What each live run last said it is doing, so one read answers "what is running".
+    notices = await latestWorkflowNotices(
+      host.deps.store,
+      runs.map(run => run.id)
+    );
   } catch (error) {
     const err = error as Error;
     getLog().error({ err, cwd }, 'cli.workflow_status_failed');
@@ -341,18 +90,11 @@ export async function workflowStatusCommand(
   }
 
   const scopeFallback = !opts.all && !codebase;
-
+  const { holds, heldStarts } = await readHeldStarts(host, codebase?.id);
+  const owners = await statusOwners(host, runs);
+  if (opts.lost) runs = lostOnly(runs, owners);
   if (opts.json) {
-    if (!opts.verbose) {
-      await writeJsonLine({
-        runs: runs.map(run => ({ ...run, attention: runAttention(run) })),
-        scopeFallback,
-      });
-      return;
-    }
-
-    const runsOutput = await verboseStatusRuns(host, runs, opts.rawEvents);
-    await writeJsonLine({ runs: runsOutput, scopeFallback });
+    await writeStatusJson(host, runs, owners, notices, scopeFallback, holds, heldStarts, opts);
     return;
   }
 
@@ -360,15 +102,16 @@ export async function workflowStatusCommand(
     console.log('(not a registered project — showing all runs)');
   }
 
-  if (runs.length === 0) {
-    console.log('No active workflows.');
-    return;
+  if (holds.holds.length > 0) {
+    console.log(
+      `Holds: ${describeHolds(holds.holds)}. Running runs continue; see archon hold list, lift with archon hold lift.`
+    );
+    console.log(`\nHeld starts (${String(heldStarts.length)}):`);
+    if (heldStarts.length === 0) console.log('  none');
+    for (const start of heldStarts) console.log(heldStartLine(start));
   }
 
-  console.log(`\nActive workflows (${runs.length}):\n`);
-  for (const run of runs) {
-    await printStatusRun(host, run, opts.verbose);
-  }
+  await printStatusText(host, runs, owners, notices, opts);
 }
 
 /**
@@ -393,7 +136,7 @@ export async function workflowWaitCommand(
   let result: RunWaitResult;
   let resolvedId: string;
   try {
-    resolvedId = await resolveRunIdArg(host, runId, cwd);
+    resolvedId = await resolveRunIdArg(host, runId, cwd, 'refuse-outside-project');
     result = await waitForRunAttention(host.deps.store, resolvedId, {
       doorbell: host.doorbell,
       // No timeout by default: a wait that ends on its own clock would answer a
@@ -432,7 +175,7 @@ export async function workflowLogsCommand(
 ): Promise<number> {
   let resolvedId = runId;
   try {
-    resolvedId = await resolveRunIdArg(host, runId, cwd);
+    resolvedId = await resolveRunIdArg(host, runId, cwd, 'refuse-outside-project');
     let run = await host.deps.store.getWorkflowRun(resolvedId);
     if (!run) {
       await writeStderr(`Workflow run not found: ${runId}\n`);
@@ -487,141 +230,7 @@ export async function workflowLogsCommand(
   }
 }
 
-/**
- * Show detail for a single workflow run by ID (any status).
- *
- * Unlike `status` (active runs only), this resolves one run regardless of
- * status — so an agent can answer "did the review pass?" for a completed/failed
- * run. `--verbose` adds the per-node summary; `--json` emits the raw run plus a
- * `nodes` array when verbose (`--events` selects raw event rows instead).
- *
- * `runId` may be the short id printed by `workflow runs` (see resolveRunIdArg).
- */
-export async function workflowGetCommand(
-  host: WorkflowHost,
-  runId: string,
-  json?: boolean,
-  verbose?: boolean,
-  cwd?: string,
-  rawEvents?: boolean
-): Promise<number> {
-  let run: WorkflowRun | null;
-  try {
-    const resolvedId = await resolveRunIdArg(host, runId, cwd);
-    run = await host.deps.store.getWorkflowRun(resolvedId);
-  } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, runId }, 'cli.workflow_get_failed');
-    // In --json mode never throw — emit one parseable {ok:false} line (same
-    // contract as the write commands) so a parsing agent always gets JSON.
-    if (json) {
-      await writeJsonLine({ ok: false, runId, error: err.message });
-      return 1;
-    }
-    throw new Error(`Failed to get workflow run: ${err.message}`);
-  }
-
-  if (!run) {
-    // Not-found exits non-zero so `get <id> && ...` and CI checks see the
-    // failure (the JSON envelope already carries ok:false for parsers).
-    if (json) {
-      await writeJsonLine({ ok: false, runId, error: 'not_found' });
-    } else {
-      console.log(`Workflow run not found: ${runId}`);
-    }
-    return 1;
-  }
-
-  // The terminal record is persisted in the event log, including for default get.
-  let events: WorkflowEventRow[];
-  let terminalRecord;
-  try {
-    events = await listRunEvents(host, run.id, rawEvents ?? false);
-    terminalRecord = getTerminalRecord(run.status, events);
-  } catch (error) {
-    getLog().warn({ err: error as Error, runId: run.id }, 'cli.workflow_get_events_failed');
-    if (json) {
-      await writeJsonLine({ ok: false, runId: run.id, error: 'workflow_events_unavailable' });
-    } else {
-      console.log(`Workflow run events unavailable: ${run.id} (see logs)`);
-    }
-    return 1;
-  }
-
-  // Leave-behind view (#2747): what did this run leave, and where. Assembled
-  // from existing data — status/outcome, adoption chain, and its artifact file
-  // list resolved through the persisted output_root (read-only by contract).
-  let leaveBehind: LeaveBehind | undefined;
-  try {
-    leaveBehind = await buildLeaveBehind(host, run);
-  } catch (error) {
-    getLog().warn({ err: error as Error, runId: run.id }, 'cli.workflow_get_leave_behind_failed');
-  }
-
-  let transcriptPath: string | null = null;
-  try {
-    transcriptPath = await resolveRunTranscriptPath(host, run);
-  } catch (error) {
-    getLog().warn({ err: error as Error, runId: run.id }, 'cli.workflow_get_transcript_failed');
-  }
-
-  const origin = await requestedBy(host, run.metadata);
-  if (json) {
-    return writeWorkflowGetJson(
-      { ...run, requested_by: origin },
-      transcriptPath,
-      terminalRecord,
-      leaveBehind,
-      events,
-      verbose,
-      rawEvents
-    );
-  }
-
-  const detail = { transcriptPath, terminalRecord, leaveBehind, events, verbose };
-  printRunDetail(run, { ...detail, requestedBy: origin });
-  return 0;
-}
-
-async function writeWorkflowGetJson(
-  run: WorkflowRun & { requested_by: RequestedBy },
-  transcriptPath: string | null,
-  terminalRecord: ReturnType<typeof getTerminalRecord>,
-  leaveBehind: LeaveBehind | undefined,
-  events: WorkflowEventRow[],
-  verbose?: boolean,
-  rawEvents?: boolean
-): Promise<number> {
-  if (!verbose) {
-    await writeJsonLine({
-      ...run,
-      transcript_path: transcriptPath,
-      terminal_record: terminalRecord,
-      ...(leaveBehind ? { leave_behind: leaveBehind } : {}),
-    });
-    return 0;
-  }
-
-  const parseWarnings = readParseWarningEvents(events);
-  const output = rawEvents
-    ? {
-        ...run,
-        transcript_path: transcriptPath,
-        terminal_record: terminalRecord,
-        events,
-      }
-    : {
-        ...run,
-        transcript_path: transcriptPath,
-        terminal_record: terminalRecord,
-        nodes: buildNodeSummaries(events),
-        // Keys the engine dropped from this run's YAML (#2213). Surfaced as a
-        // named field rather than leaving the caller to scan raw events.
-        ...(parseWarnings.length > 0 ? { parseWarnings } : {}),
-      };
-  await writeJsonLine(output);
-  return 0;
-}
+export { workflowGetCommand } from './workflow-get';
 
 /**
  * List recent workflow runs for the current project (all statuses, cwd-scoped).
@@ -645,22 +254,43 @@ export async function workflowRunsCommand(
   }
   const statusFilter = parseRunsStatus(opts.status);
   if (statusFilter instanceof Error) return refuseRuns(opts, statusFilter);
+  if (opts.itemOf !== undefined) {
+    if (opts.item !== undefined)
+      return refuseRuns(opts, new Error('--item and --item-of are mutually exclusive.'));
+    return await readItemOfRunCommand(host, opts.itemOf, opts);
+  }
   const codebase = await findRunsCodebase(host, cwd, opts);
   if (codebase instanceof Error) return refuseRuns(opts, codebase);
-  // The open-work inbox contains terminal failed runs with no adopter or successor.
-  if (opts.open) return listOpenWorkRuns(host, opts, codebase);
-  return listRecentRuns(host, cwd, opts, codebase, statusFilter);
+  // The open-work inbox contains failed runs with no adopter or holding item end.
+  try {
+    if (opts.item !== undefined) return await readItemCommand(host, opts.item, opts, codebase);
+    if (opts.open) return await listOpenWorkRuns(host, opts, codebase);
+    return await listRecentRuns(host, cwd, opts, codebase, statusFilter);
+  } catch (error) {
+    if (!opts.throughput) throw error;
+    return refuseRuns(
+      opts,
+      new Error(
+        `Failed to read workflow throughput: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
+      )
+    );
+  }
 }
 
 interface RunsOptions {
+  throughput?: boolean;
   json?: boolean;
   all?: boolean;
   status?: string;
   limit?: number;
   open?: boolean;
+  /** Read this item in the project: its runs, open questions and answers. */
+  item?: string;
+  /** Read the item this run belongs to, in whichever project it is. */
+  itemOf?: string;
   verbose?: boolean;
 }
-type RunsCodebase = Awaited<ReturnType<typeof findCodebaseForCheckoutPath>> | undefined;
 
 /** --json never throws — emit one parseable {ok:false} line (write-command contract). */
 async function refuseRuns(
@@ -682,20 +312,77 @@ function parseRunsStatus(status: string | undefined): WorkflowRunStatus | undefi
   );
 }
 
-async function findRunsCodebase(
+/** Read one item: its runs, open questions and answers (`readItem`), oldest first. */
+async function readItemCommand(
   host: WorkflowHost,
-  cwd: string,
-  opts: RunsOptions
-): Promise<RunsCodebase | Error> {
-  try {
-    const inherited = await inheritedWorkflowCodebase(host, opts.all);
-    if (inherited !== undefined || opts.all) return inherited;
-    return await findCodebaseForCheckoutPath(cwd, host.records.codebases);
-  } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, cwd }, 'cli.workflow_runs_codebase_lookup_failed');
-    return new Error(`Failed to resolve workflow runs project: ${err.message}`, { cause: err });
+  item: string,
+  opts: RunsOptions,
+  codebase: RunsCodebase
+): Promise<number> {
+  if (!codebase) {
+    return refuseRuns(opts, new Error('--item reads an item in one registered project.'));
   }
+  const project = projectRefForCodebase(codebase);
+  const read = await readItem(
+    attentionQueueSource(host.deps.store, host.records.isolation),
+    project.key,
+    item
+  );
+  if (read === null) {
+    // No start has made the item yet; a refused one may have been for it.
+    const refused = (await refusedStartItems(host.deps.store)).filter(
+      start => start.project?.codebaseId === codebase.id && start.start.itemKey === item
+    );
+    if (opts.json) {
+      await writeJsonLine({ ok: false, error: 'not_found', item, refused });
+      return 1;
+    }
+    await writeStderr(
+      refused.length === 0
+        ? `No item '${item}' in project ${project.name}.\n`
+        : `No item '${item}' in project ${project.name}: no start has made it yet. Refused starts for it:\n${refused
+            .map(start => attentionItemLines(start, 'brief').join('\n'))
+            .join('\n')}\n`
+    );
+    return 1;
+  }
+  if (opts.json) {
+    await writeJsonLine(read);
+    return 0;
+  }
+  const served = await servedHosts();
+  console.log(`\n${itemReadLines(read, served).join('\n')}\n`);
+  return 0;
+}
+
+/**
+ * Read the item a run belongs to (`readItemOfRun`): the host command behind the
+ * `archon:script` `item()` export. A run with no item is `not_found`, like an unknown run.
+ */
+async function readItemOfRunCommand(
+  host: WorkflowHost,
+  runId: string,
+  opts: RunsOptions
+): Promise<number> {
+  const read = await readItemOfRun(
+    attentionQueueSource(host.deps.store, host.records.isolation),
+    runId
+  );
+  if (read === null) {
+    if (opts.json) {
+      await writeJsonLine({ ok: false, error: 'not_found', run: runId });
+      return 1;
+    }
+    await writeStderr(`Run ${runId} is not on an item, or this store does not know it.\n`);
+    return 1;
+  }
+  if (opts.json) {
+    await writeJsonLine(read);
+    return 0;
+  }
+  const served = await servedHosts();
+  console.log(`\n${itemReadLines(read, served).join('\n')}\n`);
+  return 0;
 }
 
 async function listOpenWorkRuns(
@@ -703,13 +390,16 @@ async function listOpenWorkRuns(
   opts: RunsOptions,
   codebase: RunsCodebase
 ): Promise<number> {
-  const runs = await host.deps.store.findOpenWorkRuns({
+  const runs = await readOpenWorkRuns(host.deps.store, {
     codebaseId: codebase?.id,
     limit: opts.limit ?? 20,
   });
+  const report = await listedRunThroughput(host, runs, opts);
+  const items = await runItemsOf(host, runs);
   if (opts.json) {
     await writeJsonLine({
-      runs: opts.verbose ? await withRunDetail(host, runs) : runs,
+      ...(report ? { throughput: report.throughput } : {}),
+      runs: items.named(report?.runs ?? (opts.verbose ? await withRunDetail(host, runs) : runs)),
       total: runs.length,
       scopeFallback: !opts.all && !codebase,
     });
@@ -717,14 +407,17 @@ async function listOpenWorkRuns(
   }
   if (runs.length === 0) {
     console.log('No open workflow runs — nothing ended with work on the table.');
+    printModelThroughput(report?.throughput);
     return 0;
   }
   console.log(`\nOpen work (${String(runs.length)}):\n`);
   for (const run of runs) {
+    printListedRunThroughput(run.id, report?.runs);
     console.log(
-      `  ${run.id.slice(0, 8)}  ${run.workflow_name}${authoredOutcome(run)}  (${formatAge(run.started_at)})  adopt: workflow run <name> --adopt ${run.id}`
+      `  ${run.id.slice(0, 8)}  ${items.cell(run.id)}${run.workflow_name}${authoredOutcome(run)}  (${formatAge(run.started_at)})  adopt: workflow run <name> --adopt ${run.id}`
     );
   }
+  printModelThroughput(report?.throughput);
   console.log('');
   return 0;
 }
@@ -757,32 +450,69 @@ async function listRecentRuns(
   // it silently mistakes for a project-scoped one.
   const scopeFallback = !opts.all && !codebase;
 
+  const report = await listedRunThroughput(host, result.runs, opts);
+
+  const items = await runItemsOf(host, result.runs);
   if (opts.json) {
     // An events-query failure propagates to the CLI's `{ok:false}` handler, as it does
     // on the `--open` path: runs with silently empty `nodes` would read as unstarted.
-    const runs = opts.verbose ? await withRunDetail(host, result.runs) : result.runs;
-    await writeJsonLine({ ...result, runs, scopeFallback });
+    const runs =
+      report?.runs ?? (opts.verbose ? await withRunDetail(host, result.runs) : result.runs);
+    await writeJsonLine({
+      ...result,
+      runs: items.named(runs),
+      scopeFallback,
+      ...(report ? { throughput: report.throughput } : {}),
+    });
     return 0;
   }
 
   if (scopeFallback) console.log('(not a registered project — showing all runs)');
   if (result.runs.length === 0) {
     console.log('No workflow runs found.');
+    printModelThroughput(report?.throughput);
     return 0;
   }
 
   console.log(`\nRecent runs (${result.runs.length} of ${result.total}):\n`);
   for (const run of result.runs) {
+    printListedRunThroughput(run.id, report?.runs);
     const activeNodes =
-      run.active_nodes.length > 0 ? ` · active node(s): ${run.active_nodes.join(', ')}` : '';
+      run.active_nodes.length > 0 ? ` · active node(s): ${activeNodeLabels(run).join(', ')}` : '';
     console.log(
-      `  ${run.id.slice(0, 8)}  ${run.status.padEnd(9)}  ${run.workflow_name}${activeNodes}${authoredOutcome(run)}  (${formatAge(run.started_at)})`
+      `  ${run.id.slice(0, 8)}  ${run.status.padEnd(9)}  ${items.cell(run.id)}${run.workflow_name}${runSubject(run)}${activeNodes}${operatorPauseMark(run)}${authoredOutcome(run)}  (${formatAge(run.started_at)})`
     );
   }
+  printModelThroughput(report?.throughput);
   console.log('');
   return 0;
 }
 
-function authoredOutcome(run: { outcome?: string | null }): string {
-  return run.outcome ? ` · authored outcome: ${run.outcome}` : '';
+const SUBJECT_MAX_LENGTH = 60;
+
+/**
+ * What a listed run is about: the first line of its message, or, for a run a binding
+ * started with none, why it started. Empty for a run with neither.
+ */
+function runSubject(run: Pick<ListedWorkflowRun, 'user_message' | 'start_origin'>): string {
+  const line = run.user_message.trim().split('\n', 1)[0]?.trim() ?? '';
+  if (line !== '')
+    return ` · "${line.length > SUBJECT_MAX_LENGTH ? `${line.slice(0, SUBJECT_MAX_LENGTH - 1)}…` : line}"`;
+  return run.start_origin === null ? '' : ` · ${startOriginText(run.start_origin)}`;
+}
+
+function operatorPauseMark(run: Pick<WorkflowRun, 'status' | 'metadata'>): string {
+  const state = operatorPause(run)?.state;
+  return state === 'paused'
+    ? ' · paused by an operator'
+    : state === 'requested'
+      ? ' · pause requested'
+      : '';
+}
+
+function authoredOutcome(
+  run: Pick<WorkflowRun, 'status' | 'outcome' | 'completed_outcome'>
+): string {
+  const outcome = displayedRunOutcome(run);
+  return outcome !== null ? ` · authored outcome: ${outcome}` : '';
 }

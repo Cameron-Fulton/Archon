@@ -39,7 +39,7 @@ Note: The root `bun dev` uses `--filter` to fix hot reload path issues, but this
 
 Bun merges a `mock.module()` factory over the real module: an export the factory leaves out keeps its real implementation. When a mocked module gains an export, every factory that does not list it starts running real code (a database, the network, the filesystem) while its tests still pass, often until a 5-second timeout.
 
-`bun run check:mock-modules` (validate id `mock-modules`, run in CI) fails on every factory that leaves out a value export of the module it mocks, naming the file, line, specifier and missing names. Mock each missing export, or spread the real module to keep the rest real on purpose:
+`bun run check:mock-modules` (part of `bun run lint`, so it runs in CI) fails on every factory that leaves out a value export of the module it mocks, naming the file, line, specifier and missing names. Mock each missing export, or spread the real module to keep the rest real on purpose:
 
 ```ts
 mock.module('../db/workflows', async () => ({
@@ -58,7 +58,7 @@ What the check does not prove:
 - It checks only literal specifiers, and refuses a non-literal one.
 - It refuses a module TypeScript cannot read (no type declarations, or a path that does not resolve) unless the site is grandfathered.
 - A grandfathered factory can drop a key that another grandfathered site of the same module already omits.
-- It says nothing about a client a test never stubbed, or about I/O outside `mock.module()`. The adapters package preloads `no-network` (it traps only `globalThis.fetch`) and `no-archon-home-writes` guards for part of that; Bun reads `bunfig.toml` only from the working directory, so those guards apply only when the tests run from `packages/adapters`. Their headers list the limits.
+- It says nothing about a client a test never stubbed, or about I/O outside `mock.module()`. Two guards cover part of that. Every test run refuses requests to hosts other than loopback, in the test process and in each Bun child that inherits its environment (`packages/paths/src/network-guard.ts`); a child started with an environment of its own that leaves out `BUN_OPTIONS` and `ARCHON_TEST_NETWORK` is not guarded, and neither is a native program other than Codex. A file that needs the network calls `allowNetwork()` from `@archon/paths/test-utils`. The adapters package also preloads `no-archon-home-writes`, which applies only when its tests run from `packages/adapters`, because Bun reads `bunfig.toml` only from the working directory. Each guard's header lists its limits.
 - It runs in validate and CI, not inside `bun test`.
 
 ## `mock.module()` Pollution
@@ -68,8 +68,10 @@ Bun's `mock.module()` is process-global and irreversible — `mock.restore()` do
 - Never add `afterAll(() => mock.restore())` for `mock.module()` cleanup — it has no effect
 - Use `spyOn()` for internal modules that other test files import directly (e.g., `spyOn(git, 'checkout')`) — `spy.mockRestore()` DOES work for spies
 - Never `mock.module()` a module path that another test file also `mock.module()`s with a different implementation
-- When adding a new test file with `mock.module()` to `packages/core`, make its first line exactly `// @archon-test-isolated` so it runs in its own process. Core discovers its tests, and discovery fails on a file that calls `mock.module()` without the marker. A file that mocks through a helper needs the marker too; discovery cannot see that call
-- In the other packages, give the file its own entry in `testGroups` in the package's `package.json`, or its own `bun test` step for a package still using a `&&` chain
+- When adding a new test file with `mock.module()`, make its first line exactly `// @archon-test-isolated`. A package discovers the tests no `testGroups` selector names: a marked file runs in its own process, and discovery fails on a file that calls `mock.module()` without the marker. A file that mocks through a helper needs the marker too; discovery cannot see that call
+- `testGroups` in a package's `package.json` pin the files their selectors name into fixed processes, and the marker does not change that. A selector is a substring match, so a directory selector such as `src/` covers every new file under it. In those packages a new mocking test shares that group's process until the selector is narrowed to leave it out; a second entry naming the file does not help, because the directory group still runs it. A test no selector names needs no entry
+- A test file whose subject differs on Windows carries `// @archon-test-windows` among the consecutive `//` lines that start the file, before any blank line, block comment or import (below `// @archon-test-isolated` when both apply). CI runs only those files on Windows for a push to `dev`: `bun run test --windows` runs the same set locally. CONTRIBUTING.md says when a file joins the set
+- A test file marked `// @archon-test-scheduled`, placed the same way, is skipped by a run without arguments (`bun run test`, `check:changed`, pull request and `dev` push CI), which prints how many it skipped. CI's daily scheduled run on `dev` runs it, `bun run test --scheduled` runs the set locally, and naming the file runs it as usual. CONTRIBUTING.md says when a file joins the set
 - A package's `testConcurrency` in `package.json` runs that many `testGroups` at once, each still in its own process; leave it out to run groups one at a time
 - Full package runs start groups slowest first, by the times in `scripts/test-weights.json`. Requested runs start groups in resolver order. CI splits slow shards into parts with `ARCHON_TEST_PART=<index>/<count>`, using the same times; `ARCHON_TEST_PART=1/2 bun run test` in a package runs that part locally. A new group with no recorded time counts as one second, so refresh the file with `bun scripts/update-test-weights.ts <run-id>` when one part of a shard finishes well after its sibling
 
@@ -112,8 +114,7 @@ running the suite.
 Within a package, substring selectors expand to matching files and retain the package's
 isolation groups. Every selected group runs, even after another group fails; the command
 returns nonzero if any group fails. A full run without arguments still stops admitting
-groups after a failure. Discovery errors, including selected files outside explicit
-`testGroups`, stop the request before any group starts.
+groups after a failure. Discovery errors stop the request before any group starts.
 
 Test options are forwarded to each group. Name filters (`-t` or `--test-name-pattern`)
 are supported only when the request selects one isolation group, preserving Bun's native

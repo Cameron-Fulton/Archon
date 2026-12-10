@@ -5,35 +5,218 @@
 
 import { checkoutSharedEventDataSchema } from '@archon/workflows/schemas/workflow-event';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
-import {
-  WORKFLOW_EVENT_TYPES,
-  isDurableWorkflowEventType,
-  type WorkflowEventType,
-} from '@archon/workflows/store';
+import { isDurableWorkflowEventType, type WorkflowEventType } from '@archon/workflows/store';
 import { writeStdout } from '../utils/stdout';
 import { getLog, resolveRunIdArg } from './workflow-shared';
 
-export { workflowRunCommand } from './workflow-run-owned';
 export {
-  WorkflowListLookupError,
-  workflowGetCommand,
-  workflowListCommand,
-  workflowLogsCommand,
-  workflowRunsCommand,
-  workflowStatusCommand,
-  workflowTestCommand,
-  workflowWaitCommand,
-} from './workflow-query';
-export { workflowAttentionCommand, workflowAttentionLabelCommand } from './workflow-attention';
-export {
-  workflowAbandonCommand,
-  workflowAnswerCommand,
-  workflowApproveCommand,
-  workflowCancelCommand,
-  workflowRejectCommand,
-  workflowRespondCommand,
-  workflowResumeCommand,
-} from './workflow-control';
+  WORKFLOW_ANSWER_REF_USAGE,
+  WORKFLOW_CHANGE_USAGE,
+  WORKFLOW_END_USAGE,
+  WORKFLOW_ITEMS_USAGE,
+  WORKFLOW_LANDING_USAGE,
+  WORKFLOW_LINK_USAGE,
+  WORKFLOW_MERGED_USAGE,
+  WORKFLOW_NOTICE_USAGE,
+  WORKFLOW_PRIORITY_USAGE,
+  WORKFLOW_RESULT_USAGE,
+  WORKFLOW_RULE_USAGE,
+  WORKFLOW_TITLE_USAGE,
+} from './workflow-command-usage';
+
+// Each subcommand loads its own module on first call. A static re-export would make
+// every `archon workflow` invocation load every command's graph, workflow discovery
+// and the loader included; scripts/check-cli-import-boundary.ts holds that line.
+type RunOwnedModule = typeof import('./workflow-run-owned');
+type CleanupModule = typeof import('./workflow-cleanup');
+type GetModule = typeof import('./workflow-get');
+type QueryModule = typeof import('./workflow-query');
+type ItemRunsModule = typeof import('./workflow-item-runs');
+type AttentionModule = typeof import('./workflow-attention');
+type NoticeModule = typeof import('./workflow-notice');
+type RuleModule = typeof import('./workflow-rule');
+type EndModule = typeof import('./workflow-end');
+type ItemsModule = typeof import('./workflow-items');
+type ResultModule = typeof import('./workflow-result');
+type MergedModule = typeof import('./workflow-merged');
+type LandingModule = typeof import('./workflow-landing');
+type ChangeModule = typeof import('./workflow-change');
+type TitleModule = typeof import('./workflow-title');
+type PriorityModule = typeof import('./workflow-priority');
+type LinkModule = typeof import('./workflow-link');
+type AnswerRefModule = typeof import('./workflow-answer-ref');
+type ControlModule = typeof import('./workflow-control');
+
+export async function workflowRunCommand(
+  ...args: Parameters<RunOwnedModule['workflowRunCommand']>
+): ReturnType<RunOwnedModule['workflowRunCommand']> {
+  return (await import('./workflow-run-owned')).workflowRunCommand(...args);
+}
+export async function workflowCleanupCommand(
+  ...args: Parameters<CleanupModule['workflowCleanupCommand']>
+): ReturnType<CleanupModule['workflowCleanupCommand']> {
+  return (await import('./workflow-cleanup')).workflowCleanupCommand(...args);
+}
+export async function workflowOrphanCleanupCommand(
+  ...args: Parameters<CleanupModule['workflowOrphanCleanupCommand']>
+): ReturnType<CleanupModule['workflowOrphanCleanupCommand']> {
+  return (await import('./workflow-cleanup')).workflowOrphanCleanupCommand(...args);
+}
+export async function workflowRetentionCommand(
+  ...args: Parameters<CleanupModule['workflowRetentionCommand']>
+): ReturnType<CleanupModule['workflowRetentionCommand']> {
+  return (await import('./workflow-cleanup')).workflowRetentionCommand(...args);
+}
+export async function workflowGetCommand(
+  ...args: Parameters<GetModule['workflowGetCommand']>
+): ReturnType<GetModule['workflowGetCommand']> {
+  return (await import('./workflow-get')).workflowGetCommand(...args);
+}
+export async function workflowLogsCommand(
+  ...args: Parameters<QueryModule['workflowLogsCommand']>
+): ReturnType<QueryModule['workflowLogsCommand']> {
+  return (await import('./workflow-query')).workflowLogsCommand(...args);
+}
+export async function workflowRunsCommand(
+  ...args: Parameters<QueryModule['workflowRunsCommand']>
+): ReturnType<QueryModule['workflowRunsCommand']> {
+  return (await import('./workflow-query')).workflowRunsCommand(...args);
+}
+export async function workflowStatusCommand(
+  ...args: Parameters<QueryModule['workflowStatusCommand']>
+): ReturnType<QueryModule['workflowStatusCommand']> {
+  return (await import('./workflow-query')).workflowStatusCommand(...args);
+}
+export async function workflowWaitCommand(
+  ...args: Parameters<QueryModule['workflowWaitCommand']>
+): ReturnType<QueryModule['workflowWaitCommand']> {
+  return (await import('./workflow-query')).workflowWaitCommand(...args);
+}
+export async function workflowAbandonItemCommand(
+  ...args: Parameters<ItemRunsModule['workflowAbandonItemCommand']>
+): ReturnType<ItemRunsModule['workflowAbandonItemCommand']> {
+  return (await import('./workflow-item-runs')).workflowAbandonItemCommand(...args);
+}
+export async function workflowCancelItemCommand(
+  ...args: Parameters<ItemRunsModule['workflowCancelItemCommand']>
+): ReturnType<ItemRunsModule['workflowCancelItemCommand']> {
+  return (await import('./workflow-item-runs')).workflowCancelItemCommand(...args);
+}
+export async function workflowWaitItemCommand(
+  ...args: Parameters<ItemRunsModule['workflowWaitItemCommand']>
+): ReturnType<ItemRunsModule['workflowWaitItemCommand']> {
+  return (await import('./workflow-item-runs')).workflowWaitItemCommand(...args);
+}
+export async function workflowAttentionCommand(
+  ...args: Parameters<AttentionModule['workflowAttentionCommand']>
+): ReturnType<AttentionModule['workflowAttentionCommand']> {
+  return (await import('./workflow-attention')).workflowAttentionCommand(...args);
+}
+export async function workflowAttentionLabelCommand(
+  ...args: Parameters<AttentionModule['workflowAttentionLabelCommand']>
+): ReturnType<AttentionModule['workflowAttentionLabelCommand']> {
+  return (await import('./workflow-attention')).workflowAttentionLabelCommand(...args);
+}
+export async function workflowNoticeCommand(
+  ...args: Parameters<NoticeModule['workflowNoticeCommand']>
+): ReturnType<NoticeModule['workflowNoticeCommand']> {
+  return (await import('./workflow-notice')).workflowNoticeCommand(...args);
+}
+export async function workflowRuleCommand(
+  ...args: Parameters<RuleModule['workflowRuleCommand']>
+): ReturnType<RuleModule['workflowRuleCommand']> {
+  return (await import('./workflow-rule')).workflowRuleCommand(...args);
+}
+export async function workflowEndCommand(
+  ...args: Parameters<EndModule['workflowEndCommand']>
+): ReturnType<EndModule['workflowEndCommand']> {
+  return (await import('./workflow-end')).workflowEndCommand(...args);
+}
+export async function workflowItemsCommand(
+  ...args: Parameters<ItemsModule['workflowItemsCommand']>
+): ReturnType<ItemsModule['workflowItemsCommand']> {
+  return (await import('./workflow-items')).workflowItemsCommand(...args);
+}
+export async function workflowResultCommand(
+  ...args: Parameters<ResultModule['workflowResultCommand']>
+): ReturnType<ResultModule['workflowResultCommand']> {
+  return (await import('./workflow-result')).workflowResultCommand(...args);
+}
+export async function workflowMergedCommand(
+  ...args: Parameters<MergedModule['workflowMergedCommand']>
+): ReturnType<MergedModule['workflowMergedCommand']> {
+  return (await import('./workflow-merged')).workflowMergedCommand(...args);
+}
+export async function workflowLandingCommand(
+  ...args: Parameters<LandingModule['workflowLandingCommand']>
+): ReturnType<LandingModule['workflowLandingCommand']> {
+  return (await import('./workflow-landing')).workflowLandingCommand(...args);
+}
+export async function workflowChangeCommand(
+  ...args: Parameters<ChangeModule['workflowChangeCommand']>
+): ReturnType<ChangeModule['workflowChangeCommand']> {
+  return (await import('./workflow-change')).workflowChangeCommand(...args);
+}
+export async function workflowTitleCommand(
+  ...args: Parameters<TitleModule['workflowTitleCommand']>
+): ReturnType<TitleModule['workflowTitleCommand']> {
+  return (await import('./workflow-title')).workflowTitleCommand(...args);
+}
+export async function workflowPriorityCommand(
+  ...args: Parameters<PriorityModule['workflowPriorityCommand']>
+): ReturnType<PriorityModule['workflowPriorityCommand']> {
+  return (await import('./workflow-priority')).workflowPriorityCommand(...args);
+}
+export async function workflowLinkCommand(
+  ...args: Parameters<LinkModule['workflowLinkCommand']>
+): ReturnType<LinkModule['workflowLinkCommand']> {
+  return (await import('./workflow-link')).workflowLinkCommand(...args);
+}
+export async function workflowAnswerRefCommand(
+  ...args: Parameters<AnswerRefModule['workflowAnswerRefCommand']>
+): ReturnType<AnswerRefModule['workflowAnswerRefCommand']> {
+  return (await import('./workflow-answer-ref')).workflowAnswerRefCommand(...args);
+}
+export async function workflowAbandonCommand(
+  ...args: Parameters<ControlModule['workflowAbandonCommand']>
+): ReturnType<ControlModule['workflowAbandonCommand']> {
+  return (await import('./workflow-control')).workflowAbandonCommand(...args);
+}
+export async function workflowAnswerCommand(
+  ...args: Parameters<ControlModule['workflowAnswerCommand']>
+): ReturnType<ControlModule['workflowAnswerCommand']> {
+  return (await import('./workflow-control')).workflowAnswerCommand(...args);
+}
+export async function workflowApproveCommand(
+  ...args: Parameters<ControlModule['workflowApproveCommand']>
+): ReturnType<ControlModule['workflowApproveCommand']> {
+  return (await import('./workflow-control')).workflowApproveCommand(...args);
+}
+export async function workflowCancelCommand(
+  ...args: Parameters<ControlModule['workflowCancelCommand']>
+): ReturnType<ControlModule['workflowCancelCommand']> {
+  return (await import('./workflow-control')).workflowCancelCommand(...args);
+}
+export async function workflowPauseCommand(
+  ...args: Parameters<ControlModule['workflowPauseCommand']>
+): ReturnType<ControlModule['workflowPauseCommand']> {
+  return (await import('./workflow-control')).workflowPauseCommand(...args);
+}
+export async function workflowRejectCommand(
+  ...args: Parameters<ControlModule['workflowRejectCommand']>
+): ReturnType<ControlModule['workflowRejectCommand']> {
+  return (await import('./workflow-control')).workflowRejectCommand(...args);
+}
+export async function workflowRespondCommand(
+  ...args: Parameters<ControlModule['workflowRespondCommand']>
+): ReturnType<ControlModule['workflowRespondCommand']> {
+  return (await import('./workflow-control')).workflowRespondCommand(...args);
+}
+export async function workflowResumeCommand(
+  ...args: Parameters<ControlModule['workflowResumeCommand']>
+): ReturnType<ControlModule['workflowResumeCommand']> {
+  return (await import('./workflow-control')).workflowResumeCommand(...args);
+}
 
 /**
  * Reset persisted per-node provider sessions for a workflow.
@@ -82,36 +265,7 @@ export async function workflowResetSessionsCommand(
   }
 }
 
-/**
- * Delete terminal workflow runs older than the given number of days.
- */
-export async function workflowCleanupCommand(host: WorkflowHost, days: number): Promise<void> {
-  let deleted: number | undefined;
-  try {
-    const { count } = await host.deps.store.deleteOldWorkflowRuns(days);
-    deleted = count;
-    const { count: revisions } = await host.deps.store.pruneStateRevisions(days);
-    console.log(`Pruned ${revisions} state revision(s) older than ${days} days.`);
-    if (count === 0) {
-      console.log(`No workflow runs older than ${days} days to clean up.`);
-    } else {
-      console.log(`Deleted ${count} workflow run(s) older than ${days} days.`);
-    }
-  } catch (error) {
-    const err = error as Error;
-    getLog().error({ err, days, deleted }, 'cli.workflow_cleanup_failed');
-    if (deleted !== undefined)
-      throw new Error(
-        `Deleted ${deleted} workflow run(s) older than ${days} days, but failed to prune state revisions: ${err.message}`,
-        { cause: error }
-      );
-    throw new Error(`Failed to clean up workflow history: ${err.message}`, { cause: error });
-  }
-}
-
-export function isValidEventType(value: string): value is WorkflowEventType {
-  return (WORKFLOW_EVENT_TYPES as readonly string[]).includes(value);
-}
+export { isWorkflowEventType } from '@archon/workflows/store';
 
 /**
  * Emit a workflow event directly to the database.
@@ -124,7 +278,7 @@ export async function workflowEventEmitCommand(
   data?: Record<string, unknown>,
   cwd?: string
 ): Promise<void> {
-  const resolvedId = await resolveRunIdArg(host, runId, cwd, true);
+  const resolvedId = await resolveRunIdArg(host, runId, cwd, 'require-match');
   const store = host.deps.store;
   if (eventType === 'workflow.checkout_shared') {
     await store.persistWorkflowEvent({

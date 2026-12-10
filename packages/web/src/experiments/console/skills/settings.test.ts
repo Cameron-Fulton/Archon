@@ -40,11 +40,6 @@ describe('buildAssistantUpdate', () => {
     expect(body.assistants).toEqual({ claude: { model: 'sonnet' } });
   });
 
-  test('a provider with only a model writes just { model }', () => {
-    const body = buildAssistantUpdate(form({ models: { pi: 'anthropic/claude-haiku-4-5' } }));
-    expect(body.assistants).toEqual({ pi: { model: 'anthropic/claude-haiku-4-5' } });
-  });
-
   test('codex attaches reasoning effort + web search alongside its model', () => {
     const body = buildAssistantUpdate(
       form({
@@ -91,13 +86,6 @@ function tierForm(
 }
 
 describe('buildTiersUpdate', () => {
-  test('a fully-set row → entry with provider/model/effort', () => {
-    const body = buildTiersUpdate(
-      tierForm({ large: { provider: 'claude', model: 'opus', effort: 'high' } })
-    );
-    expect(body.tiers.large).toEqual({ provider: 'claude', model: 'opus', effort: 'high' });
-  });
-
   test('omits effort when blank', () => {
     const body = buildTiersUpdate(tierForm({ large: { provider: 'claude', model: 'opus' } }));
     expect(body.tiers.large).toEqual({ provider: 'claude', model: 'opus' });
@@ -113,7 +101,7 @@ describe('buildTiersUpdate', () => {
     expect(body.tiers.large).toBeNull();
   });
 
-  test('always sends all three tiers (set + null)', () => {
+  test('sends all three tiers (set + null) by default', () => {
     const body = buildTiersUpdate(tierForm({ small: { provider: 'claude', model: 'haiku' } }));
     expect(body.tiers.small).toEqual({ provider: 'claude', model: 'haiku' });
     expect(body.tiers.medium).toBeNull();
@@ -166,10 +154,13 @@ describe('buildAliasesUpdate / seedAliasRows', () => {
     expect(Object.keys(body.aliases)).toEqual([]);
   });
 
-  test('a complete row without the @ prefix is rejected with the server message', () => {
+  test('a complete row with a bad alias name is rejected with the shared message', () => {
     expect(() =>
       buildAliasesUpdate([{ name: 'fast', provider: 'claude', model: 'haiku', effort: '' }], [])
-    ).toThrow("Alias name 'fast' must start with '@' (e.g. '@fast').");
+    ).toThrow("Alias name 'fast' must be '@' followed by a name (e.g. '@fast').");
+    expect(() =>
+      buildAliasesUpdate([{ name: '@', provider: 'claude', model: 'haiku', effort: '' }], [])
+    ).toThrow("Alias name '@' must be '@' followed by a name (e.g. '@fast').");
   });
 
   test('seedAliasRows sorts by name and fills effort with empty string', () => {

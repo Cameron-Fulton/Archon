@@ -58,8 +58,7 @@ inputs:
       reads or writes the issue tracker, review threads, or loop-owned PR
       descriptions. Also enabled by ARCHON_WORK_ORDER_MODE=1.
 
-returns: result
-outcome_field: delivered
+returns: { node: result, outcome: delivered }
 
 nodes:
   # One pass is the pipeline and its attention block (see archon-attention). Each

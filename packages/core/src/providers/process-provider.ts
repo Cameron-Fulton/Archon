@@ -4,11 +4,21 @@ import { isDeepStrictEqual } from 'node:util';
 import { terminateTree, validateCommand } from '@archon/paths/plugin-process';
 import {
   collectCredentialValues,
+  MIN_SECRET_LENGTH,
   redactCredentialValues,
 } from '@archon/paths/credential-redaction';
 import { createLogger } from '@archon/paths';
 import {
+  isExecutableSelectorKey,
+  isLauncherOwnedKey,
+  isLoaderInjectionKey,
+  trustedHostEnv,
+  workOrderModeFailClosed,
+} from '@archon/paths/work-order-env';
+import {
   buildProviderSubprocessEnv,
+  providerCredentialInputSchema,
+  providerCredentialKeysSchema,
   providerFailureClassSchema,
   providerLifecycleEventSchema,
   providerLifecycleWaitedMsSchema,
@@ -28,6 +38,7 @@ import {
 
 export type ProcessProviderOrigin = 'source' | 'installed';
 
+/** How long a provider process may take to exit on its own before it is killed. */
 const EXIT_GRACE_MS = 10_000;
 
 export class ProviderPluginExitedError extends Error {
@@ -67,10 +78,31 @@ function protocolFailure(
   );
 }
 
+/**
+ * The request env a provider process is spawned with. In work-order mode a request (a
+ * workflow's or a repository's config env) may neither inject code into the provider's
+ * runtime (`isLoaderInjectionKey`, a deny-list: a request env also carries project config
+ * values a provider legitimately reads), shadow a launcher-owned value (the mode, the
+ * granted login, the relay), nor pick the executable or settings directory a provider runs
+ * with the login (`isExecutableSelectorKey`: the provider process reads `CLAUDE_BIN_PATH`
+ * from its own environment, which is this one): the host keeps those. An invalid mode value
+ * counts as on.
+ */
+function requestEnv(env: SendQueryOptions['env']): SendQueryOptions['env'] {
+  if (env === undefined || !workOrderModeFailClosed(trustedHostEnv())) return env;
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key]) =>
+        !isLoaderInjectionKey(key) && !isLauncherOwnedKey(key) && !isExecutableSelectorKey(key)
+    )
+  );
+}
+
 function startProcess(
   descriptor: ProviderPluginDescriptor,
   argv: readonly [string, ...string[]],
   origin: ProcessProviderOrigin,
+  exitGraceMs: number,
   options: Pick<SendQueryOptions, 'env' | 'execContext' | 'protectedEnvKeys'>,
   signal?: AbortSignal
 ): {
@@ -84,13 +116,16 @@ function startProcess(
   // One logger per process, not a module cache: a logger cached by an earlier caller
   // would outlive any test that replaces createLogger to observe these diagnostics.
   const log = createLogger('core.provider-process');
-  const env = buildProviderSubprocessEnv(options.execContext?.kind === 'container' ? {} : options);
+  const env = buildProviderSubprocessEnv(
+    options.execContext?.kind === 'container' ? {} : { ...options, env: requestEnv(options.env) }
+  );
+  // Redaction reads the request env as delivered, including any key the spawn withheld.
   const secrets = [
     ...collectCredentialValues(env, options.protectedEnvKeys),
     ...collectCredentialValues(
       options.env ?? {},
       options.protectedEnvKeys,
-      Object.values(options.env ?? {}).filter(value => value.length >= 8)
+      Object.values(options.env ?? {}).filter(value => value.length >= MIN_SECRET_LENGTH)
     ),
   ];
   secrets.push(...secrets.map(value => JSON.stringify(value).slice(1, -1)));
@@ -164,7 +199,7 @@ function startProcess(
   let disposing: Promise<void> | undefined;
   const abort = (): void => {
     if (disposing) forceStop();
-    else cancelTimer ??= setTimeout(forceStop, EXIT_GRACE_MS);
+    else cancelTimer ??= setTimeout(forceStop, exitGraceMs);
   };
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
@@ -172,7 +207,7 @@ function startProcess(
     disposing ??= (async (): Promise<void> => {
       if (graceful && !signal?.aborted) {
         child.stdin.end();
-        const timer = setTimeout(forceStop, EXIT_GRACE_MS);
+        const timer = setTimeout(forceStop, exitGraceMs);
         try {
           await closed;
         } finally {
@@ -180,6 +215,9 @@ function startProcess(
         }
       } else await kill();
       // A POSIX group can outlive its plugin leader, including after a successful call.
+      // Once the leader is reaped its PID, and so the group id, may belong to an unrelated
+      // process; this stop is kept because every provider turn's leftovers depend on it.
+      // Issue 7039 replaces it with a holder that keeps the group id ours.
       if (process.platform !== 'win32' || signal?.aborted) await kill();
       await killing;
       await closed;
@@ -205,20 +243,34 @@ function startProcess(
         {
           onLog(record): void {
             // Plugin text and arbitrary JSON can encode message excerpts or credentials.
-            // Only the severity, a failure class and a lifecycle event from the contract's
-            // closed enums, and a lifecycle event's numeric `waitedMs`, cross this boundary.
-            // An open plugin-chosen token would let a credential-shaped word through, so no
-            // other plugin field is forwarded. A record with neither enum value would reach
-            // the log as severity alone, which no operator can act on, so it is dropped.
+            // Only the severity, a failure class, lifecycle event and credential input from
+            // the contract's closed enums, a lifecycle event's numeric `waitedMs`, and a
+            // credential input's key names from the contract's closed list, cross this
+            // boundary. An open plugin-chosen token would let a credential-shaped word
+            // through, so no other plugin field is forwarded. A record with no enum value
+            // would reach the log as severity alone, which no operator can act on, so it is
+            // dropped.
             const failureClass = providerFailureClassSchema.safeParse(record.bindings.failureClass);
             const lifecycle = providerLifecycleEventSchema.safeParse(record.bindings.lifecycle);
-            if (!failureClass.success && !lifecycle.success) return;
+            const credentialInput = providerCredentialInputSchema.safeParse(
+              record.bindings.credentialInput
+            );
+            if (!failureClass.success && !lifecycle.success && !credentialInput.success) return;
             const waitedMs = providerLifecycleWaitedMsSchema.safeParse(record.bindings.waitedMs);
+            const credentialKeys = providerCredentialKeysSchema.safeParse(
+              record.bindings.credentialKeys
+            );
             providerLog[record.level](
               {
                 ...(failureClass.success ? { failureClass: failureClass.data } : {}),
                 ...(lifecycle.success ? { lifecycle: lifecycle.data } : {}),
                 ...(lifecycle.success && waitedMs.success ? { waitedMs: waitedMs.data } : {}),
+                ...(credentialInput.success
+                  ? {
+                      credentialInput: credentialInput.data,
+                      credentialKeys: credentialKeys.success ? credentialKeys.data : [],
+                    }
+                  : {}),
               },
               'provider.plugin.log'
             );
@@ -277,7 +329,9 @@ export class ProcessAgentProvider implements IAgentProvider {
   constructor(
     private readonly descriptor: ProviderPluginDescriptor,
     private readonly argv: readonly [string, ...string[]],
-    private readonly origin: ProcessProviderOrigin
+    private readonly origin: ProcessProviderOrigin,
+    /** Tests shorten this to observe a forced stop without waiting out the real grace. */
+    private readonly exitGraceMs = EXIT_GRACE_MS
   ) {}
 
   getType(): string {
@@ -298,13 +352,15 @@ export class ProcessAgentProvider implements IAgentProvider {
       this.descriptor,
       this.argv,
       this.origin,
+      this.exitGraceMs,
       options,
       options.abortSignal
     );
     let settled = false;
     try {
       const connection = await process.connect();
-      for await (const chunk of connection.sendQuery(prompt, cwd, resumeSessionId, options)) {
+      const forwarded = { ...options, env: requestEnv(options.env) };
+      for await (const chunk of connection.sendQuery(prompt, cwd, resumeSessionId, forwarded)) {
         if (options.abortSignal?.aborted) return;
         if (chunk.type === 'settled') {
           settled = true;
@@ -327,11 +383,15 @@ export class ProcessAgentProvider implements IAgentProvider {
       this.descriptor,
       this.argv,
       this.origin,
+      this.exitGraceMs,
       { env: request.env, execContext: request.execContext },
       request.signal
     );
     try {
-      return await (await process.connect()).checkCredential(request);
+      return await (await process.connect()).checkCredential({
+        ...request,
+        env: requestEnv(request.env) ?? {},
+      });
     } catch (error) {
       request.signal.throwIfAborted();
       throw await process.failure(error);
@@ -343,7 +403,14 @@ export class ProcessAgentProvider implements IAgentProvider {
   async diagnose(
     request: Parameters<NonNullable<IAgentProvider['diagnose']>>[0]
   ): ReturnType<NonNullable<IAgentProvider['diagnose']>> {
-    const process = startProcess(this.descriptor, this.argv, this.origin, {}, request.signal);
+    const process = startProcess(
+      this.descriptor,
+      this.argv,
+      this.origin,
+      this.exitGraceMs,
+      {},
+      request.signal
+    );
     try {
       return await (await process.connect()).diagnose(request);
     } catch (error) {
@@ -357,7 +424,14 @@ export class ProcessAgentProvider implements IAgentProvider {
   async listModels(
     request: Parameters<NonNullable<IAgentProvider['listModels']>>[0]
   ): ReturnType<NonNullable<IAgentProvider['listModels']>> {
-    const process = startProcess(this.descriptor, this.argv, this.origin, {}, request.signal);
+    const process = startProcess(
+      this.descriptor,
+      this.argv,
+      this.origin,
+      this.exitGraceMs,
+      {},
+      request.signal
+    );
     try {
       return await (await process.connect()).listModels(request);
     } catch (error) {
@@ -370,7 +444,7 @@ export class ProcessAgentProvider implements IAgentProvider {
   async resolveCredentialModel(
     request: Parameters<NonNullable<IAgentProvider['resolveCredentialModel']>>[0]
   ): Promise<string | undefined> {
-    const process = startProcess(this.descriptor, this.argv, this.origin, {});
+    const process = startProcess(this.descriptor, this.argv, this.origin, this.exitGraceMs, {});
     try {
       return await (await process.connect()).resolveCredentialModel(request);
     } catch (error) {

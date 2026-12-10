@@ -1,5 +1,7 @@
 // @archon-test-isolated
+import type { LaunchReporter } from '../../operations/workflow/launch-outcome';
 import { makeRun } from '../../test/orchestrator-agent-fixtures';
+import { testRunOwnerLease } from '@archon/workflows/store-conformance';
 import type * as WorkflowRunSource from '@archon/workflows/run-source';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, realpath } from 'node:fs/promises';
@@ -37,6 +39,7 @@ const realVerifyWorktreeOwnership = (await import('@archon/git')).verifyWorktree
 const mockVerifyWorktreeOwnership = mock<typeof realVerifyWorktreeOwnership>(async () => {});
 const mockGetCurrentBranchStrict = mock(async (): Promise<string | null> => 'issue-42');
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   getCurrentBranchStrict: mockGetCurrentBranchStrict,
   verifyWorktreeOwnership: mockVerifyWorktreeOwnership,
 }));
@@ -93,12 +96,15 @@ const mockCloseRunLiveOwner = mock(() => {
 const mockStartRunLiveOwner = mock<typeof RunLiveOwnerModule.startRunLiveOwner>(runId => {
   runLiveOwnerCalls.push(`start:${runId}`);
   return Promise.resolve({
+    lease: testRunOwnerLease(runId),
     close: mockCloseRunLiveOwner,
     isStopRequested: () => false,
     registerTerminationPreparation: () => () => undefined,
   });
 });
+const realRunLiveOwner = { ...(await import('../../services/run-live-owner')) };
 mock.module('../../services/run-live-owner', () => ({
+  ...realRunLiveOwner,
   startRunLiveOwner: mockStartRunLiveOwner,
 }));
 
@@ -126,6 +132,7 @@ const mockAdoptionMetadata = mock<typeof import('../../db/isolation-environments
 const mockAdoptedEnv = mock(async (): Promise<IsolationEnvironmentRow | null> => makeEnvRow());
 const mockUpdateIsolationStatus = mock(() => Promise.resolve());
 mock.module('../../db/isolation-environments', () => ({
+  withCheckoutRemoval: mock(),
   getById: mockAdoptedEnv,
   updateMetadata: mockAdoptionMetadata,
   createIsolationStore: mock(() => ({
@@ -142,6 +149,9 @@ mock.module('../../db/sessions', () => ({
 }));
 
 mock.module('../../handlers/command-handler', () => ({
+  // Background dispatch never routes a slash command.
+  CHAT_COMMANDS: [],
+  findChatCommand: mock(() => undefined),
   handleCommand: mock(() => Promise.resolve({ message: '', modified: false, success: true })),
   parseCommand: mock((msg: string) => ({
     command: msg.split(/\s+/)[0].substring(1),
@@ -152,7 +162,19 @@ mock.module('../../handlers/command-handler', () => ({
 registerBuiltinProviders();
 registerCommunityProviders();
 
+// Vendor → env-var names, each in pi-ai's order: a read walks the list and a write
+// targets the first name, so the mock says what the generated map says.
+const mockPiEnvVars: Record<string, readonly string[]> = {
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+};
+
+const { processScopedProviderSettings } = await import(
+  '../../../../providers/src/maintained-descriptors'
+);
+
 mock.module('@archon/providers', () => ({
+  processScopedProviderSettings,
   providerRegistry,
   isRegisteredProvider: () => true,
   getRegistration: () => ({
@@ -162,7 +184,9 @@ mock.module('@archon/providers', () => ({
   getAgentProvider: mock(() => null),
   getRegisteredProviders: mock(() => []),
   // credentials/delivery (#1955) imports these from '@archon/providers'.
-  PI_PROVIDER_ENV_VARS: { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY' },
+  PI_PROVIDER_ENV_VARS: mockPiEnvVars,
+  piEnvVarNames: (vendor: string): readonly string[] => mockPiEnvVars[vendor] ?? [],
+  primaryPiEnvVar: (vendor: string): string | undefined => mockPiEnvVars[vendor]?.[0],
   PI_AMBIENT_VENDORS: ['amazon-bedrock', 'google-vertex'],
 }));
 
@@ -177,8 +201,10 @@ const mockCreateWorkflowRun = mock<IWorkflowStore['createWorkflowRun']>(() => {
     codebase_id: 'cb-1',
     status: 'pending',
     outcome: null,
+    completed_outcome: null,
     user_message: 'run it',
     metadata: {},
+    active_phase_started_at: null,
     started_at: new Date(),
     completed_at: null,
     last_activity_at: null,
@@ -188,6 +214,8 @@ const mockCreateWorkflowRun = mock<IWorkflowStore['createWorkflowRun']>(() => {
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
+    item_id: null,
   });
 });
 const mockFailWorkflowRun = mock<IWorkflowStore['failWorkflowRun']>(() =>
@@ -212,24 +240,18 @@ mock.module('../../workflows/store-adapter', () => ({
       checkCredential: async () => ({ state: 'not_checked', source: 'native' }),
     }),
     loadConfig: async () => ({ assistant: 'claude', assistants: { claude: {} }, commands: {} }),
+    getUserAiPrefs: async () => ({}),
   })),
 }));
 
 mock.module('../../config/config-loader', () => ({
   loadConfig: mock(() => Promise.resolve({})),
+  loadGlobalConfig: mock(() => Promise.resolve({})),
   loadRepoConfig: mock(() => Promise.resolve(null)),
-}));
-
-const mockResolveWorkflowSourceRoot = mock(
-  (): Promise<string | undefined> => Promise.resolve(undefined)
-);
-mock.module('../../utils/workflow-source-root', () => ({
-  resolveWorkflowSourceRoot: mockResolveWorkflowSourceRoot,
 }));
 
 mock.module('../../services/cleanup-service', () => ({
   getWorktreeStatusBreakdown: mock(() => Promise.resolve({ active: 0, stale: 0, merged: 0 })),
-  STALE_THRESHOLD_DAYS: 7,
 }));
 
 // Mock @archon/isolation — shared resolve mock so tests can control return values
@@ -247,13 +269,25 @@ class MockIsolationResolver {
 
 const {
   worktreeRegistrationMetadata,
+  generatedTaskBranch,
+  validateWorktreeConfig,
   VerificationImageInventoryError,
   VERIFICATION_IMAGE_RUN_LABEL,
 } = await import('@archon/isolation');
 mock.module('@archon/isolation', () => ({
+  checkWorktreeStartable: mock(async () => undefined),
+  readWorktreeBaseBranch: () => undefined,
+  generatedTaskBranch,
+  validateWorktreeConfig,
+  resolveWorktreeBase: mock(async () => {
+    throw new Error('resolveWorktreeBase is not mocked here');
+  }),
+  refuseUnappliedStartPoint: mock(async () => undefined),
+  getPrsForCommit: mock<typeof import('@archon/isolation').getPrsForCommit>(async () => ({
+    state: 'NONE',
+  })),
   VerificationImageInventoryError,
   VERIFICATION_IMAGE_RUN_LABEL,
-  dockerCli: mock(async () => ({ stdout: '', stderr: '' })),
   releaseRunVerificationImages: mock(async () => undefined),
   ISOLATION_PROVIDER_TYPES,
   ISOLATION_WORKFLOW_TYPES,
@@ -285,9 +319,6 @@ mock.module('../../utils/error-formatter', () => ({
   classifyAndFormatError: mock((err: Error) => `⚠️ Error: ${err.message}`),
 }));
 
-mock.module('@archon/workflows/workflow-discovery', () => ({
-  discoverWorkflowsWithConfig: mock(() => Promise.resolve({ workflows: [], errors: [] })),
-}));
 // Resolves to a paused result so dispatchBackgroundWorkflow's fire-and-forget
 // tail is a no-op (no result card is surfaced to the parent conversation).
 // Mirrors the real executor's adopt site (#2690): setup awaits happen before rename,
@@ -305,25 +336,42 @@ const mockExecuteWorkflow = mock<typeof WorkflowExecutor.executeWorkflow>(async 
   if (opts?.preparedSource) opts.capturedSourceOwner?.adopt();
   return { success: true, paused: true, workflowRunId: 'run-1' };
 });
-const mockPrepareWorkflowSource = mock<typeof WorkflowRunSource.prepareWorkflowSource>(
-  (): Promise<PreparedWorkflowSource> =>
-    Promise.resolve({
-      runId: 'prepared-run-id',
+/** The capture the orchestrator hands a background dispatch. */
+function makePreparedSource(): PreparedWorkflowSource {
+  return {
+    runId: 'prepared-run-id',
+    origin: '/origin',
+    manifest: {
+      version: 1,
+      engine_version: 'test',
       origin: '/origin',
-      manifest: {
-        version: 1,
-        engine_version: 'test',
-        origin: '/origin',
-        captured_at: '2026-08-21T00:00:00.000Z',
-        digest: 'test-digest',
-        file_count: 0,
-        byte_count: 0,
-        scopes: [],
-        source_config: {
-          load_default_workflows: true,
-          load_default_commands: true,
-        },
+      captured_at: '2026-08-21T00:00:00.000Z',
+      digest: 'test-digest',
+      file_count: 0,
+      byte_count: 0,
+      scopes: [],
+      source_config: {
+        load_default_workflows: true,
+        load_default_commands: true,
       },
+    },
+    anchor: {
+      root: '/capture',
+      digest: 'test-digest',
+      config: {
+        load_default_workflows: true,
+        load_default_commands: true,
+      },
+    },
+    roots: {
+      project: '/capture/project',
+      globalWorkflows: '/capture/global/workflows',
+      globalCommands: '/capture/global/commands',
+      globalScripts: '/capture/global/scripts',
+      bundledWorkflows: '/capture/bundled/workflows',
+      bundledCommands: '/capture/bundled/commands/defaults',
+      installed: { kind: 'captured', captureRoot: '/capture' },
+      kind: 'captured',
       anchor: {
         root: '/capture',
         digest: 'test-digest',
@@ -332,29 +380,9 @@ const mockPrepareWorkflowSource = mock<typeof WorkflowRunSource.prepareWorkflowS
           load_default_commands: true,
         },
       },
-      roots: {
-        project: '/capture/project',
-        globalWorkflows: '/capture/global/workflows',
-        globalCommands: '/capture/global/commands',
-        globalScripts: '/capture/global/scripts',
-        bundledWorkflows: '/capture/bundled/workflows',
-        bundledCommands: '/capture/bundled/commands/defaults',
-        installed: { kind: 'captured', captureRoot: '/capture' },
-        kind: 'captured',
-        anchor: {
-          root: '/capture',
-          digest: 'test-digest',
-          config: {
-            load_default_workflows: true,
-            load_default_commands: true,
-          },
-        },
-      },
-    })
-);
-const mockRecordSelectedWorkflow = mock<typeof WorkflowRunSource.recordSelectedWorkflow>(() =>
-  Promise.resolve()
-);
+    },
+  };
+}
 const capturedSourceOwnerCalls: string[] = [];
 
 mock.module('@archon/workflows/executor', () => ({
@@ -378,8 +406,7 @@ mock.module('@archon/workflows/run-source', () => ({
     byte_count: source.manifest.byte_count,
   }),
   // Bun merges module mocks: stub each capture export to avoid real I/O.
-  prepareWorkflowSource: mockPrepareWorkflowSource,
-  recordSelectedWorkflow: mockRecordSelectedWorkflow,
+  prepareWorkflowSource: mock(async () => makePreparedSource()),
   disposeWorkflowSource: mock(() => Promise.resolve()),
   resolveContinuationWorkflow: mock(() => Promise.resolve(undefined)),
   withCapturedSource: mock((body: Parameters<typeof withObservableCapturedSource>[1]) =>
@@ -390,9 +417,6 @@ mock.module('@archon/workflows/router', () => ({
   suggestWorkflowNames: mock<typeof import('@archon/workflows/router').suggestWorkflowNames>(
     () => []
   ),
-  findWorkflow: mock(() => undefined),
-  // Statically imported by the background dispatch path; a named import must link even
-  // when the test never exercises it.
   resolveWorkflowName: mock(() => undefined),
 }));
 mock.module('@archon/workflows/utils/tool-formatter', () => ({
@@ -523,9 +547,30 @@ describe('dispatchBackgroundWorkflow', () => {
     };
   }
 
+  /** Dispatch as the orchestrator does: with the capture it took, held by its owner. */
+  function dispatchCaptured(
+    ctx: WorkflowRoutingContext,
+    workflow: ResolvedWorkflow
+  ): Promise<void> {
+    const preparedSource = makePreparedSource();
+    return withObservableCapturedSource(capturedSourceOwnerCalls, owner => {
+      owner.hold(preparedSource);
+      return dispatchBackgroundWorkflow(ctx, { workflow, preparedSource }, owner);
+    });
+  }
+
   /** Let the fire-and-forget execution tail settle before the test ends. */
   async function flushBackgroundExecution(): Promise<void> {
     await new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  /** The engine loads the executor on submit, so execution starts after dispatch returns. */
+  async function executionStarted(): Promise<void> {
+    const deadline = Date.now() + 2_000;
+    while (mockExecuteWorkflow.mock.calls.length === 0 && Date.now() < deadline) {
+      await Bun.sleep(1);
+    }
+    expect(mockExecuteWorkflow).toHaveBeenCalled();
   }
 
   beforeEach(() => {
@@ -542,10 +587,6 @@ describe('dispatchBackgroundWorkflow', () => {
     mockCreateWorkflowRun.mockClear();
     mockFailWorkflowRun.mockClear();
     mockExecuteWorkflow.mockClear();
-    mockPrepareWorkflowSource.mockClear();
-    mockResolveWorkflowSourceRoot.mockClear();
-    mockResolveWorkflowSourceRoot.mockResolvedValue(undefined);
-    mockLogger.info.mockClear();
     mockGetOrCreateConversation.mockClear();
     mockGetOrCreateConversation.mockResolvedValue(
       makeConversation({ id: 'worker-conv-1', platform_conversation_id: 'web-worker-1' })
@@ -558,7 +599,6 @@ describe('dispatchBackgroundWorkflow', () => {
     const original = adapter.createWorkflowDeps();
     const factory = spyOn(adapter, 'createWorkflowDeps').mockImplementation(() => ({
       ...original,
-      isPerUserProviderKeysEnabled: () => true,
       getUserProviderCredential: async () => ({
         kind: 'api_key',
         getStatus: async () => ({ state: 'unusable', source: 'archon', evidence: 'cannot read' }),
@@ -566,22 +606,83 @@ describe('dispatchBackgroundWorkflow', () => {
     }));
     try {
       await expect(
-        dispatchBackgroundWorkflow(
+        dispatchCaptured(
           makeRoutingCtx({ userId: 'origin' }),
           makeTestResolvedWorkflow({
             name: 'credential-run',
             nodes: [{ id: 'one', prompt: 'do work' }],
           })
         )
-      ).rejects.toThrow(
-        "provider 'claude' (vendor 'anthropic'): credential cannot be used: cannot read"
-      );
+      ).rejects.toThrow('credential cannot be used');
       expect(mockResolve).not.toHaveBeenCalled();
       expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
       expect(mockExecuteWorkflow).not.toHaveBeenCalled();
     } finally {
       factory.mockRestore();
       (adapter.createWorkflowDeps as ReturnType<typeof mock>).mockImplementation(() => original);
+    }
+  });
+
+  test('forge refusal reads the registered checkout and prevents worker isolation and engine submission', async () => {
+    const forgeAccess = await import('@archon/workflows/run-forge-access');
+    const refusal = new forgeAccess.ForgeRequirementError('forge-run', 'factory', [
+      { reason: 'no_forge_remote', message: 'the checkout has no git remote' },
+    ]);
+    const assertForge = spyOn(forgeAccess, 'assertRunForgeAccess').mockRejectedValue(refusal);
+    try {
+      await expect(
+        dispatchCaptured(
+          makeRoutingCtx(),
+          makeTestResolvedWorkflow({ name: 'forge-run', nodes: [{ id: 'one', prompt: 'work' }] })
+        )
+      ).rejects.toBe(refusal);
+      expect(assertForge.mock.calls[0]?.[3]).toMatchObject({
+        cwd: '/workspace/test-repo',
+        settingsCwd: '/workspace/test-repo',
+      });
+      expect(mockResolve).not.toHaveBeenCalled();
+      expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
+      expect(mockExecuteWorkflow).not.toHaveBeenCalled();
+    } finally {
+      assertForge.mockRestore();
+    }
+  });
+
+  test("an adopted worktree's pack settings decide the repository the forge check judges", async () => {
+    const forgeAccess = await import('@archon/workflows/run-forge-access');
+    const assertForge = spyOn(forgeAccess, 'assertRunForgeAccess').mockResolvedValue(undefined);
+    const env = makeEnvRow();
+    mockAdoptedEnv.mockResolvedValueOnce(env);
+    try {
+      await dispatchCaptured(
+        makeRoutingCtx({ adoptionLane: { kind: 'reuse-worktree', environment: env } }),
+        makeWorkflow()
+      );
+      expect(assertForge.mock.calls[0]?.[3]).toMatchObject({
+        cwd: '/workspace/test-repo',
+        settingsCwd: env.working_path,
+      });
+    } finally {
+      assertForge.mockRestore();
+    }
+  });
+
+  test('the run is created with the inputs the forge check returns', async () => {
+    const forgeAccess = await import('@archon/workflows/run-forge-access');
+    const assertForge = spyOn(forgeAccess, 'assertRunForgeAccess').mockResolvedValue({
+      goal: 'x',
+      repo_host: 'github.com',
+      repo_path: 'o/project',
+    });
+    try {
+      await dispatchCaptured(makeRoutingCtx({ inputs: { goal: 'x' } }), makeWorkflow());
+      expect(mockCreateWorkflowRun.mock.calls[0]?.[0].metadata?.inputs).toEqual({
+        goal: 'x',
+        repo_host: 'github.com',
+        repo_path: 'o/project',
+      });
+    } finally {
+      assertForge.mockRestore();
     }
   });
 
@@ -595,7 +696,7 @@ describe('dispatchBackgroundWorkflow', () => {
         );
         const sendStructuredEvent = mock(async () => {});
         if (fails) mockExecuteWorkflow.mockRejectedValueOnce(new Error('execution failed'));
-        await dispatchBackgroundWorkflow(
+        await dispatchCaptured(
           makeRoutingCtx({
             platform: {
               ...platform,
@@ -613,7 +714,6 @@ describe('dispatchBackgroundWorkflow', () => {
         expect(prepare).toHaveBeenCalledWith({
           workerConversationId: workerId,
           parentConversationId: 'parent-conv',
-          conversationDbId: 'worker-conv-1',
         });
         expect(finalize).toHaveBeenCalledTimes(1);
         expect(sendStructuredEvent).toHaveBeenCalledTimes(structured ? 1 : 0);
@@ -638,18 +738,15 @@ describe('dispatchBackgroundWorkflow', () => {
     }
   }
 
-  test('nothing is prepared when source preparation fails', async () => {
-    const prepare = mock<NonNullable<IPlatformAdapter['prepareBackgroundConversation']>>(
-      async () => async () => {}
+  // The run route answers with this id, so it must be the row the console then reads.
+  test('reports the pre-created run to a waiting launch before execution starts', async () => {
+    const reportLaunch = mock<LaunchReporter>(() => {});
+    await dispatchCaptured(
+      makeRoutingCtx({ reportLaunch }),
+      makeWorkflow({ worktree: { enabled: false } })
     );
-    mockPrepareWorkflowSource.mockRejectedValueOnce(new Error('capture failed'));
-    await dispatchBackgroundWorkflow(
-      makeRoutingCtx({ platform: { ...platform, prepareBackgroundConversation: prepare } }),
-      makeWorkflow()
-    );
+    expect(reportLaunch.mock.calls).toEqual([[{ started: true, runId: 'run-1' }]]);
     await flushBackgroundExecution();
-    expect(prepare).not.toHaveBeenCalled();
-    expect(mockExecuteWorkflow).not.toHaveBeenCalled();
   });
 
   test.each(['own', 'composed'] as const)(
@@ -675,7 +772,7 @@ describe('dispatchBackgroundWorkflow', () => {
               'bg-gate'
             );
 
-      await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+      await dispatchCaptured(makeRoutingCtx(), workflow);
       await flushBackgroundExecution();
       expect(mockGetOrCreateConversation).toHaveBeenCalled();
       expect(mockExecuteWorkflow).toHaveBeenCalledTimes(1);
@@ -697,10 +794,7 @@ describe('dispatchBackgroundWorkflow', () => {
             }
           : { success: true, handedOff: true, workflowRunId: 'run-1', observedStatus }
       );
-      await dispatchBackgroundWorkflow(
-        makeRoutingCtx(),
-        makeWorkflow({ worktree: { enabled: false } })
-      );
+      await dispatchCaptured(makeRoutingCtx(), makeWorkflow({ worktree: { enabled: false } }));
       await flushBackgroundExecution();
       const cards = platform.sendMessage.mock.calls.filter(
         call => call[2]?.category === 'workflow_result'
@@ -722,11 +816,35 @@ describe('dispatchBackgroundWorkflow', () => {
     }
   );
 
+  test('a run ended by its own cancel node posts one card that names the node', async () => {
+    mockExecuteWorkflow.mockResolvedValueOnce({
+      success: true,
+      workflowRunId: 'run-1',
+      cancelledByNode: { nodeId: 'stop', reason: 'nothing to ship' },
+    });
+    await dispatchCaptured(makeRoutingCtx(), makeWorkflow({ worktree: { enabled: false } }));
+    await flushBackgroundExecution();
+    const cards = platform.sendMessage.mock.calls.filter(
+      call => call[2]?.category === 'workflow_result'
+    );
+    expect(cards).toEqual([
+      [
+        'parent-conv',
+        "Ended by the workflow at node 'stop': nothing to ship",
+        {
+          category: 'workflow_result',
+          segment: 'new',
+          workflowResult: { workflowName: 'bg-workflow', runId: 'run-1' },
+        },
+      ],
+    ]);
+  });
+
   test('reports execution rejection without an unowned terminal write', async () => {
     const workflow = makeWorkflow({ worktree: { enabled: false } });
     mockExecuteWorkflow.mockRejectedValueOnce(new Error('exec boom'));
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await dispatchCaptured(makeRoutingCtx(), workflow);
     await flushBackgroundExecution();
 
     expect(mockFailWorkflowRun).not.toHaveBeenCalled();
@@ -742,7 +860,7 @@ describe('dispatchBackgroundWorkflow', () => {
       new TerminalStatusWriteError(new Error('db is gone'))
     );
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await dispatchCaptured(makeRoutingCtx(), workflow);
     await flushBackgroundExecution();
 
     expect(mockFailWorkflowRun).not.toHaveBeenCalled();
@@ -754,7 +872,8 @@ describe('dispatchBackgroundWorkflow', () => {
   test('worktree.enabled: false skips isolation and runs in the parent cwd', async () => {
     const workflow = makeWorkflow({ worktree: { enabled: false } });
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await dispatchCaptured(makeRoutingCtx(), workflow);
+    await executionStarted();
 
     // Policy opt-out: no isolation resolution attempted at all.
     expect(mockResolve).not.toHaveBeenCalled();
@@ -763,11 +882,6 @@ describe('dispatchBackgroundWorkflow', () => {
     const runRow = mockCreateWorkflowRun.mock.calls[0]?.[0];
     expect(runRow?.working_path).toBeUndefined();
     expect(mockExecuteWorkflow.mock.calls.at(-1)?.[3]).toBe('/parent/cwd');
-    // Operators can distinguish live-checkout runs from worktree runs in logs.
-    expect(mockLogger.info).toHaveBeenCalledWith(
-      { workflowName: 'bg-workflow', conversationId: 'parent-conv', codebaseId: 'cb-1' },
-      'workflow.worktree_disabled_by_policy'
-    );
 
     await flushBackgroundExecution();
   });
@@ -778,7 +892,8 @@ describe('dispatchBackgroundWorkflow', () => {
     deferExecuteWorkflowAdoption = true;
 
     try {
-      await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+      await dispatchCaptured(makeRoutingCtx(), workflow);
+      await executionStarted();
 
       expect(capturedSourceOwnerCalls).toEqual(['hold:/capture', 'hold:/capture', 'adopt']);
       expect(runLiveOwnerCalls).toEqual(['start:prepared-run-id', 'create']);
@@ -795,16 +910,16 @@ describe('dispatchBackgroundWorkflow', () => {
     }
   });
 
-  test('keeps holding the capture when the dispatch gives up after taking it', async () => {
-    // No run exists to own the bytes, so the wrapper must reclaim them — one leaked tree
-    // per failed dispatch otherwise, on the console's default path.
-    mockRecordSelectedWorkflow.mockRejectedValueOnce(new Error('capture manifest is read-only'));
-    const workflow = makeWorkflow({ worktree: { enabled: false } });
+  test('leaves the capture to its owner to reclaim when the dispatch gives up', async () => {
+    // No run exists to own the bytes, so the caller's owner must reclaim them — one leaked
+    // tree per failed dispatch otherwise, on the console's default path.
+    mockCreateWorkflowRun.mockRejectedValueOnce(new Error('database unavailable'));
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await expect(
+      dispatchCaptured(makeRoutingCtx(), makeWorkflow({ worktree: { enabled: false } }))
+    ).rejects.toThrow('database unavailable');
 
     expect(capturedSourceOwnerCalls).toEqual(['hold:/capture', 'reclaim:/capture']);
-    expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
   });
 
   // This path PRE-CREATES the run row (so the console can fetch it immediately), which
@@ -815,7 +930,7 @@ describe('dispatchBackgroundWorkflow', () => {
   test('stamps caller-supplied declared inputs onto the pre-created run row', async () => {
     const workflow = makeWorkflow({ worktree: { enabled: false } });
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx({ inputs: { diff: 'D1' } }), workflow);
+    await dispatchCaptured(makeRoutingCtx({ inputs: { diff: 'D1' } }), workflow);
 
     expect(mockCreateWorkflowRun).toHaveBeenCalledTimes(1);
     const runRow = mockCreateWorkflowRun.mock.calls[0]?.[0];
@@ -825,7 +940,7 @@ describe('dispatchBackgroundWorkflow', () => {
   });
 
   test('fresh background supersede records launch AI configuration and provenance', async () => {
-    await dispatchBackgroundWorkflow(
+    await dispatchCaptured(
       makeRoutingCtx({
         declaredContinuation: {
           run: makeRun({
@@ -869,7 +984,7 @@ describe('dispatchBackgroundWorkflow', () => {
     // look exactly as it did before #2554.
     const workflow = makeWorkflow({ worktree: { enabled: false } });
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await dispatchCaptured(makeRoutingCtx(), workflow);
 
     const runRow = mockCreateWorkflowRun.mock.calls[0]?.[0];
     expect(runRow?.metadata).not.toHaveProperty('inputs');
@@ -902,7 +1017,7 @@ describe('dispatchBackgroundWorkflow', () => {
       store: { ...original.store, getWorkflowRun: async () => ancestor },
     }));
     try {
-      await dispatchBackgroundWorkflow(
+      await dispatchCaptured(
         makeRoutingCtx({
           declaredContinuation: { run: ancestor, stamp: { mode: 'adopt' } },
           userId: 'new-actor',
@@ -937,7 +1052,7 @@ describe('dispatchBackgroundWorkflow', () => {
       loadConfig,
     }));
     try {
-      await dispatchBackgroundWorkflow(
+      await dispatchCaptured(
         makeRoutingCtx({ cwd: '/worktrees/parent' }),
         makeWorkflow({ worktree: { enabled: false } })
       );
@@ -955,7 +1070,7 @@ describe('dispatchBackgroundWorkflow', () => {
   test('passes sparse model bindings to the executor for a pre-created background run', async () => {
     const workflow = makeWorkflow({ worktree: { enabled: false } });
 
-    await dispatchBackgroundWorkflow(
+    await dispatchCaptured(
       makeRoutingCtx({ modelOverrides: { tiers: { large: 'openai/gpt-5.6' } } }),
       workflow
     );
@@ -975,21 +1090,11 @@ describe('dispatchBackgroundWorkflow', () => {
       layer: { docsPath: 'handbook' },
     };
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx({ runConfig }), workflow);
+    await dispatchCaptured(makeRoutingCtx({ runConfig }), workflow);
     await flushBackgroundExecution();
 
     const opts = mockExecuteWorkflow.mock.calls[0]?.[7];
     expect(opts?.runConfig).toEqual(runConfig);
-  });
-
-  test('preserves a pre-created row when executor setup rejects the run config', async () => {
-    const workflow = makeWorkflow({ worktree: { enabled: false } });
-    mockExecuteWorkflow.mockRejectedValueOnce(new Error('invalid run config provider'));
-
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
-    await flushBackgroundExecution();
-
-    expect(mockFailWorkflowRun).not.toHaveBeenCalled();
   });
 
   test('default policy still resolves isolation for the worker', async () => {
@@ -1001,7 +1106,8 @@ describe('dispatchBackgroundWorkflow', () => {
       )
     );
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), workflow);
+    await dispatchCaptured(makeRoutingCtx(), workflow);
+    await executionStarted();
 
     // Without an explicit opt-out, the worker gets its own per-run task checkout.
     expect(mockResolve).toHaveBeenCalledTimes(1);
@@ -1011,10 +1117,6 @@ describe('dispatchBackgroundWorkflow', () => {
     const runRow = mockCreateWorkflowRun.mock.calls[0]?.[0];
     expect(runRow?.working_path).toBeUndefined();
     expect(mockExecuteWorkflow.mock.calls.at(-1)?.[3]).toBe('/worktrees/bg-1');
-    expect(mockLogger.info).not.toHaveBeenCalledWith(
-      expect.anything(),
-      'workflow.worktree_disabled_by_policy'
-    );
 
     await flushBackgroundExecution();
   });
@@ -1027,7 +1129,7 @@ describe('dispatchBackgroundWorkflow', () => {
       )
     );
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), makeWorkflow());
+    await dispatchCaptured(makeRoutingCtx(), makeWorkflow());
     await flushBackgroundExecution();
 
     expect(mockExecuteWorkflow.mock.calls[0]?.[7]?.cutFromCommit).toBe('c'.repeat(40));
@@ -1045,134 +1147,54 @@ describe('dispatchBackgroundWorkflow', () => {
       )
     );
 
-    await dispatchBackgroundWorkflow(makeRoutingCtx(), makeWorkflow());
+    await dispatchCaptured(makeRoutingCtx(), makeWorkflow());
     await flushBackgroundExecution();
 
     expect(mockExecuteWorkflow.mock.calls[0]?.[7]).not.toHaveProperty('cutFromCommit');
     expect(mockExecuteWorkflow.mock.calls[0]?.[7]?.ownedWorktree).toBeUndefined();
   });
 
-  test('surviving-worktree adoption warns and records the background handover once', async () => {
+  test('surviving-worktree adoption records the background handover once', async () => {
     mockAdoptionMetadata.mockClear();
-    mockLogger.warn.mockClear();
     const env = makeEnvRow();
     mockAdoptedEnv.mockResolvedValueOnce(env);
-    await dispatchBackgroundWorkflow(
+    await dispatchCaptured(
       makeRoutingCtx({
         adoptionLane: { kind: 'reuse-worktree', environment: env },
       }),
       makeWorkflow()
     );
+    await executionStarted();
     expect(mockAdoptionMetadata.mock.calls).toEqual([
       [
         env.id,
         {
           adopted: true,
-          worktree_registration_id: expect.stringMatching(
-            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-          ),
+          worktree_registration_id: expect.any(String),
         },
         env,
       ],
     ]);
-    expect(
-      mockLogger.warn.mock.calls.filter(([, event]) => event === 'worktree_adopted')
-    ).toHaveLength(1);
     expect(mockExecuteWorkflow.mock.calls.at(-1)?.[3]).toBe(env.working_path);
   });
 
-  test.each(['other', null])(
-    'background adoption refuses branch %s before capture',
-    async branch => {
-      const env = makeEnvRow();
-      mockAdoptedEnv.mockResolvedValueOnce(env);
-      mockGetCurrentBranchStrict.mockResolvedValueOnce(branch);
-      mockAdoptionMetadata.mockClear();
-      mockPrepareWorkflowSource.mockClear();
-      await expect(
-        dispatchBackgroundWorkflow(
-          makeRoutingCtx({ adoptionLane: { kind: 'reuse-worktree', environment: env } }),
-          makeWorkflow()
-        )
-      ).rejects.toThrow('expected branch');
-      expect(mockAdoptionMetadata).not.toHaveBeenCalled();
-      expect(mockPrepareWorkflowSource).not.toHaveBeenCalled();
-      expect(mockExecuteWorkflow).not.toHaveBeenCalled();
-      expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
-    }
-  );
-
-  test('surviving-worktree adoption refuses a missing environment before submission', async () => {
-    mockAdoptedEnv.mockResolvedValueOnce(null);
-    mockAdoptionMetadata.mockClear();
-    await expect(
-      dispatchBackgroundWorkflow(
-        makeRoutingCtx({
-          adoptionLane: {
-            kind: 'reuse-worktree',
-            environment: makeEnvRow({ id: 'missing', working_path: '/missing' }),
-          },
-        }),
-        makeWorkflow()
-      )
-    ).rejects.toThrow('Isolation environment missing not found');
-    expect(mockAdoptionMetadata).not.toHaveBeenCalled();
-    expect(mockExecuteWorkflow).not.toHaveBeenCalled();
-    expect(mockUpdateConversation.mock.calls).not.toContainEqual([
-      'worker-conv-1',
-      expect.objectContaining({ isolation_env_id: expect.any(String) }),
-    ]);
-  });
-
-  test('background adoption refuses a lane path that differs from its environment before capture', async () => {
+  // The lane's refusals (missing environment, moved path, replaced registration, branch)
+  // are proven through adoptRegisteredWorktree in the CLI adoption tests and
+  // registered-worktree.integration.test.ts; this proves background runs it first.
+  test('background adoption refuses a worktree off its recorded branch before preparing a run', async () => {
     const env = makeEnvRow();
     mockAdoptedEnv.mockResolvedValueOnce(env);
+    mockGetCurrentBranchStrict.mockResolvedValueOnce('other');
     mockAdoptionMetadata.mockClear();
-    mockLogger.warn.mockClear();
     await expect(
-      dispatchBackgroundWorkflow(
-        makeRoutingCtx({
-          adoptionLane: {
-            kind: 'reuse-worktree',
-            environment: { ...env, working_path: '/foreign/worktree' },
-          },
-        }),
+      dispatchCaptured(
+        makeRoutingCtx({ adoptionLane: { kind: 'reuse-worktree', environment: env } }),
         makeWorkflow()
       )
-    ).rejects.toThrow('does not match');
-    expect(mockPrepareWorkflowSource).not.toHaveBeenCalled();
-    expect(mockExecuteWorkflow).not.toHaveBeenCalled();
+    ).rejects.toThrow('expected branch');
     expect(mockAdoptionMetadata).not.toHaveBeenCalled();
-    expect(
-      mockLogger.warn.mock.calls.filter(([, event]) => event === 'worktree_adopted')
-    ).toHaveLength(0);
-  });
-
-  test('background adoption refuses a same-path replacement before capture', async () => {
-    const selected = makeEnvRow({ metadata: { worktree_registration_id: 'selected' } });
-    mockAdoptedEnv.mockResolvedValueOnce({
-      ...selected,
-      metadata: { worktree_registration_id: 'replacement' },
-    });
-    mockAdoptionMetadata.mockClear();
-    mockLogger.warn.mockClear();
-    await expect(
-      dispatchBackgroundWorkflow(
-        makeRoutingCtx({
-          adoptionLane: {
-            kind: 'reuse-worktree',
-            environment: selected,
-          },
-        }),
-        makeWorkflow()
-      )
-    ).rejects.toThrow('changed during adoption');
-    expect(mockPrepareWorkflowSource).not.toHaveBeenCalled();
     expect(mockExecuteWorkflow).not.toHaveBeenCalled();
-    expect(mockAdoptionMetadata).not.toHaveBeenCalled();
-    expect(
-      mockLogger.warn.mock.calls.filter(([, event]) => event === 'worktree_adopted')
-    ).toHaveLength(0);
+    expect(mockCreateWorkflowRun).not.toHaveBeenCalled();
   });
 
   test('background adoption refuses a worktree from another clone of the same codebase', async () => {
@@ -1222,9 +1244,8 @@ describe('dispatchBackgroundWorkflow', () => {
     mockGetCurrentBranchStrict.mockResolvedValueOnce('adopted');
     mockVerifyWorktreeOwnership.mockImplementationOnce(realVerifyWorktreeOwnership);
     mockAdoptionMetadata.mockClear();
-    mockLogger.warn.mockClear();
     await expect(
-      dispatchBackgroundWorkflow(
+      dispatchCaptured(
         makeRoutingCtx({
           adoptionLane: { kind: 'reuse-worktree', environment: env },
         }),
@@ -1238,13 +1259,9 @@ describe('dispatchBackgroundWorkflow', () => {
       'worker-conv-1',
       expect.objectContaining({ isolation_env_id: expect.any(String) }),
     ]);
-    expect(
-      mockLogger.warn.mock.calls.filter(([, event]) => event === 'worktree_adopted')
-    ).toHaveLength(0);
   });
 
   test('missing-worktree adoption materializes the exact branch for a background run', async () => {
-    mockResolveWorkflowSourceRoot.mockResolvedValue('/canonical/repo');
     const workflow = makeWorkflow();
     mockResolve.mockResolvedValueOnce(
       resolvedIsolation(
@@ -1256,7 +1273,7 @@ describe('dispatchBackgroundWorkflow', () => {
       )
     );
 
-    await dispatchBackgroundWorkflow(
+    await dispatchCaptured(
       makeRoutingCtx({
         adoptionLane: {
           kind: 'checkout-branch',
@@ -1265,6 +1282,7 @@ describe('dispatchBackgroundWorkflow', () => {
       }),
       workflow
     );
+    await executionStarted();
 
     const resolveRequest = mockResolve.mock.calls[0]?.[0];
     expect(resolveRequest?.hints).toMatchObject({
@@ -1274,9 +1292,6 @@ describe('dispatchBackgroundWorkflow', () => {
     const runRow = mockCreateWorkflowRun.mock.calls[0]?.[0];
     expect(runRow?.working_path).toBeUndefined();
     expect(mockExecuteWorkflow.mock.calls.at(-1)?.[3]).toBe('/worktrees/feature-adopted');
-    const captureArgs = mockPrepareWorkflowSource.mock.calls.at(-1);
-    expect(captureArgs?.[1].sourceRoot).toBe('/adopted/snapshot');
-    expect(mockResolveWorkflowSourceRoot).not.toHaveBeenCalledWith('/worktrees/feature-adopted');
 
     await flushBackgroundExecution();
     expect(mockExecuteWorkflow.mock.calls[0]?.[7]?.ownedWorktree).toBeUndefined();

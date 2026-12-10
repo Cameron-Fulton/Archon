@@ -3,6 +3,7 @@ import { ZodError } from 'zod';
 import {
   isMaintainedProviderPlugin,
   isProviderReceipt,
+  pluginExecutableFile,
   type ProviderReceipt,
 } from '@archon/plugin-manifest';
 import { receiptPath } from '@archon/plugin-manifest/store';
@@ -40,7 +41,8 @@ function shouldLoadMaintainedReceipt(
   const descriptor = receipt.descriptor;
   if (!isMaintainedProvider(descriptor.id)) return true;
   if (options.maintained === 'source') {
-    createLogger('core.provider-plugins').warn(
+    // A source checkout runs maintained providers from source; the receipt is not a fault.
+    createLogger('core.provider-plugins').debug(
       { receipt: receiptPath(pluginsDir, receipt.id) },
       'provider.receipt_skipped_source'
     );
@@ -77,9 +79,8 @@ function loadProviderReceipt(
     warn('descriptor id does not match the manifest executable');
     return undefined;
   }
-  const executable = receipt.files.find(file =>
-    [receipt.manifest.executable, `${receipt.manifest.executable}.exe`].includes(file.path)
-  );
+  const fileName = pluginExecutableFile(receipt.manifest, process.platform);
+  const executable = receipt.files.find(file => file.path === fileName);
   if (!executable) {
     warn('receipt does not own its executable');
     return undefined;

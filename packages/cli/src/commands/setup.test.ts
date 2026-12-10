@@ -6,6 +6,9 @@ import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync } from 
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { bootstrapProjectConfig, configureDocsPath, setupCommand } from './setup';
+import { aiDefaultCommand } from './ai';
+import { registerPiProvider } from '@archon/providers/in-process';
+import { clearRegistry, getRegisteredProviders, registerProvider } from '@archon/providers';
 import { collectAIConfig } from './setup-ai';
 import * as setupAi from './setup-ai';
 import * as providerAuth from './setup-provider-auth';
@@ -15,41 +18,32 @@ import * as platformRegistry from '@archon/core/platforms/registry';
 import { removeTempTree } from '@archon/paths/test-utils';
 import { loadRepoConfig } from '@archon/core/config/config-loader';
 import { collectPlatforms } from './setup-platforms';
+import { parse as parseDotenv } from 'dotenv';
 
 describe('setup platform selection', () => {
-  it.each(
-    [
-      [],
-      ['github'],
-      ['telegram'],
-      ['slack'],
-      ['github', 'telegram'],
-      ['github', 'slack'],
-      ['telegram', 'slack'],
-      ['github', 'telegram', 'slack'],
-    ].map(selected => ({ selected }))
-  )('collects the selected platforms: %j', async ({ selected }) => {
-    const selection = spyOn(prompts, 'multiselect').mockResolvedValue(selected);
-    try {
-      expect(await collectPlatforms()).toEqual({
-        github: selected.includes('github'),
-        telegram: selected.includes('telegram'),
-        slack: selected.includes('slack'),
-      });
-      expect(selection).toHaveBeenCalledWith({
-        message:
-          'Which chat adapters do you want to connect? (all optional — Archon works as CLI + skill without any)\n(↑↓ navigate, space select, enter confirm)',
-        options: [
-          { value: 'github', label: 'GitHub', hint: 'Respond to issues/PRs via webhooks' },
-          { value: 'telegram', label: 'Telegram', hint: 'Chat bot via BotFather' },
-          { value: 'slack', label: 'Slack', hint: 'Workspace app with Socket Mode' },
-        ],
-        required: false,
-      });
-    } finally {
-      selection.mockRestore();
+  it.each([[], ['github'], ['slack'], ['github', 'slack']].map(selected => ({ selected })))(
+    'collects the selected platforms: %j',
+    async ({ selected }) => {
+      const selection = spyOn(prompts, 'multiselect').mockResolvedValue(selected);
+      try {
+        expect(await collectPlatforms()).toEqual({
+          github: selected.includes('github'),
+          slack: selected.includes('slack'),
+        });
+        expect(selection).toHaveBeenCalledWith({
+          message:
+            'Which chat adapters do you want to connect? (all optional — Archon works as CLI + skill without any)\n(↑↓ navigate, space select, enter confirm)',
+          options: [
+            { value: 'github', label: 'GitHub', hint: 'Respond to issues/PRs via webhooks' },
+            { value: 'slack', label: 'Slack', hint: 'Workspace app with Socket Mode' },
+          ],
+          required: false,
+        });
+      } finally {
+        selection.mockRestore();
+      }
     }
-  });
+  );
 });
 
 // Test directory for file operations
@@ -184,6 +178,18 @@ describe('setup command', () => {
         if (comment !== -1) expect(written).toContain(line.slice(comment));
         if (line.startsWith('%YAML')) expect(written).toContain(line);
       }
+    });
+
+    it('refuses an edit that would change another value, leaving the file as it was', async () => {
+      const { path } = bootstrapProjectConfig(TEST_DIR);
+      // YAML 1.1 reads 1:20 as a sexagesimal number; re-serialized, it reads as another value.
+      const existing = '%YAML 1.1\n---\nenv:\n  START_TIME: 1:20\n';
+      writeFileSync(path, existing);
+
+      await configureDocsPath(TEST_DIR);
+
+      expect(readFileSync(path, 'utf-8')).toBe(existing);
+      expect(prompts.note).toHaveBeenCalledWith(expect.any(String), 'Docs path not written');
     });
 
     it('reports malformed YAML without changing the file', async () => {
@@ -384,6 +390,309 @@ describe('setup docs path target', () => {
         if (!(key in savedEnv)) delete process.env[key];
       }
       Object.assign(process.env, savedEnv);
+      await removeTempTree(root);
+    }
+  });
+});
+
+describe('setup with a Pi login over a saved key', () => {
+  it('removes the saved backend key only after the user agrees, keeping other values', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'archon-setup-pi-login-'));
+    const home = join(root, 'home');
+    const savedHome = process.env.ARCHON_HOME;
+    process.env.ARCHON_HOME = home;
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, '.env'), 'XAI_API_KEY=old-key\nCUSTOM_SETTING=keep\n');
+    const policies = spyOn(platformRegistry, 'getRegisteredPlatformPolicies').mockReturnValue([]);
+    const collect = spyOn(setupAi, 'collectAIConfig').mockResolvedValue({
+      claude: false,
+      codex: false,
+      pi: true,
+      piModel: 'xai/grok-4.7',
+      piApiKeyEnvVar: 'XAI_API_KEY',
+      piLogin: true,
+      defaultAssistant: 'pi',
+      defaultAssistantSelected: true,
+      defaultModel: 'xai/grok-4.7',
+    });
+    // Setup-mode question first (an env file exists), then the saved-key question.
+    // clack's select is generic over its option values, so the stub needs the cast.
+    const select = spyOn(prompts, 'select').mockImplementation((async (options: {
+      message: string;
+    }) => (options.message.includes('XAI_API_KEY') ? 'remove' : 'add')) as typeof prompts.select);
+    const platforms = spyOn(prompts, 'multiselect').mockResolvedValue([]);
+    const confirm = spyOn(prompts, 'confirm').mockResolvedValue(false);
+    const note = spyOn(prompts, 'note').mockImplementation(() => undefined);
+    try {
+      expect(await setupCommand({ repoPath: root, inheritedEnv: {} })).toBe(0);
+      const env = readFileSync(join(home, '.env'), 'utf8');
+      expect(parseDotenv(env).XAI_API_KEY).toBeUndefined();
+      expect(parseDotenv(env).CUSTOM_SETTING).toBe('keep');
+      expect(select).toHaveBeenCalledWith(
+        expect.objectContaining({ message: expect.stringContaining('XAI_API_KEY is set in') })
+      );
+      const config = Bun.YAML.parse(readFileSync(join(home, 'config.yaml'), 'utf8'));
+      expect(config).toMatchObject({ assistants: { pi: { model: 'xai/grok-4.7' } } });
+    } finally {
+      for (const spy of [collect, select, platforms, confirm, note, policies]) spy.mockRestore();
+      if (savedHome === undefined) delete process.env.ARCHON_HOME;
+      else process.env.ARCHON_HOME = savedHome;
+      await removeTempTree(root);
+    }
+  });
+});
+
+describe('setup from the real Pi questions', () => {
+  const cancelled = Symbol('cancelled');
+
+  /**
+   * Runs setup with the real collectAIConfig and collectPiConfig for Pi, picking xAI and
+   * Pi's login. `modelAnswer` answers the saved-model question; every saved-key question
+   * is answered with remove. Returns the exit code, every select message shown, every
+   * message setup stopped with, and how often the platform question ran. The installer
+   * registers Pi, as the binary install does.
+   */
+  async function runPiLoginSetup(
+    home: string,
+    repo: string,
+    modelAnswer?: 'keep' | 'switch' | typeof cancelled
+  ): Promise<{
+    code: number;
+    messages: string[];
+    cancels: string[];
+    platformQuestions: number;
+  }> {
+    const messages: string[] = [];
+    const cancels: string[] = [];
+    const answers: [(message: string) => boolean, unknown][] = [
+      [m => m === 'What would you like to do?', 'add'],
+      [m => m === 'Which Pi backend will you use as the default?', 'xai'],
+      [m => m.includes('already sets the Pi model'), modelAnswer],
+      [m => m.startsWith('How do you want Pi to authenticate'), 'piLogin'],
+      [m => m.includes('is set in'), 'remove'],
+    ];
+    const select = spyOn(prompts, 'select').mockImplementation((async (options: {
+      message: string;
+    }) => {
+      messages.push(options.message);
+      const match = answers.find(([matches]) => matches(options.message));
+      if (!match || match[1] === undefined)
+        throw new Error(`Unexpected prompt: ${options.message}`);
+      return match[1];
+    }) as typeof prompts.select);
+    const isCancel = spyOn(prompts, 'isCancel').mockImplementation(value => value === cancelled);
+    const originalCollect = collectAIConfig;
+    const collect = spyOn(setupAi, 'collectAIConfig').mockImplementation(options =>
+      originalCollect(
+        options,
+        async () => registerPiProvider(),
+        async () => []
+      )
+    );
+    const policies = spyOn(platformRegistry, 'getRegisteredPlatformPolicies').mockReturnValue([]);
+    const platforms = spyOn(prompts, 'multiselect').mockResolvedValue([]);
+    const confirm = spyOn(prompts, 'confirm').mockResolvedValue(false);
+    const note = spyOn(prompts, 'note').mockImplementation(() => undefined);
+    const cancel = spyOn(prompts, 'cancel').mockImplementation(message => {
+      cancels.push(String(message));
+    });
+    const savedHome = process.env.ARCHON_HOME;
+    process.env.ARCHON_HOME = home;
+    try {
+      const code = await setupCommand({ repoPath: repo, providers: ['pi'], inheritedEnv: {} });
+      // Read before the spies are restored: mockRestore clears their calls.
+      return {
+        code,
+        messages,
+        cancels,
+        platformQuestions: platforms.mock.calls.length,
+      };
+    } finally {
+      for (const spy of [select, isCancel, collect, policies, platforms, confirm, note, cancel])
+        spy.mockRestore();
+      if (savedHome === undefined) delete process.env.ARCHON_HOME;
+      else process.env.ARCHON_HOME = savedHome;
+    }
+  }
+
+  let root: string;
+  let home: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'archon-setup-pi-flow-'));
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+  });
+  afterEach(async () => {
+    await removeTempTree(root);
+  });
+
+  it("warns about a saved key after Pi's login is chosen and removes it on agreement", async () => {
+    writeFileSync(join(home, '.env'), 'XAI_API_KEY=old-key\nCUSTOM_SETTING=keep\n');
+
+    const { code, messages } = await runPiLoginSetup(home, root);
+
+    expect(code).toBe(0);
+    expect(messages).toContain(
+      `XAI_API_KEY is set in ${join(home, '.env')}, and Archon uses it instead of Pi's login. What should setup do?`
+    );
+    const env = parseDotenv(readFileSync(join(home, '.env'), 'utf8'));
+    expect(env.XAI_API_KEY).toBeUndefined();
+    expect(env.CUSTOM_SETTING).toBe('keep');
+  });
+
+  it('checks the key of a kept model for another backend', async () => {
+    writeFileSync(join(home, 'config.yaml'), 'assistants:\n  pi:\n    model: openai/gpt-4o\n');
+    writeFileSync(join(home, '.env'), 'OPENAI_API_KEY=old-key\nXAI_API_KEY=xai-key\n');
+
+    const { code, messages } = await runPiLoginSetup(home, root, 'keep');
+
+    expect(code).toBe(0);
+    expect(messages).toContain('How do you want Pi to authenticate with OpenAI?');
+    expect(messages.some(m => m.startsWith('OPENAI_API_KEY is set in'))).toBe(true);
+    expect(messages.some(m => m.startsWith('XAI_API_KEY is set in'))).toBe(false);
+    const env = parseDotenv(readFileSync(join(home, '.env'), 'utf8'));
+    expect(env.OPENAI_API_KEY).toBeUndefined();
+    expect(env.XAI_API_KEY).toBe('xai-key');
+    const config = Bun.YAML.parse(readFileSync(join(home, 'config.yaml'), 'utf8'));
+    expect(config).toMatchObject({ assistants: { pi: { model: 'openai/gpt-4o' } } });
+  });
+
+  it('stops before writing anything when the model question is cancelled', async () => {
+    const configYaml = 'assistants:\n  pi:\n    model: openai/gpt-4o\n';
+    const envFile = 'XAI_API_KEY=old-key\n';
+    writeFileSync(join(home, 'config.yaml'), configYaml);
+    writeFileSync(join(home, '.env'), envFile);
+
+    const { code, messages, platformQuestions } = await runPiLoginSetup(home, root, cancelled);
+
+    expect(code).toBe(0);
+    expect(messages.some(m => m.startsWith('How do you want Pi to authenticate'))).toBe(false);
+    expect(platformQuestions).toBe(0);
+    expect(readFileSync(join(home, 'config.yaml'), 'utf8')).toBe(configYaml);
+    expect(readFileSync(join(home, '.env'), 'utf8')).toBe(envFile);
+  });
+
+  it('refuses to save the Pi model while config.yaml has an invalid block, writing nothing', async () => {
+    const configPath = join(home, 'config.yaml');
+    const configYaml =
+      '# my settings\nassistants:\n  pi:\n    model: openai/gpt-4o\ntiers:\n  bad: 3\n';
+    const envFile = 'XAI_API_KEY=old-key\n';
+    writeFileSync(configPath, configYaml);
+    writeFileSync(join(home, '.env'), envFile);
+
+    const { code, messages, cancels } = await runPiLoginSetup(home, root);
+
+    expect(code).toBe(1);
+    expect(messages).toEqual(['What would you like to do?']);
+    expect(cancels.some(m => m.includes(configPath) && m.includes('tiers.bad'))).toBe(true);
+    expect(readFileSync(configPath, 'utf8')).toBe(configYaml);
+    expect(readFileSync(join(home, '.env'), 'utf8')).toBe(envFile);
+  });
+
+  it('refuses an invalid setting of a provider that only the install registers', async () => {
+    // Before the install the loader skips settings of an unregistered provider; the write
+    // after it would refuse them. Setup must read with the same providers the write sees.
+    const registered = getRegisteredProviders();
+    clearRegistry();
+    const configPath = join(home, 'config.yaml');
+    const configYaml = 'assistants:\n  pi:\n    model: openai/gpt-4o\n    interactive: nope\n';
+    const envFile = 'XAI_API_KEY=old-key\n';
+    writeFileSync(configPath, configYaml);
+    writeFileSync(join(home, '.env'), envFile);
+    try {
+      const { code, messages, cancels } = await runPiLoginSetup(home, root);
+
+      expect(code).toBe(1);
+      expect(messages).toEqual(['What would you like to do?']);
+      expect(
+        cancels.some(m => m.includes(configPath) && m.includes('assistants.pi.interactive'))
+      ).toBe(true);
+      expect(readFileSync(configPath, 'utf8')).toBe(configYaml);
+      expect(readFileSync(join(home, '.env'), 'utf8')).toBe(envFile);
+    } finally {
+      clearRegistry();
+      for (const registration of registered) registerProvider(registration);
+    }
+  });
+
+  // Setup and `archon ai default pi <model> --scope install` must write the same bytes.
+  it.each([
+    ['a file that sets neither default', '# my settings\nbotName: Helper # keep me\n', undefined],
+    [
+      'a CRLF file with Pi already the default',
+      '# my settings\r\ndefaultAssistant: pi\r\nassistants:\r\n  pi:\r\n    model: openai/gpt-4o # was\r\n',
+      'switch',
+    ],
+  ] as const)(
+    'saves the Pi model as archon ai default does, from %s',
+    async (_name, file, answer) => {
+      const configPath = join(home, 'config.yaml');
+      writeFileSync(configPath, file);
+      const { code } = await runPiLoginSetup(home, root, answer);
+      expect(code).toBe(0);
+      const setupText = readFileSync(configPath, 'utf8');
+
+      const aiHome = join(root, 'ai-home');
+      mkdirSync(aiHome);
+      writeFileSync(join(aiHome, 'config.yaml'), file);
+      const savedHome = process.env.ARCHON_HOME;
+      process.env.ARCHON_HOME = aiHome;
+      const policies = spyOn(platformRegistry, 'getRegisteredPlatformPolicies').mockReturnValue([]);
+      const log = spyOn(console, 'log').mockImplementation(() => undefined);
+      try {
+        expect(await aiDefaultCommand('pi', 'xai/grok-4.7', 'install')).toBe(0);
+      } finally {
+        policies.mockRestore();
+        log.mockRestore();
+        if (savedHome === undefined) delete process.env.ARCHON_HOME;
+        else process.env.ARCHON_HOME = savedHome;
+      }
+
+      expect(setupText).toContain('# my settings');
+      expect(Bun.YAML.parse(setupText)).toMatchObject({
+        defaultAssistant: 'pi',
+        assistants: { pi: { model: 'xai/grok-4.7' } },
+      });
+      expect(setupText).toBe(readFileSync(join(aiHome, 'config.yaml'), 'utf8'));
+    }
+  );
+});
+
+describe('setup with a Pi login over a key it cannot remove', () => {
+  it('stops before the platform questions when the user backs out, writing nothing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'archon-setup-pi-shell-key-'));
+    const home = join(root, 'home');
+    const savedHome = process.env.ARCHON_HOME;
+    process.env.ARCHON_HOME = home;
+    const policies = spyOn(platformRegistry, 'getRegisteredPlatformPolicies').mockReturnValue([]);
+    const collect = spyOn(setupAi, 'collectAIConfig').mockResolvedValue({
+      claude: false,
+      codex: false,
+      pi: true,
+      piModel: 'xai/grok-4.7',
+      piApiKeyEnvVar: 'XAI_API_KEY',
+      piLogin: true,
+      defaultAssistant: 'pi',
+    });
+    const platforms = spyOn(prompts, 'multiselect').mockResolvedValue([]);
+    const confirm = spyOn(prompts, 'confirm').mockResolvedValue(false);
+    const note = spyOn(prompts, 'note').mockImplementation(() => undefined);
+    try {
+      expect(
+        await setupCommand({ repoPath: root, inheritedEnv: { XAI_API_KEY: 'shell-key' } })
+      ).toBe(0);
+      expect(note).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Archon will keep using the key set in:\n  - your shell environment'
+        ),
+        "Pi's login will not be used yet"
+      );
+      expect(platforms).not.toHaveBeenCalled();
+      expect(existsSync(join(home, '.env'))).toBe(false);
+    } finally {
+      for (const spy of [collect, platforms, confirm, note, policies]) spy.mockRestore();
+      if (savedHome === undefined) delete process.env.ARCHON_HOME;
+      else process.env.ARCHON_HOME = savedHome;
       await removeTempTree(root);
     }
   });

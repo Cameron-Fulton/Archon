@@ -14,8 +14,10 @@ const run: WorkflowRun = {
   codebase_id: null,
   status: 'paused',
   outcome: null,
+  completed_outcome: null,
   user_message: 'deliver',
   metadata: {},
+  active_phase_started_at: null,
   started_at: new Date(),
   completed_at: null,
   last_activity_at: null,
@@ -25,9 +27,13 @@ const run: WorkflowRun = {
   adopted_from_run_id: null,
   output_root: null,
   checkout_baseline: null,
+  files_retired_at: null,
+  item_id: null,
 };
 const close = mock(async () => {});
+const realRunLiveOwner = { ...(await import('../services/run-live-owner')) };
 mock.module('../services/run-live-owner', () => ({
+  ...realRunLiveOwner,
   startRunLiveOwner: async () => ({ close }),
   RunLiveOwnerAlreadyOwnedError: class extends Error {},
 }));
@@ -55,16 +61,23 @@ test('a continuation refused for capacity waits for capacity instead of failing'
   const admission = await resumeWorkflowContinuation(
     {
       engine,
-      deps: { store: { getWorkflowRun: async () => run } },
+      deps: {
+        store: { getWorkflowRun: async () => run, readCheckoutRefusal: async () => undefined },
+      },
       records: {},
     } as unknown as import('./host-store').WorkflowHost,
     run.id,
     async () => ({ kind: 'ready', platform: new HeadlessPlatform(), conversationId: 'conv' })
   );
   expect(admission).toEqual({
-    kind: 'waiting_for_capacity',
-    blocker,
-    message: expect.stringContaining('keeps its place'),
+    kind: 'refused',
+    refusal: {
+      kind: 'resource_busy',
+      state: 'waiting',
+      blocker,
+      message: expect.stringContaining('keeps its place'),
+    },
+    error: expect.any(Error),
   });
   expect(close).toHaveBeenCalledTimes(1);
 });

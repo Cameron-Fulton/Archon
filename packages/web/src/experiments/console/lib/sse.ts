@@ -1,9 +1,10 @@
 /**
  * Console SSE wiring.
  *
- * Two streams are exposed by the server:
+ * Three streams are exposed by the server:
  *   /api/stream/__dashboard__       — multiplexed workflow events for every run
  *   /api/stream/<conversationId>    — per-conversation events (text/tool_call/tool_result + workflow_*)
+ *   /api/runs/attention/stream      — the attention queue's opens and closes, asks on items included
  *
  * The console treats most of them as cache-invalidation triggers: an event lands,
  * the relevant cache key is invalidated, `useEntity` refetches authoritative
@@ -16,16 +17,24 @@
  */
 
 import { useEffect } from 'react';
-import { invalidate } from '../store/cache';
+import { get, invalidate } from '../store/cache';
+import type { RunsAttention } from '../primitives/run';
 import { K } from './../store/keys';
 import { SSE_BASE_URL } from './http';
-import { DASHBOARD_SSE_PATH } from './sse-endpoints';
+import { ATTENTION_SSE_PATH, DASHBOARD_SSE_PATH } from './sse-endpoints';
 import { providerEventStore, type ProviderEventRecord } from './provider-events';
+import { createThrottledInvalidator } from './throttled-invalidator';
 
 interface ParsedEvent {
   type?: string;
+  /** On an attention stream line: whether it asks for someone (`attentionWatchReader`). */
+  needs?: string;
+  /** On an `attention` line: the queue item, whose `ref` the attention list also holds. */
+  item?: { ref?: string };
   runId?: string;
   locked?: boolean;
+  /** On a `conversation_lock` that a starting reply emits: the turn a Stop names. */
+  turnId?: string;
   nodeId?: string;
   status?: string;
 }
@@ -53,19 +62,41 @@ export function useDashboardSSE(onRunChanged: (runId: string) => void): void {
   useEffect(() => {
     // Use SSE_BASE_URL so dev bypasses the Vite proxy (which buffers SSE).
     const es = new EventSource(`${SSE_BASE_URL}${DASHBOARD_SSE_PATH}`);
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const throttled = createThrottledInvalidator({
+      invalidate,
+      isHidden: () => document.hidden,
+      setTimer: (callback, ms) => {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          callback();
+        }, ms);
+        timers.add(timer);
+      },
+    });
+    const onVisibility = (): void => {
+      if (!document.hidden) throttled.shown();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
 
     es.onmessage = (e: MessageEvent<string>): void => {
       const ev = parse(e.data);
       if (ev?.type === undefined || ev.type === 'heartbeat') return;
       if (ev.type === 'workflow_status' || ev.type === 'dag_node') {
         // Refetch every runs:* key (runs:all, runs:project:<id>).
-        invalidate('runs');
+        throttled.invalidate('runs');
+        // A run that starts, pauses or ends may move its item on an open board, and may stop
+        // waiting for an owner, which the attention stream sends no line for; a node does neither.
+        if (ev.type === 'workflow_status') {
+          throttled.invalidate('board');
+          throttled.invalidate(K.railAttention);
+        }
         // Node outputs record metrics, so every metrics:* report may have changed.
-        invalidate('metrics');
+        throttled.invalidate('metrics');
         // Also refresh any open run-detail cache so the detail page picks
         // up status / node-transition changes without its own SSE round-trip.
         if (typeof ev.runId === 'string') {
-          invalidate(K.run(ev.runId));
+          throttled.invalidate(K.run(ev.runId));
           onRunChanged(ev.runId);
         }
       }
@@ -83,8 +114,105 @@ export function useDashboardSSE(onRunChanged: (runId: string) => void): void {
 
     return (): void => {
       es.close();
+      document.removeEventListener('visibilitychange', onVisibility);
+      for (const timer of timers) clearTimeout(timer);
     };
   }, [onRunChanged]);
+}
+
+/** The install's list as a page loaded it, else as the rail did, which every page has. */
+function listedRefs(): RunsAttention['refs'] | undefined {
+  const listed = (get(K.runsAttention) ?? get(K.railAttention)) as RunsAttention | undefined;
+  return listed?.refs;
+}
+
+/**
+ * Subscribe to the attention stream and refetch the attention list when an item opens or
+ * closes. An ask a completed run left changes no run, so the dashboard stream never tells
+ * of it. Lines are only a cue: the list stays the one source of what is open.
+ *
+ * A stream opens with the open set, then `ready`. That replay is what the page's own first
+ * reads already show, so it refetches nothing: refetching it reread the attention list and
+ * every board window once more on each page load. The one exception is an item that opened
+ * between the list's read and the stream's open set: at `ready`, a replayed item that needs
+ * someone and that the loaded list does not hold refetches once (#286). A list still loading
+ * at `ready` is not compared, so an item that opened just before the stream's open set can
+ * still wait for the next line, and so does an item that closed in that gap.
+ * After `ready`, an item that opens and needs someone, or closes, refetches. A run whose owner is
+ * gone has a line of its own, which each connect sends again after `ready`; it refetches only
+ * while the loaded list does not hold the run, whose id is the item's ref. The server sends
+ * the open set and `ready` on every connect, EventSource's own reconnects included, so each
+ * connect starts a replay again; changes past the resumed cursor come after its `ready`.
+ *
+ * On `cursor_invalid` the server ends the stream, and a plain reconnect would resend the
+ * same `Last-Event-ID`, so the stream is opened afresh instead, with one refetch for what was
+ * missed.
+ */
+export function useAttentionStreamSSE(): void {
+  useEffect(() => {
+    let es: EventSource;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    // Several items opening or closing at once send a burst of lines; one refetch covers it.
+    const scheduleRefetch = (): void => {
+      if (flushTimer !== null) return;
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        invalidate(K.runsAttention);
+        invalidate(K.railAttention);
+        // An ask that opens or closes changes where its item stands, and no run changed.
+        invalidate('board');
+      }, 100);
+    };
+    const open = (): void => {
+      es = new EventSource(`${SSE_BASE_URL}${ATTENTION_SSE_PATH}`);
+      let replaying = true;
+      // The refs of the replayed items that need someone, compared with the list at `ready`.
+      let replayed: string[] = [];
+      es.onopen = (): void => {
+        replaying = true;
+        replayed = [];
+      };
+      es.onmessage = (e: MessageEvent<string>): void => {
+        const line = parse(e.data);
+        if (line?.type === 'ready') {
+          replaying = false;
+          const listed = listedRefs();
+          if (listed !== undefined && replayed.some(ref => !listed.has(ref))) scheduleRefetch();
+          replayed = [];
+        } else if (line?.type === 'error') {
+          es.close();
+          scheduleRefetch();
+          open();
+        } else if (replaying) {
+          if (
+            line?.type === 'attention' &&
+            line.needs !== 'nothing' &&
+            line.item?.ref !== undefined
+          )
+            replayed.push(line.item.ref);
+        } else if (
+          (line?.type === 'attention' && line.needs !== 'nothing') ||
+          (line?.type === 'owner_lost' && listedRefs()?.has(line.runId ?? '') !== true) ||
+          line?.type === 'resolved'
+        )
+          scheduleRefetch();
+      };
+      es.onerror = (): void => {
+        if (es.readyState === EventSource.CLOSED) {
+          console.warn('[console-sse] attention stream closed');
+        }
+      };
+    };
+    open();
+    return (): void => {
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      es.close();
+    };
+  }, []);
+}
+
+function conversationStreamUrl(conversationPlatformId: string): string {
+  return `${SSE_BASE_URL}/api/stream/${encodeURIComponent(conversationPlatformId)}`;
 }
 
 /**
@@ -104,9 +232,7 @@ export function useRunStreamSSE(conversationPlatformId: string | null, runId: st
   useEffect(() => {
     if (conversationPlatformId === null || runId === null) return;
 
-    const es = new EventSource(
-      `${SSE_BASE_URL}/api/stream/${encodeURIComponent(conversationPlatformId)}`
-    );
+    const es = new EventSource(conversationStreamUrl(conversationPlatformId));
 
     let messagesDirty = false;
     let runDirty = false;
@@ -199,22 +325,22 @@ export function useRunStreamSSE(conversationPlatformId: string | null, runId: st
 /**
  * Subscribe to a conversation stream for a pure chat view (no associated run).
  * Identical to {@link useRunStreamSSE} minus the run-detail branches: it only
- * invalidates the message cache on text/tool events, and surfaces the
+ * invalidates the message cache on text/tool events and lock release, and surfaces the
  * conversation lock so the composer can disable while the agent is responding.
  *
  *   text / tool_call / tool_result → messages changed (debounced refetch)
- *   conversation_lock              → onLockChange(locked)
+ *   conversation_lock              → refetch on unlock + onLockChange(locked, turnId)
+ *   stream closed for good         → onStreamClosed(): no further lock event will arrive
  */
 export function useConversationSSE(
   conversationPlatformId: string | null,
-  onLockChange?: (locked: boolean) => void
+  onLockChange?: (locked: boolean, turnId: string | undefined) => void,
+  onStreamClosed?: () => void
 ): void {
   useEffect(() => {
     if (conversationPlatformId === null) return;
 
-    const es = new EventSource(
-      `${SSE_BASE_URL}/api/stream/${encodeURIComponent(conversationPlatformId)}`
-    );
+    const es = new EventSource(conversationStreamUrl(conversationPlatformId));
 
     let messagesDirty = false;
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -242,7 +368,10 @@ export function useConversationSSE(
           scheduleFlush();
           break;
         case 'conversation_lock':
-          if (typeof ev.locked === 'boolean') onLockChange?.(ev.locked);
+          // The server awaits its unlock flush; earlier text/tool events can
+          // trigger refetches before the buffered reply is persisted.
+          if (ev.locked === false) invalidate(K.messages(conversationPlatformId));
+          if (typeof ev.locked === 'boolean') onLockChange?.(ev.locked, ev.turnId);
           break;
         // No run-detail cache here; ignore workflow_* and everything else.
         default:
@@ -253,6 +382,7 @@ export function useConversationSSE(
     es.onerror = (): void => {
       if (es.readyState === EventSource.CLOSED) {
         console.warn('[console-sse] conversation stream closed', { conversationPlatformId });
+        onStreamClosed?.();
       }
     };
 
@@ -260,5 +390,5 @@ export function useConversationSSE(
       if (flushTimer !== null) clearTimeout(flushTimer);
       es.close();
     };
-  }, [conversationPlatformId, onLockChange]);
+  }, [conversationPlatformId, onLockChange, onStreamClosed]);
 }

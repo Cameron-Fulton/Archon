@@ -1,21 +1,12 @@
 import { z } from 'zod';
+import { WORKFLOW_NODE_TYPES } from '@archon/paths/telemetry-events';
 import { effortLevelSchema, skipCauseSchema, workflowRunOutcomeSchema } from '../schemas';
-
-const dryRunNodeTypeSchema = z.enum([
-  'command',
-  'prompt',
-  'bash',
-  'script',
-  'loop',
-  'loop_group',
-  'approval',
-  'wait',
-  'cancel',
-  'include',
-  'workflow',
-  'compose_fan_out',
-]);
-export type DryRunNodeType = z.infer<typeof dryRunNodeTypeSchema>;
+import {
+  attentionFormSchema,
+  attentionLabelsSchema,
+  attentionOptionSchema,
+  attentionRecommendationSchema,
+} from '../schemas/wait-node';
 
 /**
  * Where a node's provider/model will come from at run time.
@@ -48,12 +39,34 @@ export type DryRunResolution = z.infer<typeof dryRunResolutionSchema>;
 
 const dryRunTraceBaseSchema = z.object({
   nodeId: z.string(),
-  nodeType: dryRunNodeTypeSchema,
+  nodeType: z.enum(WORKFLOW_NODE_TYPES),
   resolvedText: z.string().optional(),
   output: z.string().optional(),
   iteration: z.number().int().positive().optional(),
   /** Present for nodes that take an AI turn; absent for bash/script/approval/cancel. */
   resolution: dryRunResolutionSchema.optional(),
+  /**
+   * For a `context: { resume }` node: the source it names, the node whose session it
+   * continues (the source, a newer upstream resumer, or its own owner session), and the
+   * parallel resumer branches it gave up.
+   */
+  session: z
+    .object({
+      source: z.string(),
+      continues: z.string(),
+      dropped: z.array(z.string()).optional(),
+    })
+    .optional(),
+  /** The fully resolved operator ask; excluded from narrow fixture summaries. */
+  attentionAsk: z
+    .object({
+      form: attentionFormSchema,
+      options: z.array(attentionOptionSchema.omit({ value: true })).optional(),
+      recommendation: attentionRecommendationSchema.optional(),
+      labels: attentionLabelsSchema.optional(),
+      other: z.literal(true).optional(),
+    })
+    .optional(),
 });
 
 export const dryRunTraceEntrySchema = z.discriminatedUnion('state', [
@@ -69,10 +82,12 @@ export const dryRunTraceEntrySchema = z.discriminatedUnion('state', [
     state: z.literal('skipped'),
     reason: z.string(),
     cause: skipCauseSchema,
+    diagnostic: z.string().optional(),
   }),
   dryRunTraceBaseSchema.extend({
     state: z.literal('failed'),
     reason: z.string(),
+    kind: z.literal('operational').optional(),
   }),
   dryRunTraceBaseSchema.extend({
     state: z.literal('paused'),
@@ -84,7 +99,15 @@ export type DryRunTraceEntry = z.infer<typeof dryRunTraceEntrySchema>;
 export const dryRunResultSchema = z.object({
   workflow: z.string(),
   outcome: z.enum(['completed', 'failed', 'paused', 'cancelled']),
+  /** Whether the workflow declares `returns.outcome`. */
+  declaresOutcome: z.boolean(),
+  /** `outcome` as the run row would hold it: the boolean form only. */
   authoredOutcome: workflowRunOutcomeSchema.nullable(),
+  /**
+   * `completed_outcome` as the run row would hold it: set only when the simulation
+   * completed with a stubbed or executed returns value of the declared form.
+   */
+  completedOutcome: z.string().nullable(),
   trace: z.array(dryRunTraceEntrySchema),
   missingStubs: z.array(z.string()),
   /**

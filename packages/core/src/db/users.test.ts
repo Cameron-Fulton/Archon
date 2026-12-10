@@ -26,6 +26,7 @@ mock.module('./connection', () => ({
 
 import {
   findOrCreateUserByPlatformIdentity,
+  findUserByPlatformIdentity,
   getUserById,
   updateUserDisplayName,
   linkGithubIdentity,
@@ -98,6 +99,22 @@ describe('users', () => {
     });
   });
 
+  describe('findUserByPlatformIdentity', () => {
+    test('returns the user an existing identity maps to', async () => {
+      const u = userRow();
+      mockQuery.mockResolvedValueOnce(createQueryResult([identityRow({ platform: 'cli' })]));
+      mockQuery.mockResolvedValueOnce(createQueryResult([u]));
+      expect(await findUserByPlatformIdentity('cli', 'U123')).toEqual(u);
+    });
+
+    test('returns null for an unknown identity and writes nothing', async () => {
+      mockQuery.mockResolvedValueOnce(createQueryResult([]));
+      expect(await findUserByPlatformIdentity('cli', 'nobody')).toBeNull();
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+      expect(mockWithTransaction).not.toHaveBeenCalled();
+    });
+  });
+
   describe('findOrCreateUserByPlatformIdentity', () => {
     test('returns existing user when identity row exists', async () => {
       const u = userRow();
@@ -109,15 +126,6 @@ describe('users', () => {
       expect(result).toEqual(u);
       expect(mockQuery).toHaveBeenCalledTimes(2);
       expect(mockWithTransaction).not.toHaveBeenCalled();
-    });
-
-    test('returns the role from the user row (existing admin)', async () => {
-      mockQuery.mockResolvedValueOnce(createQueryResult([identityRow()]));
-      mockQuery.mockResolvedValueOnce(createQueryResult([userRow({ role: 'admin' })]));
-
-      const result = await findOrCreateUserByPlatformIdentity('web', 'web-user-1');
-
-      expect(result.role).toBe('admin');
     });
 
     test('propagates a non-default role from the user row (member round-trip)', async () => {

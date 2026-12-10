@@ -2,9 +2,10 @@
  * Workflow discovery - finds and loads workflow YAML files from disk.
  *
  * This module is the discoverWorkflows entry point. Each scope's loading lives in
- * `workflow-discovery/`: directory traversal in `load-dir.ts`, the scopes below in
- * `scopes.ts`, installed packs in `installed.ts`, and include expansion of a scope in
- * `expand-scope.ts`. Parsing one file stays in loader.ts.
+ * `workflow-discovery/`: the packaged-workflow layout in `pack-layout.ts`, directory
+ * loading in `load-dir.ts`, the scopes below in `scopes.ts`, installed packs in
+ * `installed.ts`, and include expansion of a scope in `expand-scope.ts`. Parsing one
+ * file stays in loader.ts.
  *
  * Scopes (precedence lowest → highest):
  *   1. `bundled` — embedded in the Archon binary (or read from the packs
@@ -82,6 +83,8 @@ export async function discoverWorkflows(
      * config.
      */
     envVarNames?: readonly string[];
+    /** Continuing a run already admitted; see `DiscoveryContext.admittedRun`. */
+    admittedRun?: boolean;
   }
 ): Promise<WorkflowLoadResult> {
   const roots = options.sourceRoots ?? liveSourceRoots(cwd);
@@ -91,7 +94,12 @@ export async function discoverWorkflows(
     providers: options.providers,
     capture:
       roots.kind === 'captured'
-        ? await loadWorkflowSource(roots.anchor.root, roots.anchor.digest, roots.anchor.config)
+        ? await loadWorkflowSource(
+            roots.anchor.root,
+            roots.anchor.digest,
+            roots.anchor.config,
+            roots.anchor.key
+          )
         : undefined,
     // Names the exec env-read checker treats as "supplied": .archon/.env + ~/.archon/.env
     // (read fresh, not from the process's full ambient environment — see
@@ -105,6 +113,7 @@ export async function discoverWorkflows(
       loadDefaultCommands: options.loadDefaultCommands,
     },
     allErrors: [],
+    admittedRun: options.admittedRun,
   };
   // Map of filename -> workflow + source + parse warnings, for deduplication.
   // A later scope's `set()` replaces all three together, so a clean project file
@@ -197,7 +206,8 @@ export async function discoverWorkflowsWithConfig(
    * whether the bundled scope counts at all — and a resume must use the ones in force
    * when the capture was taken, not the target's.
    */
-  sourceRoots?: WorkflowSourceRoots
+  sourceRoots?: WorkflowSourceRoots,
+  options: { admittedRun?: boolean } = {}
 ): Promise<WorkflowLoadResult> {
   const sourceConfig = sourceRoots && workflowSourceConfigForRoots(sourceRoots);
   let loadDefaults = sourceConfig?.load_default_workflows ?? true;
@@ -223,5 +233,6 @@ export async function discoverWorkflowsWithConfig(
     loadDefaultCommands,
     envVarNames,
     sourceRoots,
+    admittedRun: options.admittedRun,
   });
 }

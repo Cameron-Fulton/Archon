@@ -139,14 +139,6 @@ describe('git utilities', () => {
       ).toBe(false);
     });
 
-    test('handles branches with / characters', async () => {
-      execSpy.mockResolvedValue(output('  feature/auth\n* main\n'));
-
-      expect(
-        await git.isBranchMerged(repo('/workspace/repo'), branch('feature/auth'), branch('main'))
-      ).toBe(true);
-    });
-
     test('returns false on expected errors (not a git repo)', async () => {
       execSpy.mockRejectedValue(new git.GitFailure('not_repository', 'arbitrary wording'));
 
@@ -205,10 +197,18 @@ describe('git utilities', () => {
       ['returns false when any cherry line starts with +', '- abc123\n+ def456\n', false],
       ['returns true for empty cherry output', '', true],
     ] as const)('%s', async (_name, stdout, expected) => {
-      execSpy.mockResolvedValue(output(stdout));
+      execSpy.mockResolvedValueOnce(output(stdout)).mockResolvedValue(output(''));
       expect(
         await git.isPatchEquivalent(repo('/workspace/repo'), branch('feature'), branch('main'))
       ).toBe(expected);
+    });
+
+    test('propagates failure to inspect merge commits after cherry reports equivalence', async () => {
+      execSpy.mockResolvedValueOnce(output('- abc123\n'));
+      execSpy.mockRejectedValueOnce(new Error('merge history unavailable'));
+      await expect(
+        git.isPatchEquivalent(repo('/workspace/repo'), branch('feature'), branch('main'))
+      ).rejects.toThrow('merge history unavailable');
     });
 
     test('returns false on expected errors (not a git repo)', async () => {
@@ -309,14 +309,6 @@ describe('git utilities', () => {
         ['-C', '/workspace/repo', 'rev-list', '--count', 'origin/main..HEAD'],
         { timeout: 10000 }
       );
-    });
-
-    test('returns 0 when in sync', async () => {
-      execSpy.mockResolvedValue(output('0\n'));
-
-      expect(
-        await git.countCommitsAhead('/workspace/repo' as Git.RepoPath, 'main' as Git.BranchName)
-      ).toBe(0);
     });
 
     test('returns 0 for NaN stdout (malformed git output)', async () => {

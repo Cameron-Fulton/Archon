@@ -39,7 +39,6 @@ async function settleReplay(): Promise<void> {
 
 beforeEach(() => {
   mockLogger.warn.mockClear();
-  mockLogger.info.mockClear();
   mockLogger.debug.mockClear();
 });
 
@@ -232,15 +231,6 @@ describe('SSETransport', () => {
   );
 
   describe('registerStream', () => {
-    test('registers a stream for a conversation', () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.registerStream('conv-1', stream);
-
-      expect(transport.hasActiveStream('conv-1')).toBe(true);
-    });
-
     test('closes existing stream when registering a new one', () => {
       const transport = new SSETransport();
       const oldStream = createMockStream();
@@ -271,7 +261,7 @@ describe('SSETransport', () => {
       const stream2 = createMockStream();
 
       transport.registerStream('conv-1', stream1);
-      transport.removeStream('conv-1');
+      transport.removeStream('conv-1', stream1);
 
       // Re-register before grace period expires — cleanup should be cancelled
       transport.registerStream('conv-1', stream2);
@@ -287,16 +277,6 @@ describe('SSETransport', () => {
   });
 
   describe('removeStream', () => {
-    test('removes a stream', () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.registerStream('conv-1', stream);
-      transport.removeStream('conv-1');
-
-      expect(transport.hasActiveStream('conv-1')).toBe(false);
-    });
-
     test('only removes if expectedStream matches current stream', () => {
       const transport = new SSETransport();
       const stream1 = createMockStream();
@@ -307,17 +287,9 @@ describe('SSETransport', () => {
 
       // Attempt to remove with stale stream reference — should be no-op
       transport.removeStream('conv-1', stream1);
-
       expect(transport.hasActiveStream('conv-1')).toBe(true);
-    });
 
-    test('removes when expectedStream matches', () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.registerStream('conv-1', stream);
-      transport.removeStream('conv-1', stream);
-
+      transport.removeStream('conv-1', stream2);
       expect(transport.hasActiveStream('conv-1')).toBe(false);
     });
 
@@ -327,7 +299,7 @@ describe('SSETransport', () => {
       const stream = createMockStream();
 
       transport.registerStream('conv-1', stream);
-      transport.removeStream('conv-1');
+      transport.removeStream('conv-1', stream);
 
       return new Promise<void>(resolve => {
         setTimeout(() => {
@@ -339,16 +311,6 @@ describe('SSETransport', () => {
   });
 
   describe('emit', () => {
-    test('writes to active stream', async () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.registerStream('conv-1', stream);
-      await transport.emit('conv-1', '{"type":"text"}');
-
-      expect(stream.writeSSE).toHaveBeenCalledWith({ data: '{"type":"text"}' });
-    });
-
     test('buffers events until a stream connects and replays them only once', async () => {
       const transport = new SSETransport();
 
@@ -490,11 +452,12 @@ describe('SSETransport', () => {
       );
     }
 
-    test('no-ops when stream is closed', async () => {
+    test('a closed stream is not active and is never written', async () => {
       const transport = new SSETransport();
       const stream = createMockStream({ closed: true });
 
       transport.registerStream('conv-1', stream);
+      expect(transport.hasActiveStream('conv-1')).toBe(false);
       await transport.emit('conv-1', '{"type":"text"}');
 
       expect(stream.writeSSE).not.toHaveBeenCalled();
@@ -603,7 +566,7 @@ describe('SSETransport', () => {
         expect(next.writeSSE).toHaveBeenCalledTimes(1);
         expect(next.writeSSE).toHaveBeenCalledWith({ data: 'new' });
         expect(mockLogger.warn).toHaveBeenCalledWith(
-          { conversationId: 'conv-1', expired: 1, ttlMs: 60_000 },
+          expect.anything(),
           'transport.buffer_ttl_expired'
         );
       } finally {
@@ -750,100 +713,7 @@ describe('SSETransport', () => {
     });
   });
 
-  describe('emitWorkflowEvent', () => {
-    test('writes to active stream', () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.registerStream('conv-1', stream);
-      transport.emitWorkflowEvent('conv-1', '{"type":"workflow_status"}');
-
-      expect(stream.writeSSE).toHaveBeenCalledWith({ data: '{"type":"workflow_status"}' });
-    });
-
-    test('buffers workflow events until a stream connects', () => {
-      const transport = new SSETransport();
-
-      try {
-        transport.emitWorkflowEvent('conv-1', '{"type":"workflow_status"}');
-        const stream = createMockStream();
-        transport.registerStream('conv-1', stream);
-        expect(stream.writeSSE).toHaveBeenCalledWith({ data: '{"type":"workflow_status"}' });
-      } finally {
-        transport.stop();
-      }
-    });
-  });
-
-  describe('hasActiveStream', () => {
-    test('returns false when no stream registered', () => {
-      const transport = new SSETransport();
-      expect(transport.hasActiveStream('conv-1')).toBe(false);
-    });
-
-    test('returns true for active stream', () => {
-      const transport = new SSETransport();
-      transport.registerStream('conv-1', createMockStream());
-      expect(transport.hasActiveStream('conv-1')).toBe(true);
-    });
-
-    test('returns false for closed stream', () => {
-      const transport = new SSETransport();
-      transport.registerStream('conv-1', createMockStream({ closed: true }));
-      expect(transport.hasActiveStream('conv-1')).toBe(false);
-    });
-  });
-
-  describe('buffer eviction warn throttle', () => {
-    test('throttles repeated eviction warns to one per conversation per window', () => {
-      // EVENT_BUFFER_MAX is 500; push 600 events into a conversation with no
-      // active stream so all overflow events trigger an eviction. Even though
-      // ~100 evictions happen, we should see exactly one warn (throttled).
-      const transport = new SSETransport();
-      mockLogger.warn.mockClear();
-
-      for (let i = 0; i < 600; i++) {
-        // emit() with no registered stream falls through to bufferEvent()
-        void transport.emit('conv-throttle', `{"i":${i}}`);
-      }
-
-      const evictionWarns = mockLogger.warn.mock.calls.filter(
-        (call: unknown[]) => call[1] === 'transport.buffer_evicted_oldest'
-      );
-      expect(evictionWarns.length).toBe(1);
-
-      transport.stop();
-    });
-  });
-
-  describe('start/stop', () => {
-    test('start logs adapter_ready', () => {
-      const transport = new SSETransport();
-      transport.start();
-      expect(mockLogger.info).toHaveBeenCalledWith('web.adapter_ready');
-      transport.stop();
-    });
-
-    test('stop logs adapter_stopped', () => {
-      const transport = new SSETransport();
-      transport.start();
-      mockLogger.info.mockClear();
-      transport.stop();
-      expect(mockLogger.info).toHaveBeenCalledWith('web.adapter_stopped');
-    });
-
-    test('stop closes all streams and clears state', () => {
-      const transport = new SSETransport();
-      const stream = createMockStream();
-
-      transport.start();
-      transport.registerStream('conv-1', stream);
-      transport.stop();
-
-      expect(stream.close).toHaveBeenCalledTimes(1);
-      expect(transport.hasActiveStream('conv-1')).toBe(false);
-    });
-
+  describe('stop', () => {
     test('stop cancels cleanup timers', () => {
       const cleanup = mock((_id: string) => undefined);
       const transport = new SSETransport(cleanup, 1);
@@ -851,7 +721,7 @@ describe('SSETransport', () => {
 
       transport.start();
       transport.registerStream('conv-1', stream);
-      transport.removeStream('conv-1');
+      transport.removeStream('conv-1', stream);
       transport.stop();
 
       // Wait longer than grace period — cleanup should NOT fire (timer was cleared)

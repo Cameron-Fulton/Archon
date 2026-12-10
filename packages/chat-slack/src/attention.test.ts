@@ -98,6 +98,25 @@ function sent(): unknown {
   return runAction.mock.calls.at(-1)?.[0];
 }
 
+test('a stall posts the node and its open tools without controls', async () => {
+  await plugin.attentionNotice({
+    destination: 'C9:thread',
+    notice: {
+      type: 'stalled',
+      runId: 'run-1',
+      workflowName: 'deploy',
+      nodeId: 'inspect',
+      quietSince: '2026-12-07T02:36:00.000Z',
+      tools: ['shell', 'web_search'],
+    },
+  });
+  expect(slack.posts[0]).toMatchObject({ channel: 'C9', thread_ts: 'thread' });
+  const shown = JSON.stringify(blocksOf(0));
+  for (const fact of ['deploy', '`inspect`', '`shell`, `web_search`', 'end-turn run-1'])
+    expect(shown).toContain(fact);
+  expect(buttons()).toEqual([]);
+});
+
 test('a gate posts to the destination with its decisions and answers with the pause identity', async () => {
   const conversationId = await notify({
     type: 'gate',
@@ -237,6 +256,36 @@ test('a wait without a pause id offers resume', async () => {
   expect(sent()).toEqual({ action: 'resume', runId: 'run-1', sender: { platformUserId: 'U1' } });
 });
 
+for (const [name, result, note] of [
+  [
+    'refused',
+    {
+      kind: 'resumed',
+      resumed: false,
+      refusal: { kind: 'item_held', message: 'Another run holds the item' },
+    },
+    'not resumed: Another run holds the item',
+  ],
+  [
+    'waiting for capacity',
+    { kind: 'resumed', resumed: false, waitingForCapacity: true },
+    'waiting for capacity',
+  ],
+] as const) {
+  test(`a resume that did not continue (${name}) settles as attempted, with its reason`, async () => {
+    await notify({ ...wait('select', [{ id: 'eu' }]), pauseId: undefined });
+    runAction.mockResolvedValueOnce({ status: 'done', result });
+    await click(button('Resume'));
+    const update = slack.updates.at(-1);
+    // The fallback text and the section blocks both carry the outcome.
+    const shown = JSON.stringify(update);
+    expect(shown).toContain('Resume attempted by <@U1>');
+    expect(shown).toContain(note);
+    expect(shown).not.toContain('Resumed by');
+    expect(shown).not.toContain('recorded');
+  });
+}
+
 const outcomes: [string, ChatRunActionResponse, 'ephemerals' | 'posts'][] = [
   ['forbidden', { status: 'forbidden', message: 'Only the starter may act' }, 'ephemerals'],
   ['refused', { status: 'refused', message: 'That pause is no longer open' }, 'posts'],
@@ -265,10 +314,25 @@ test('a destination thread hosts the notice, and the follow-up closes it in that
       runId: 'run-1',
       workflowName: 'deploy',
       status: 'completed',
+      completedOutcome: 'built',
       totalCostUsd: 0.5,
     },
   });
   expect(slack.posts[1]).toMatchObject({ channel: 'C9', thread_ts: '100.1' });
+  expect(JSON.stringify(blocksOf(1))).toContain('authored outcome: built');
+  await plugin.attentionNotice({
+    destination: 'C9:100.1',
+    conversationId,
+    notice: {
+      type: 'terminal',
+      runId: 'run-2',
+      workflowName: 'deploy',
+      status: 'completed',
+      completedOutcome: 'unavailable',
+    },
+  });
+  expect(JSON.stringify(blocksOf(2))).toContain('authored outcome: unavailable');
+  expect(JSON.stringify(blocksOf(2))).not.toContain('failed to read');
   expect(JSON.stringify(blocksOf(1))).toContain('total cost: $0.5000');
   expect(slack.updates).toEqual([
     expect.objectContaining({
@@ -277,6 +341,30 @@ test('a destination thread hosts the notice, and the follow-up closes it in that
       text: expect.stringContaining('Closed'),
     }),
   ]);
+});
+
+test.each([
+  ['a named outcome', { completedOutcome: 'return' }, ' · authored outcome: return'],
+  [
+    'a boolean outcome',
+    { completedOutcome: 'failed', authoredOutcome: 'failed' },
+    ' · authored outcome: failed',
+  ],
+  ['no declared outcome', {}, ''],
+] as const)('a terminal notice posts %s in its text', async (_, fields, suffix) => {
+  await plugin.attentionNotice({
+    destination: 'C9',
+    notice: {
+      type: 'terminal',
+      runId: 'run-1',
+      workflowName: 'deploy',
+      status: 'completed',
+      ...fields,
+    },
+  });
+  expect(slack.posts[0]).toMatchObject({
+    text: `:white_check_mark: Workflow completed (deploy)${suffix}`,
+  });
 });
 
 test('a failed terminal post still closes the run notices, and the failure surfaces', async () => {

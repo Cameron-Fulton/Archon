@@ -1,26 +1,27 @@
-/** GitHub pull request reads and the create, body edit and draft-state mutations. */
+/** GitHub pull request reads and the create, body edit, draft-state and close mutations. */
 
 import { z } from 'zod';
 import {
   contentDigest,
   forgePrRecordSchema,
-  reviewItemSchema,
+  prTimestampsSchema,
   type ForgeMutationRequest,
   type ForgePrRecord,
   type ForgeRequest,
   type ForgeResponse,
 } from '@archon/forge/operations';
 import type { PrRef, RepoRef } from '@archon/forge';
+import { GitHubError, githubRequest, location, repositoryPath, type Fetch } from './api';
+import { authorField, userSchema } from './actor';
 import {
-  GitHubError,
-  githubPages,
-  githubRequest,
-  location,
-  repositoryPath,
-  type Fetch,
-} from './api';
-import { actor, authorField, userSchema } from './actor';
-import { applied, failure, refused, unknown, unverified, type Submit } from './mutation-outcome';
+  applied,
+  failure,
+  refused,
+  unknown,
+  unreadable,
+  unverified,
+  type Submit,
+} from './mutation-outcome';
 
 const repoSchema = z.object({ full_name: z.string().min(1) });
 const pullSchema = z.object({
@@ -35,6 +36,7 @@ const pullSchema = z.object({
   merge_commit_sha: z.string().nullable().optional(),
   maintainer_can_modify: z.boolean().nullable().optional(),
   user: userSchema.optional(),
+  ...prTimestampsSchema.shape,
   head: z.object({ ref: z.string().min(1), sha: z.string().min(1), repo: repoSchema.nullable() }),
   base: z.object({ ref: z.string().min(1), sha: z.string().min(1) }),
 });
@@ -154,8 +156,8 @@ export async function createPullRequest(
   let observed: Pull;
   try {
     observed = await readPull(fetchImpl, token, { repo: request.repo, number: created.number });
-  } catch {
-    return unverified(request, 'Created pull request could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Created pull request could not be read back', cause, leaveBehind);
   }
   const pr = prRecord(request.repo, observed);
   if (
@@ -187,7 +189,7 @@ export async function editPullRequestBody(
     return applied(request, {
       changed: false,
       pr: prRecord(request.ref.repo, before),
-      bodyDigest: contentDigest(request.body),
+      bodyDigest: contentDigest(before.body ?? ''),
     });
   }
   const { root, path } = location(request.ref.repo);
@@ -205,13 +207,16 @@ export async function editPullRequestBody(
   let after: Pull;
   try {
     after = await readPull(fetchImpl, token, request.ref);
-  } catch {
-    return unverified(request, 'Updated pull request could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Updated pull request could not be read back', cause, leaveBehind);
   }
-  const pr = prRecord(request.ref.repo, after);
-  return (after.body ?? '') === request.body
-    ? applied(request, { changed: true, pr, bodyDigest: contentDigest(request.body) })
-    : unverified(request, 'Pull request body read-back did not match', leaveBehind, { pr });
+  // The receipt is the body GitHub stored, whatever it is; the host says whether it is the
+  // requested one.
+  return applied(request, {
+    changed: true,
+    pr: prRecord(request.ref.repo, after),
+    bodyDigest: contentDigest(after.body ?? ''),
+  });
 }
 
 export async function setDraftState(
@@ -269,13 +274,85 @@ export async function setDraftState(
   let after: Pull;
   try {
     after = await readPull(fetchImpl, token, request.ref);
-  } catch {
-    return unverified(request, `${request.op} pull request could not be read back`, leaveBehind);
+  } catch (cause) {
+    return unreadable(
+      request,
+      `${request.op} pull request could not be read back`,
+      cause,
+      leaveBehind
+    );
   }
   const pr = prRecord(request.ref.repo, after);
   return pr.state === 'open' && pr.is_draft === draft
     ? applied(request, { changed: true, pr })
     : unverified(request, `${request.op} read-back did not match`, leaveBehind, { pr });
+}
+
+/** Closes without merging: the REST update never touches the head branch. */
+export async function closePullRequest(
+  request: Extract<ForgeMutationRequest, { op: 'pr.close' }>,
+  fetchImpl: Fetch,
+  token: string,
+  submit: Submit
+): Promise<ForgeResponse> {
+  const before = prRecord(request.ref.repo, await readPull(fetchImpl, token, request.ref));
+  if (before.state === 'merged') {
+    return refused(
+      request,
+      { kind: 'conflict', message: 'A merged pull request cannot be closed' },
+      before
+    );
+  }
+  if (before.state === 'closed') return applied(request, { changed: false, pr: before });
+
+  const { root, path } = location(request.ref.repo);
+  submit('submitted');
+  await githubRequest(
+    fetchImpl,
+    token,
+    `${root}/repos/${path}/pulls/${String(request.ref.number)}`,
+    { method: 'PATCH', body: JSON.stringify({ state: 'closed' }) },
+    () => {
+      submit('acknowledged');
+    }
+  );
+  const leaveBehind = 'the pull request may be closed';
+  let after: Pull;
+  try {
+    after = await readPull(fetchImpl, token, request.ref);
+  } catch (cause) {
+    return unreadable(request, 'Closed pull request could not be read back', cause, leaveBehind);
+  }
+  // prRecord reads a merged pull request as merged, so a merge that raced the
+  // close cannot pass as closed.
+  const pr = prRecord(request.ref.repo, after);
+  return pr.state === 'closed'
+    ? applied(request, { changed: true, pr })
+    : unverified(request, 'Pull request close read-back did not match', leaveBehind, { pr });
+}
+
+/**
+ * The ref GitHub keeps at a pull request's head in the base repository, wherever the head
+ * branch lives, a fork included.
+ */
+export function githubPullHeadRef(number: number): string {
+  return `refs/pull/${String(number)}/head`;
+}
+
+export async function handleGithubPrHead(
+  request: Extract<ForgeRequest, { op: 'pr.head' }>,
+  fetchImpl: Fetch,
+  token: string
+): Promise<ForgeResponse> {
+  const pull = await readPull(fetchImpl, token, request.ref);
+  return {
+    operationId: request.operationId,
+    ok: true,
+    result: {
+      op: 'pr.head',
+      value: { pr: request.ref, revision: pull.head.sha, ref: githubPullHeadRef(pull.number) },
+    },
+  };
 }
 
 export async function handleGithubPrView(
@@ -294,6 +371,13 @@ export async function handleGithubPrView(
             title: pull.title,
             body: pull.body ?? '',
             ...authorField(repo.host, pull.user),
+            timestamps: {
+              created_at: pull.created_at,
+              merged_at: pull.merged_at,
+              closed_at: pull.closed_at,
+            },
+            // Before the merge GitHub's `merge_commit_sha` names a test merge, not a landing.
+            merge_commit: pull.merged ? (pull.merge_commit_sha ?? null) : null,
           }
         : null,
     },
@@ -318,15 +402,17 @@ export async function handleGithubPrView(
   if (selector.headRepo.path !== selector.repo.path)
     await verifyRepository(fetchImpl, token, selector.headRepo);
   const { root, path } = location(selector.repo);
-  // GitHub's default state is open, which is what a head selector means: a branch
-  // closed long ago must not answer for the pull request this head has now.
+  const anyState = selector.state === 'any';
+  // GitHub's default state is open, which is what a head selector means unless it
+  // asks for any state: a branch closed long ago must not answer for the pull
+  // request this head has now. For any state, GitHub lists the newest first.
   const query = `head=${encodeURIComponent(`${headRepository.owner}:${selector.head}`)}${
     selector.base === undefined ? '' : `&base=${encodeURIComponent(selector.base)}`
-  }`;
+  }${anyState ? '&state=all&sort=created&direction=desc&per_page=1' : ''}`;
   const matches = z
     .array(pullSchema)
     .parse(await githubRequest(fetchImpl, token, `${root}/repos/${path}/pulls?${query}`));
-  if (matches.length > 1) {
+  if (!anyState && matches.length > 1) {
     return failure(request.operationId, {
       kind: 'conflict',
       message: 'Pull request head selector matched more than one pull request',
@@ -339,58 +425,4 @@ export async function handleGithubPrView(
       : undefined,
     selector.repo
   );
-}
-
-export async function handleGithubPrReviews(
-  request: Extract<ForgeRequest, { op: 'pr.reviews' }>,
-  fetchImpl: Fetch,
-  token: string
-): Promise<ForgeResponse> {
-  const { root, path } = location(request.ref.repo);
-  const fields = reviewItemSchema.shape;
-  const itemSchema = z.object({
-    id: z.union([z.number().int(), fields.id]),
-    html_url: fields.url,
-    body: fields.body.nullable(),
-    user: userSchema,
-    commit_id: fields.commit.optional(),
-    state: fields.state.optional(),
-    submitted_at: fields.createdAt.optional(),
-    created_at: fields.createdAt.optional(),
-    in_reply_to_id: z.number().nullable().optional(),
-  });
-  const base = `${root}/repos/${path}/pulls/${String(request.ref.number)}`;
-  const [reviews, comments] = await Promise.all([
-    githubPages(fetchImpl, token, `${base}/reviews`, value => z.array(itemSchema).parse(value)),
-    githubPages(fetchImpl, token, `${base}/comments`, value => z.array(itemSchema).parse(value)),
-  ]);
-  const project = (
-    item: z.infer<typeof itemSchema>,
-    kind: 'review' | 'review_comment'
-  ): z.infer<typeof reviewItemSchema> => ({
-    kind,
-    id: String(item.id),
-    author: actor(request.ref.repo.host, item.user),
-    commit: item.commit_id ?? null,
-    state: kind === 'review' ? (item.state ?? null) : null,
-    createdAt: (kind === 'review' ? item.submitted_at : item.created_at) ?? null,
-    url: item.html_url,
-    body: item.body ?? '',
-  });
-  return {
-    operationId: request.operationId,
-    ok: true,
-    result: {
-      op: request.op,
-      value: {
-        ref: request.ref,
-        items: [
-          ...reviews.filter(item => item.state !== 'PENDING').map(item => project(item, 'review')),
-          ...comments
-            .filter(item => item.in_reply_to_id == null)
-            .map(item => project(item, 'review_comment')),
-        ],
-      },
-    },
-  };
 }

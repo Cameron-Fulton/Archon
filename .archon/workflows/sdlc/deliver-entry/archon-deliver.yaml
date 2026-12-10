@@ -57,8 +57,7 @@ inputs:
       the check's `action_required` stops for a person, never a correction
       round. Empty judges the required checks alone.
 
-returns: result
-outcome_field: ready
+returns: { node: result, outcome: ready }
 
 nodes:
   # One pass is the delivery and its attention block (see archon-attention). Each

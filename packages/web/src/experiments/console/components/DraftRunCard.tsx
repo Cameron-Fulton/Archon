@@ -7,14 +7,17 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactElement,
 } from 'react';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { WorkflowPicker } from './WorkflowPicker';
 import { useEntity, invalidate } from '../store/cache';
 import { K } from '../store/keys';
 import * as skill from '../skills';
-import { HttpError } from '../lib/http';
+import { startFailure } from '../lib/start-refusal';
 import { orderWithRecommended } from '../lib/recommended';
-import { missingRequiredInputs, collectSuppliedInputs } from '../lib/workflow-inputs';
+import { collectSuppliedInputs } from '../lib/workflow-inputs';
+import { takeRerun } from '../lib/rerun';
+import { shortRunId } from '../lib/format';
+import { runDetailPath } from '../primitives/run';
 import { collectRunModelOverrides, type RunModelOverrideRow } from '../lib/run-model-overrides';
 
 interface DraftRunCardProps {
@@ -25,6 +28,13 @@ interface DraftRunCardProps {
 type Mode = 'collapsed' | 'expanded';
 
 const LAST_WORKFLOW_KEY = 'archon.console.lastWorkflow';
+
+interface InputDraft {
+  workflow: string;
+  values: Readonly<Record<string, string>>;
+}
+
+const NO_INPUTS: InputDraft = { workflow: '', values: {} };
 
 const MAX_FILES = 5;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -69,6 +79,25 @@ function writeLastWorkflow(name: string): void {
  * Keybind: `N` anywhere (except while typing in another input) opens the
  * expanded state and focuses the textarea. Enter starts; Esc collapses.
  */
+function resolveDraftWorkflowName(
+  current: string,
+  sortedWorkflows: readonly { name: string }[],
+  adoptRunId: string | null
+): string {
+  const pick = sortedWorkflows[0];
+  if (pick === undefined) return current;
+  if (current.length > 0 && sortedWorkflows.some(w => w.name === current)) return current;
+  if (adoptRunId !== null && current.length > 0) return current;
+  return pick.name;
+}
+
+function draftPromptPlaceholder(adoptRunId: string | null, workflowName: string): string {
+  if (workflowName.length === 0) return 'Pick a workflow to start…';
+  return adoptRunId !== null
+    ? `enter your decision note to continue \`${workflowName}\`…`
+    : `what should \`${workflowName}\` work on?`;
+}
+
 export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): ReactElement {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -78,36 +107,65 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
   const summonedRef = useRef(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const [mode, setMode] = useState<Mode>('collapsed');
-  const [workflowName, setWorkflowName] = useState<string>(() => readLastWorkflow());
+  const [draftTarget, setDraftTarget] = useState<{ workflow: string; adoptRunId: string | null }>(
+    () => ({
+      workflow: readLastWorkflow(),
+      adoptRunId: null,
+    })
+  );
+  const { workflow: workflowName, adoptRunId } = draftTarget;
   const [context, setContext] = useState('');
   const [files, setFiles] = useState<File[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Values for the selected workflow's declared `inputs:` (#2554), keyed by input name.
-  // Cleared whenever the selected workflow changes so one workflow's values can never
-  // be submitted against another's declaration.
-  const [inputValues, setInputValues] = useState<Record<string, string>>({});
+  /** The run the last launch started, linked under the collapsed card. */
+  const [startedRun, setStartedRun] = useState<{ id: string; workflow: string } | null>(null);
+  // Values for a workflow's declared `inputs:` (#2554), keyed by input name, held with
+  // the workflow they were filled for, so one workflow's values can never be shown or
+  // submitted against another's declaration, whichever path changes the workflow.
+  const [inputDraft, setInputDraft] = useState<InputDraft>(NO_INPUTS);
+  const inputValues = inputDraft.workflow === workflowName ? inputDraft.values : {};
+  // The required inputs the engine's last refusal named (`missing_inputs`), for the workflow
+  // it judged, so the card marks those fields. The card checks nothing itself.
+  const [missing, setMissing] = useState<{ workflow: string; names: readonly string[] }>({
+    workflow: '',
+    names: [],
+  });
+  const missingNames = missing.workflow === workflowName ? missing.names : [];
+
+  // Picking another workflow discards what was filled for the previous one; confirming
+  // the selected one keeps it. A handler, not an effect on `workflowName`: that would
+  // also run after a re-run sets the workflow and its inputs together, and wipe them.
+  const pickWorkflow = (name: string): void => {
+    if (name === workflowName) return;
+    setDraftTarget({ workflow: name, adoptRunId: null });
+    setInputDraft(NO_INPUTS);
+  };
   const [modelOverrideRows, setModelOverrideRows] = useState<RunModelOverrideRow[]>([]);
   const nextModelOverrideId = useRef(1);
 
-  // Pre-fill from `?rerun=1&workflow=…&message=…` query params (set by the
-  // ↻ rerun button on RecentRunRow). Reacts to searchParams so the card
-  // expands whether you arrive by navigation (same project, params change
-  // only) or by a fresh mount. Strips the params on entry so reload
-  // doesn't re-trigger and so the URL stays clean.
+  // Pre-fill from the start-run link (`lib/rerun.ts`). Reacts to searchParams so the card
+  // expands whether you arrive by navigation (same project, params change only) or by a
+  // fresh mount. Strips the params on entry so reload doesn't re-trigger.
   useEffect(() => {
-    if (searchParams.get('rerun') !== '1') return;
-    const wf = searchParams.get('workflow');
-    const msg = searchParams.get('message');
-    if (wf !== null && wf.length > 0) setWorkflowName(wf);
-    if (msg !== null) setContext(msg);
+    const taken = takeRerun(searchParams);
+    if (taken === null) return;
+    const { rerun, rest } = taken;
+    // A link replaces the whole draft. A start-run link keeps the card's workflow pick.
+    setDraftTarget(current => ({
+      workflow: rerun.workflow ?? current.workflow,
+      adoptRunId: rerun.adoptRunId ?? null,
+    }));
+    setInputDraft(
+      rerun.workflow === null ? NO_INPUTS : { workflow: rerun.workflow, values: rerun.inputs }
+    );
+    setContext(rerun.message ?? '');
+    setFiles([]);
+    setModelOverrideRows([]);
+    setError(null);
     setMode('expanded');
-    const next = new URLSearchParams(searchParams);
-    next.delete('rerun');
-    next.delete('workflow');
-    next.delete('message');
-    setSearchParams(next, { replace: true });
+    setSearchParams(rest, { replace: true });
   }, [searchParams, setSearchParams]);
 
   const addFiles = (incoming: File[]): void => {
@@ -132,9 +190,12 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
     setFiles(prev => prev.filter((_, i) => i !== idx));
   };
 
-  const { data: workflowData } = useEntity(K.workflows(projectCwd), () =>
+  const { data: workflowData, error: workflowsError } = useEntity(K.workflows(projectCwd), () =>
     skill.listWorkflows(projectCwd)
   );
+  // Until the declarations load, the card cannot tell which filled inputs to send, and
+  // sending none would drop a re-run's inputs, so it does not start.
+  const workflowsLoaded = workflowData !== undefined;
 
   const allWorkflows = workflowData?.workflows ?? [];
   const recommendedNames = workflowData?.recommended ?? [];
@@ -143,25 +204,28 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
   // source/name. The picker draws a divider between the groups.
   const { ordered: sortedWorkflows } = orderWithRecommended(allWorkflows, recommendedNames);
 
-  // Default workflow: last-used if still valid, else first available.
+  // Default workflow: last-used if still valid, else first available. When continuing a
+  // prior run (`adoptRunId !== null`), preserve the pre-filled workflow name even if missing
+  // so it does not silently fall back to an unrelated workflow.
   useEffect(() => {
-    if (sortedWorkflows.length === 0) return;
-    if (workflowName.length > 0 && sortedWorkflows.some(w => w.name === workflowName)) {
-      return;
-    }
-    const pick = sortedWorkflows[0];
-    if (pick !== undefined) setWorkflowName(pick.name);
-  }, [sortedWorkflows, workflowName]);
+    setDraftTarget(current => {
+      const next = resolveDraftWorkflowName(current.workflow, sortedWorkflows, current.adoptRunId);
+      return next === current.workflow ? current : { ...current, workflow: next };
+    });
+  }, [sortedWorkflows]);
+
+  const unavailableContinuationWorkflow =
+    adoptRunId !== null &&
+    workflowsLoaded &&
+    workflowName.length > 0 &&
+    !sortedWorkflows.some(w => w.name === workflowName);
 
   // Declared inputs of the selected workflow (#2554). Empty for the overwhelming
   // majority of workflows, which declare none and render exactly as before.
   const declaredInputs = sortedWorkflows.find(w => w.name === workflowName)?.inputs ?? [];
-  const missingRequired = missingRequiredInputs(declaredInputs, inputValues);
 
-  // Switching workflows discards values collected for the previous one — they were
-  // typed against a different declaration and would be rejected as undeclared keys.
+  // Switching workflows discards the model bindings collected for the previous one.
   useEffect(() => {
-    setInputValues({});
     setModelOverrideRows([]);
   }, [workflowName]);
 
@@ -206,17 +270,19 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
   }, [mode]);
 
   const submit = async (): Promise<void> => {
+    if (!workflowsLoaded) return;
     if (workflowName.length === 0) {
       setError('Pick a workflow first.');
       return;
     }
-    if (missingRequired.length > 0) {
+    if (unavailableContinuationWorkflow) {
       setError(
-        `Fill in ${missingRequired.map(n => `"${n}"`).join(', ')} before starting this run.`
+        `Workflow "${workflowName}" is not available in this project. Pick another workflow or clear the continuation.`
       );
       return;
     }
     setError(null);
+    setMissing({ workflow: '', names: [] });
     setSubmitting(true);
     const suppliedInputs = collectSuppliedInputs(declaredInputs, inputValues);
     const collectedModelOverrides = collectRunModelOverrides(modelOverrideRows);
@@ -227,7 +293,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
     }
     try {
       writeLastWorkflow(workflowName);
-      await skill.startRun({
+      const runId = await skill.startRun({
         projectId,
         workflow: workflowName,
         message: context,
@@ -236,26 +302,22 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
         inputs: suppliedInputs,
         tiers: collectedModelOverrides.overrides.tiers,
         aliases: collectedModelOverrides.overrides.aliases,
+        ...(adoptRunId !== null ? { adoptRunId } : {}),
       });
-      // Dispatch is fire-and-forget — the orchestrator creates the run row
-      // asynchronously. Nudge the runs feed so the new card appears as soon
-      // as the row exists, instead of waiting for the next 3s poll tick.
+      // The run row exists once the route answers with its id; nudge the runs feed so its
+      // card appears now rather than on the next poll tick.
+      setStartedRun(runId === undefined ? null : { id: runId, workflow: workflowName });
       setContext('');
       setFiles([]);
-      setInputValues({});
+      setInputDraft(NO_INPUTS);
+      setDraftTarget(current => ({ ...current, adoptRunId: null }));
       setModelOverrideRows([]);
       setMode('collapsed');
       invalidate('runs');
     } catch (err: unknown) {
-      setError(
-        err instanceof HttpError
-          ? (err.serverError && [err.serverError, err.serverDetail].filter(Boolean).join(': ')) ||
-              err.bodySnippet ||
-              err.message
-          : err instanceof Error
-            ? err.message
-            : 'Failed to start run.'
-      );
+      const failure = startFailure(err);
+      setMissing({ workflow: workflowName, names: failure.missing });
+      setError(failure.message);
     } finally {
       setSubmitting(false);
     }
@@ -264,8 +326,10 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
   const collapse = (): void => {
     setMode('collapsed');
     setFiles([]);
-    setInputValues({});
+    setInputDraft(NO_INPUTS);
+    setDraftTarget(current => ({ ...current, adoptRunId: null }));
     setModelOverrideRows([]);
+    setMissing({ workflow: '', names: [] });
     setError(null);
   };
 
@@ -337,11 +401,11 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
             }
             aria-label="Attach files"
           >
-            <span aria-hidden className="text-[12px]">
+            <span aria-hidden className="text-console-12">
               📎
             </span>
           </button>
-          <span className="flex items-center gap-3.5 font-mono text-[11px] text-text-tertiary">
+          <span className="flex items-center gap-3.5 font-mono text-console-11 text-text-tertiary">
             <span>
               <span className="rounded border border-border px-1.5 py-px text-text-secondary">
                 ↵
@@ -365,60 +429,81 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
         <button
           type="button"
           onClick={() => void submit()}
-          disabled={submitting || workflowName.length === 0 || missingRequired.length > 0}
-          title={
-            missingRequired.length > 0 ? `Fill in ${missingRequired.join(', ')} first` : undefined
+          disabled={
+            submitting ||
+            !workflowsLoaded ||
+            workflowName.length === 0 ||
+            unavailableContinuationWorkflow
           }
-          className="brand-bar flex items-center gap-1.5 rounded-[9px] px-[15px] py-[9px] text-[13px] font-bold text-white shadow-[0_6px_18px_-8px_color-mix(in_oklch,var(--brand-magenta),transparent_30%)] transition-all hover:-translate-y-px hover:brightness-110 active:brightness-95 disabled:translate-y-0 disabled:opacity-50 disabled:shadow-none"
+          className="brand-bar flex items-center gap-1.5 rounded-lg px-3.75 py-2.25 text-console-13 font-bold text-white shadow-[0_6px_18px_-8px_color-mix(in_oklch,var(--brand-magenta),transparent_30%)] transition-all hover:-translate-y-px hover:brightness-110 active:brightness-95 disabled:translate-y-0 disabled:opacity-50 disabled:shadow-none"
         >
           {submitting ? 'Starting…' : 'Start run'}
-          <span aria-hidden className="text-[10px] leading-none opacity-80">
+          <span aria-hidden className="text-console-10 leading-none opacity-80">
             ▶
           </span>
         </button>
       </div>
 
-      {/* Say WHY the button is disabled — a dead control with no reason is the
-              failure mode this replaces. */}
-      {error === null && missingRequired.length > 0 ? (
-        <p className="mt-1 font-mono text-[11px] text-text-tertiary">
-          needs {missingRequired.join(', ')}
+      {unavailableContinuationWorkflow && error === null ? (
+        <p className="mt-1 font-mono text-console-11 text-error">
+          Workflow "{workflowName}" is not available in this project. Clear the continuation or pick
+          an available workflow.
         </p>
       ) : null}
-
-      {error !== null ? <p className="mt-1 font-mono text-[11px] text-error">{error}</p> : null}
+      {error !== null ? <p className="mt-1 font-mono text-console-11 text-error">{error}</p> : null}
+      {workflowsError !== undefined && !workflowsLoaded ? (
+        <p className="mt-1 font-mono text-console-11 text-error">
+          Could not load workflows: {workflowsError.message}
+        </p>
+      ) : null}
     </>
   );
 
   if (mode === 'collapsed') {
-    return (
+    const card = (
       <button
         type="button"
         onClick={() => {
+          setStartedRun(null);
           setMode('expanded');
         }}
-        className="group flex w-full items-center gap-[11px] rounded-[12px] border border-dashed border-border bg-surface px-[18px] py-[15px] text-left transition-colors hover:border-accent-bright/50 hover:bg-surface-elevated"
+        className="group flex w-full items-center gap-2.75 rounded-console-12 border border-dashed border-border bg-surface px-4.5 py-3.75 text-left transition-colors hover:border-accent-bright/50 hover:bg-surface-elevated"
         title="Start a new run — press N"
       >
         <span aria-hidden className="flex text-accent-bright">
           +
         </span>
-        <span className="text-[14px] font-semibold text-text-secondary transition-colors group-hover:text-text-primary">
+        <span className="text-console-14 font-semibold text-text-secondary transition-colors group-hover:text-text-primary">
           Start a new run
         </span>
         <span
           aria-hidden
-          className="ml-auto rounded border border-border px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-text-secondary"
+          className="ml-auto rounded border border-border px-1.5 py-0.5 font-mono text-console-11 tabular-nums text-text-secondary"
         >
           N
         </span>
       </button>
     );
+    if (startedRun === null) return card;
+    return (
+      <div className="flex flex-col gap-1.5">
+        {card}
+        <p data-started-run className="px-1 text-console-12 text-text-secondary">
+          Started {startedRun.workflow} ·{' '}
+          <Link
+            to={runDetailPath({ id: startedRun.id, projectId })}
+            className="font-mono underline decoration-border-bright underline-offset-2 hover:text-text-primary"
+          >
+            {shortRunId(startedRun.id)}
+          </Link>
+        </p>
+      </div>
+    );
   }
 
   return (
     <article
-      className="relative rounded-[12px] border bg-surface-elevated"
+      className="relative rounded-console-12 border bg-surface-elevated"
       style={{
         // Soft-magenta hairline border on all four sides; the brand-gradient
         // strip is painted as an absolute child so the card can keep
@@ -433,14 +518,14 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
     >
       <span
         aria-hidden
-        className="brand-bar pointer-events-none absolute bottom-0 left-0 top-0 w-[3px] rounded-l-[12px]"
+        className="brand-bar pointer-events-none absolute bottom-0 left-0 top-0 w-0.75 rounded-l-console-12"
       />
       {dragOver ? (
         <div
           aria-hidden
           className="brand-bar-soft pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded"
         >
-          <span className="rounded border border-[color:var(--brand-magenta)] bg-surface px-3 py-1.5 font-mono text-[11px] text-[color:var(--brand-magenta)]">
+          <span className="rounded border border-[color:var(--brand-magenta)] bg-surface px-3 py-1.5 font-mono text-console-11 text-[color:var(--brand-magenta)]">
             drop files to attach
           </span>
         </div>
@@ -449,7 +534,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
         {/* Header: status dot + DRAFT label + workflow picker + close */}
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span aria-hidden className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent-bright" />
-          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-[0.14em] text-accent-bright">
+          <span className="shrink-0 text-console-10 font-semibold uppercase tracking-console-label text-accent-bright">
             Draft
           </span>
           <span className="mx-1 h-3 w-px shrink-0 bg-border" aria-hidden />
@@ -457,7 +542,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
             workflows={sortedWorkflows}
             recommendedNames={recommendedNames}
             value={workflowName}
-            onChange={setWorkflowName}
+            onChange={pickWorkflow}
             disabled={submitting}
             onClose={() => {
               requestAnimationFrame(() => {
@@ -465,6 +550,25 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
               });
             }}
           />
+          {adoptRunId !== null ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-accent-bright/40 bg-accent-bright/10 px-2.5 py-0.5 font-mono text-console-11 text-accent-bright">
+              <span>Continuing run {shortRunId(adoptRunId)}</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setDraftTarget(current => ({
+                    workflow: resolveDraftWorkflowName(current.workflow, sortedWorkflows, null),
+                    adoptRunId: null,
+                  }))
+                }
+                disabled={submitting}
+                aria-label="Clear continuation run"
+                className="rounded px-0.5 hover:bg-surface-hover disabled:opacity-50"
+              >
+                ✕
+              </button>
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={collapse}
@@ -473,23 +577,23 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
             aria-label="Cancel draft"
             title="Cancel (Esc)"
           >
-            <span aria-hidden className="text-[12px]">
+            <span aria-hidden className="text-console-12">
               ✕
             </span>
           </button>
         </div>
 
-        {/* Declared inputs (#2554) — only for workflows that declare a signature.
-            Values are validated server-side against the same contract a composing
-            `with:` map goes through, before any worktree, clone, or AI cost. */}
+        {/* Declared inputs (#2554) — only for workflows that declare a signature. The card
+            shows the declaration and checks nothing itself: the run route answers with the
+            engine's refusal, which is shown below, before any worktree, clone, or AI cost. */}
         {declaredInputs.length > 0 ? (
-          <div className="mt-3 space-y-2.5 rounded-[10px] border border-border bg-surface-inset px-3 py-2.5">
-            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-text-tertiary">
+          <div className="mt-3 space-y-2.5 rounded-lg border border-border bg-surface-inset px-3 py-2.5">
+            <p className="font-mono text-console-10 uppercase tracking-console-label text-text-tertiary">
               Inputs
             </p>
             {declaredInputs.map(declared => (
               <label key={declared.name} className="block">
-                <span className="flex items-baseline gap-1.5 font-mono text-[11px] text-text-secondary">
+                <span className="flex items-baseline gap-1.5 font-mono text-console-11 text-text-secondary">
                   {declared.name}
                   {declared.required ? (
                     <span className="text-[color:var(--brand-magenta)]" title="Required">
@@ -498,7 +602,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
                   ) : null}
                 </span>
                 {declared.description !== null ? (
-                  <span className="mt-0.5 block text-[11px] leading-snug text-text-tertiary">
+                  <span className="mt-0.5 block text-console-11 leading-snug text-text-tertiary">
                     {declared.description}
                   </span>
                 ) : null}
@@ -507,25 +611,38 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
                   value={inputValues[declared.name] ?? ''}
                   onChange={e => {
                     const { value } = e.target;
-                    setInputValues(prev => ({ ...prev, [declared.name]: value }));
+                    setInputDraft({
+                      workflow: workflowName,
+                      values: { ...inputValues, [declared.name]: value },
+                    });
+                    setMissing(current => ({
+                      ...current,
+                      names: current.names.filter(name => name !== declared.name),
+                    }));
                     if (error !== null) setError(null);
                   }}
                   placeholder={declared.default ?? (declared.required ? 'required' : 'optional')}
                   disabled={submitting}
-                  className="mt-1 w-full rounded-[8px] border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px] text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none focus:ring-[3px] focus:ring-accent-bright/10 disabled:opacity-50"
+                  aria-invalid={missingNames.includes(declared.name) || undefined}
+                  className={`mt-1 w-full rounded-md border border-border ${missingNames.includes(declared.name) ? 'ring-1 ring-error' : ''} bg-surface px-2.5 py-1.5 font-mono text-console-12 text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none focus:ring-[3px] focus:ring-accent-bright/10 disabled:opacity-50`}
                 />
+                {missingNames.includes(declared.name) ? (
+                  <span className="mt-0.5 block font-mono text-console-11 text-error">
+                    Needed to start this run.
+                  </span>
+                ) : null}
               </label>
             ))}
           </div>
         ) : null}
 
-        <div className="mt-3 rounded-[10px] border border-border bg-surface-inset px-3 py-2.5">
+        <div className="mt-3 rounded-lg border border-border bg-surface-inset px-3 py-2.5">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-text-tertiary">
+              <p className="font-mono text-console-10 uppercase tracking-console-label text-text-tertiary">
                 Model bindings
               </p>
-              <p className="mt-0.5 text-[11px] text-text-tertiary">
+              <p className="mt-0.5 text-console-11 text-text-tertiary">
                 {modelOverrideRows.length === 0
                   ? 'As authored'
                   : 'Only the named tiers and aliases change for this run.'}
@@ -539,7 +656,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
                 setModelOverrideRows(prev => [...prev, { id, name: '', spec: '' }]);
               }}
               disabled={submitting}
-              className="shrink-0 rounded border border-border px-2.5 py-1 font-mono text-[11px] text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary disabled:opacity-40"
+              className="shrink-0 rounded border border-border px-2.5 py-1 font-mono text-console-11 text-text-secondary transition-colors hover:border-border-bright hover:text-text-primary disabled:opacity-40"
             >
               + binding
             </button>
@@ -562,9 +679,9 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
                     placeholder="large or @planner"
                     aria-label="Tier or alias"
                     disabled={submitting}
-                    className="w-[150px] rounded-[8px] border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px] text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none disabled:opacity-50"
+                    className="w-37.5 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-console-12 text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none disabled:opacity-50"
                   />
-                  <span className="font-mono text-[11px] text-text-tertiary">=</span>
+                  <span className="font-mono text-console-11 text-text-tertiary">=</span>
                   <input
                     value={row.spec}
                     onChange={e => {
@@ -579,7 +696,7 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
                     placeholder="openai/gpt-5.6"
                     aria-label="Model spec"
                     disabled={submitting}
-                    className="min-w-0 flex-1 rounded-[8px] border border-border bg-surface px-2.5 py-1.5 font-mono text-[12px] text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none disabled:opacity-50"
+                    className="min-w-0 flex-1 rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-console-12 text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none disabled:opacity-50"
                   />
                   <button
                     type="button"
@@ -611,14 +728,10 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
             }}
             onKeyDown={onTextareaKey}
             onPaste={onPaste}
-            placeholder={
-              workflowName.length > 0
-                ? `what should \`${workflowName}\` work on?`
-                : 'Pick a workflow to start…'
-            }
+            placeholder={draftPromptPlaceholder(adoptRunId, workflowName)}
             rows={2}
             disabled={submitting}
-            className="min-h-[74px] w-full resize-none rounded-[10px] border border-border bg-surface px-3.5 py-[13px] text-[14px] leading-normal text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none focus:ring-[3px] focus:ring-accent-bright/10 disabled:opacity-50"
+            className="min-h-18.5 w-full resize-none rounded-lg border border-border bg-surface px-3.5 py-3.25 text-console-14 leading-normal text-text-primary placeholder:text-text-tertiary focus:border-accent-bright/50 focus:outline-none focus:ring-[3px] focus:ring-accent-bright/10 disabled:opacity-50"
           />
 
           {files.length > 0 ? (
@@ -626,10 +739,10 @@ export function DraftRunCard({ projectId, projectCwd }: DraftRunCardProps): Reac
               {files.map((f, idx) => (
                 <li
                   key={`${f.name}:${idx.toString()}`}
-                  className="flex items-center gap-1.5 rounded border border-border bg-surface-inset px-2 py-1 font-mono text-[11px] text-text-secondary"
+                  className="flex items-center gap-1.5 rounded border border-border bg-surface-inset px-2 py-1 font-mono text-console-11 text-text-secondary"
                 >
                   <span aria-hidden>📎</span>
-                  <span className="max-w-[160px] truncate">{f.name}</span>
+                  <span className="max-w-40 truncate">{f.name}</span>
                   <span className="text-text-tertiary">{formatBytes(f.size)}</span>
                   <button
                     type="button"

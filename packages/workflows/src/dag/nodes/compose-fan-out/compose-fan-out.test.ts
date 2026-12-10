@@ -1,5 +1,6 @@
 // @archon-test-isolated
-import { readNodeRecordEvent } from '../../../node-record-reader';
+import { buildInstanceSnapshots } from '../../../fan-out-identity';
+import { limitFailureProvider, readNodeRecordEvent } from '../../../node-record-reader';
 import { foldDagResumeSnapshot } from '../../../dag-resume-snapshot';
 import { ParentStatusReadError } from '../../../parent-status-read';
 import { workflowRunStatusSchema } from '../../../schemas/workflow-run';
@@ -20,6 +21,7 @@ import {
   mockGetAgentProviderDag,
   createMockDeps,
   createMockPlatform,
+  deliveredMessages,
   persistedEvents,
   minimalConfig,
   dagOptions,
@@ -64,6 +66,215 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
   afterEach(async () => {
     await removeTempTree(testDir);
   });
+
+  it('fails each instance entry and reports its descendant skip once on resume', async () => {
+    await writeBlock(
+      `name: error-leaf
+description: leaf
+nodes:
+  - id: entry
+    bash: exit 99
+  - id: tail
+    bash: exit 99
+    depends_on: [entry]
+    trigger_rule: all_done
+`,
+      'error-leaf'
+    );
+    await writeBlock(`name: compose-blk
+description: block
+mutates_checkout: false
+nodes:
+  - id: cycle
+    loop_group:
+      max_iterations: 2
+      until: DONE
+      on_exhausted: complete
+      nodes:
+        - id: source
+          bash: printf '%s' '{"route":{}}'
+        - id: inc
+          include: error-leaf
+          depends_on: [source]
+          when: "$source.output.route == 'go'"
+        - id: finish
+          bash: echo continue
+          depends_on: [inc]
+          trigger_rule: all_done
+`);
+    const deps = createMockDeps();
+    const platform = createMockPlatform();
+    const options = dagOptions({
+      deps,
+      platform,
+      cwd: testDir,
+      workflowRun: makeWorkflowRun('fan-boundary-errors'),
+      workflow: {
+        name: 'fan-boundary-errors',
+        nodes: [
+          {
+            id: 'fan',
+            kind: 'compose_fan_out',
+            include: 'compose-blk',
+            fan_out: { items: '[1,2]', as: 'item', max_parallel: 2, join: 'all_done' },
+          },
+        ],
+      },
+    });
+    await executeDagWorkflow(options);
+    const skips = eventsOf(deps.store).filter(e => e.event_type === 'node_skipped');
+    expect(skips).toHaveLength(2);
+    const entryFailures = eventsOf(deps.store).filter(
+      e => e.event_type === 'node_failed' && e.step_name.endsWith('__entry')
+    );
+    expect(entryFailures).toHaveLength(2);
+    for (const failure of entryFailures) {
+      expect(failure.data.error).toContain('cannot evaluate when:');
+      expect(failure.data.error).toContain('resolved to an object');
+    }
+    const owners = new Set(
+      skips.map(
+        e =>
+          readNodeRecordEvent({ workflow_run_id: options.workflowRun.id, ...e })?.data.cause
+            ?.boundary?.includeId
+      )
+    );
+    expect(owners).toEqual(
+      new Set(
+        buildInstanceSnapshots([1, 2]).map(snapshot => `//fan/${snapshot.identity}__cycle.inc`)
+      )
+    );
+    for (const event of skips)
+      expect(event.data).toMatchObject({
+        reason: 'when_condition_parse_error',
+        cause: {
+          kind: 'condition_parse_error',
+          expr: "$source.output.route == 'go'",
+          boundary: { workflow: 'error-leaf' },
+        },
+      });
+    const warnings = () =>
+      deliveredMessages(platform).filter(message => message.startsWith("Include '"));
+    expect(warnings()).toHaveLength(2);
+    for (const owner of owners)
+      expect(
+        warnings().filter(message =>
+          message.startsWith(`Include '${owner}' (workflow 'error-leaf'):`)
+        )
+      ).toHaveLength(1);
+    await executeDagWorkflow(options);
+    expect(warnings()).toHaveLength(2);
+  });
+
+  // The failing include as the sink; a direct dependent whose skipped sibling is listed first;
+  // a mix of a direct and a bridged path; and a purely transitive path in reverse order.
+  for (const [downstream, dependencies] of [
+    [0, ['review_qa']],
+    [1, ['closed', 'review_qa']],
+    [2, ['closed', 'bridge']],
+    [3, ['review_qa', 'closed']],
+  ] as const) {
+    for (const join of ['all_success', 'all_done'] as const) {
+      it(`settles a boundary evaluation error at the primary sink as failed (${join}, downstream: ${downstream}, dependencies: ${dependencies.join(',')})`, async () => {
+        await writeBlock(
+          'name: error-leaf\ndescription: leaf\nnodes:\n  - id: work\n    bash: exit 99',
+          'error-leaf'
+        );
+        await writeBlock(`name: compose-blk
+description: block
+mutates_checkout: false
+nodes:
+  - id: source
+    bash: printf '%s' '{"route":{}}'
+  - id: review_qa
+    include: error-leaf
+    depends_on: [source]
+    when: "$source.output.route == 'go'"
+${
+  dependencies.some(id => id === 'closed')
+    ? `  - id: closed
+    bash: exit 99
+    depends_on: [source]
+    when: "$source.output == 'closed'"
+`
+    : ''
+}
+${
+  downstream >= 2
+    ? `  - id: bridge
+    bash: exit 99
+    depends_on: [${downstream === 3 ? dependencies.join(', ') : 'review_qa'}]
+`
+    : ''
+}
+${
+  downstream > 0
+    ? `  - id: result
+    bash: exit 99
+    depends_on: [${downstream === 3 ? 'bridge' : dependencies.join(', ')}]
+`
+    : ''
+}`);
+        const deps = createMockDeps();
+        const platform = createMockPlatform();
+        const options = dagOptions({
+          deps,
+          platform,
+          cwd: testDir,
+          workflowRun: makeWorkflowRun(`sink-boundary-${join}`),
+          workflow: {
+            name: 'sink-boundary',
+            nodes: [
+              {
+                id: 'fan',
+                kind: 'compose_fan_out',
+                include: 'compose-blk',
+                fan_out: { items: '[1,2]', as: 'item', join, max_parallel: 2 },
+              },
+            ],
+          },
+        });
+        await executeDagWorkflow(options);
+        const events = eventsOf(deps.store);
+        if (downstream) {
+          expect(
+            events.find(
+              e =>
+                e.event_type === 'node_skipped' &&
+                e.step_name.endsWith(`fan__${buildInstanceSnapshots([1])[0].identity}__result`)
+            )?.data.cause
+          ).toMatchObject({
+            kind: 'upstream_failed',
+            origin: `fan__${buildInstanceSnapshots([1])[0].identity}__review_qa__work`,
+          });
+        }
+        const failures = events.filter(
+          e => e.event_type === 'node_failed' && e.data.type === 'compose_fan_out_instance'
+        );
+        expect(failures).toHaveLength(2);
+        for (const snapshot of buildInstanceSnapshots([1, 2])) {
+          const failure = failures.find(e => e.step_name.endsWith(`__${snapshot.identity}`));
+          expect(failure?.data.error).toContain('cannot evaluate when:');
+          expect(failure?.data.error).toContain('resolved to an object');
+          expect(failure?.data.error).toContain("source.output.route == 'go'");
+          expect(failure?.data.error).toContain(`//fan/${snapshot.identity}__["review_qa"]`);
+          expect(failure?.data.error).not.toContain('automatic replay is unsafe');
+        }
+        const fan = events.find(
+          e =>
+            e.step_name === 'fan' &&
+            e.event_type === (join === 'all_done' ? 'node_completed' : 'node_failed')
+        );
+        expect(fan).toBeDefined();
+        expect(JSON.stringify(fan?.data)).toContain('cannot evaluate when:');
+        const failuresReported = deliveredMessages(platform).filter(
+          m => m.startsWith("Node '") && m.includes('failed before execution:')
+        );
+        expect(failuresReported).toHaveLength(2);
+        for (const message of failuresReported) expect(message).toContain('review_qa');
+      });
+    }
+  }
 
   for (const scenario of ['parallel sibling', 'usage read failure', 'usage write failure']) {
     it(`preserves an unreadable parent after settling work (${scenario})`, async () => {
@@ -575,6 +786,16 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
         '    trigger_rule: all_done',
       ],
     ],
+    [
+      'and a codex all_done node hit the same limit',
+      [
+        '  - id: record',
+        "    prompt: 'record $work.output'",
+        '    provider: codex',
+        '    depends_on: [work]',
+        '    trigger_rule: all_done',
+      ],
+    ],
   ])(
     'waits on the quota reset when a composed instance node reports quota_exhausted %s',
     async (_, reader) => {
@@ -634,6 +855,18 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
         expect.objectContaining({ kind: 'quota', nodeId: 'fan', resumeAt: resetAt }),
         { kind: 'started', stepName: 'fan' }
       );
+      // The fan-out is bound to no provider and no record says whose limit it forwarded, so
+      // its wait names none: never the provider of another node that hit an equal limit.
+      const failedRecords = persistedEvents(store)
+        .filter(event => event.event_type === 'node_failed')
+        .map(event => ({ step_name: event.step_name ?? null, data: event.data ?? {} }));
+      expect(
+        limitFailureProvider(
+          new Map([['compose-quota-run', failedRecords]]),
+          'compose-quota-run',
+          'fan'
+        )
+      ).toBeUndefined();
     }
   );
 
@@ -1127,6 +1360,75 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
     expect(eventsOf(mockDeps.store).some(e => e.step_name.startsWith(composeScope()))).toBe(false);
   });
 
+  // The block's command body is resolved for each instance as it composes. A missing one
+  // fails the instance before any provider call; it is a node failure at run time, not a
+  // load refusal (#6843). A present one reaches the provider with its body.
+  it.each(['missing', 'present'])(
+    'composes a fan-out instance from a %s command file',
+    async scenario => {
+      await writeBlock(
+        [
+          'name: compose-blk',
+          'description: test block',
+          'mutates_checkout: false',
+          'inputs:',
+          '  item: { required: false }',
+          'nodes:',
+          '  - id: ask',
+          '    command: review-item',
+        ].join('\n')
+      );
+      if (scenario === 'present') {
+        await mkdir(join(testDir, '.archon', 'commands'), { recursive: true });
+        await writeFile(
+          join(testDir, '.archon', 'commands', 'review-item.md'),
+          'Review $INPUTS.item'
+        );
+      }
+      const mockDeps = createMockDeps();
+
+      await executeDagWorkflow(
+        dagOptions({
+          deps: mockDeps,
+          platform: createMockPlatform(),
+          conversationId: 'conv-compose',
+          cwd: testDir,
+          workflow: {
+            name: 'compose-parent',
+            nodes: [
+              { id: 'list', kind: 'exec', runtime: 'sh', script: `echo '["a"]'` },
+              {
+                id: 'fan',
+                kind: 'compose_fan_out',
+                include: 'compose-blk',
+                depends_on: ['list'],
+                fan_out: {
+                  items: '$list.output',
+                  as: 'item',
+                  max_parallel: 1,
+                  join: 'all_success',
+                },
+              },
+            ],
+          },
+          workflowRun: makeWorkflowRun(`compose-${scenario}-command-id`),
+        })
+      );
+
+      const failed = eventsOf(mockDeps.store).find(
+        e => e.event_type === 'node_failed' && e.step_name === 'fan'
+      );
+      if (scenario === 'missing') {
+        expect(String(failed?.data.error)).toContain("command 'review-item'");
+        expect(mockSendQueryDag).not.toHaveBeenCalled();
+      } else {
+        // The instance composed and sent its body; how the shared provider mock answers
+        // is another test's concern.
+        expect(String(mockSendQueryDag.mock.calls[0]?.[0])).toContain('Review a');
+      }
+    }
+  );
+
   it('fails the node under join: all_success when an instance fails', async () => {
     await writeBlock(
       'name: compose-blk\ndescription: test block\nmutates_checkout: false\nnodes:\n  - id: work\n    bash: "exit 1"'
@@ -1164,7 +1466,7 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
     expect(String(failed?.data.error)).toContain('all_success');
   });
 
-  it('represents a partial failure as archon_failed markers under the default all_done join', async () => {
+  it('represents a partial failure as archon_failed markers under all_done and says so in chat', async () => {
     await writeBlock(
       [
         'name: compose-blk',
@@ -1191,7 +1493,7 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
               id: 'list',
               kind: 'exec',
               runtime: 'sh',
-              script: `echo '${JSON.stringify(['keep', 'drop'])}'`,
+              script: `echo '${JSON.stringify(['keep', 'drop', 'keep'])}'`,
             },
             {
               id: 'fan',
@@ -1213,6 +1515,14 @@ describe('executeDagWorkflow -- composed fan-out (include + fan_out, #2512)', ()
     const aggregate = JSON.parse(String(wrapper?.data.node_output)) as Array<unknown>;
     expect(aggregate[0]).toBe('ok');
     expect((aggregate[1] as { archon_failed?: boolean })?.archon_failed).toBe(true);
+    expect(aggregate[2]).toBe('ok');
+    // Compose stores no per-slot record (#7122 keeps it that way).
+    expect(wrapper?.data).not.toHaveProperty('fan_out_outcome');
+    const unfinished = deliveredMessages(platform).filter(message =>
+      message.includes('completed with unfinished instances')
+    );
+    expect(unfinished).toHaveLength(1);
+    expect(unfinished[0]).toContain('1 of 3 instances did not complete');
   });
 
   it('resolves a nested deferred compose_fan_out inside the target block (#2512 instance expansion)', async () => {

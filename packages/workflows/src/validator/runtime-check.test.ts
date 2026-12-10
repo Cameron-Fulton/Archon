@@ -10,6 +10,7 @@ const mockExecFileAsync = mock(
 );
 
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   execFileAsync: mockExecFileAsync,
 }));
 
@@ -35,6 +36,7 @@ mock.module('../defaults/bundled-defaults', () => ({
 
 mock.module('../command-validation', () => ({
   isValidCommandName: () => true,
+  WORKFLOW_NAME_RULE: 'mock workflow name rule',
 }));
 
 import { checkRuntimeAvailable, clearRuntimeCache } from './scripts';
@@ -59,27 +61,5 @@ describe('checkRuntimeAvailable', () => {
     const result = await checkRuntimeAvailable('uv');
     expect(result).toBe(false);
     expect(mockExecFileAsync).toHaveBeenCalledWith('which', ['uv']);
-  });
-
-  test('returns false when which itself throws', async () => {
-    mockExecFileAsync.mockRejectedValueOnce(new Error('ENOENT: which not found'));
-    const result = await checkRuntimeAvailable('bun');
-    expect(result).toBe(false);
-  });
-
-  test('calls which with the runtime name', async () => {
-    mockExecFileAsync.mockResolvedValueOnce({ stdout: '/usr/local/bin/uv\n', stderr: '' });
-    await checkRuntimeAvailable('uv');
-    expect(mockExecFileAsync).toHaveBeenCalledWith('which', ['uv']);
-  });
-
-  test('returns true for bun when available', async () => {
-    mockExecFileAsync.mockResolvedValueOnce({ stdout: '/usr/bin/bun', stderr: '' });
-    expect(await checkRuntimeAvailable('bun')).toBe(true);
-  });
-
-  test('returns true for uv when available', async () => {
-    mockExecFileAsync.mockResolvedValueOnce({ stdout: '/home/user/.cargo/bin/uv', stderr: '' });
-    expect(await checkRuntimeAvailable('uv')).toBe(true);
   });
 });

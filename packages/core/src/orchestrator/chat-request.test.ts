@@ -13,11 +13,9 @@ import {
   mockGenerateAndSetTitle,
   mockGetOrCreateConversation,
   mockGetRecentWorkflowResultMessages,
-  mockGetUserAiPrefsDb,
-  mockIsPerUserProviderKeysEnabled,
+  mockRequireUserAiPrefs,
   mockIsRegisteredProvider,
   mockListCodebases,
-  mockListUserProviderKeys,
   mockLoadConfig,
   mockLogger,
   mockParseCommand,
@@ -25,9 +23,16 @@ import {
   mockStoredProviderCredentials,
   operator,
 } from '../test/orchestrator-agent-harness';
+import { serializeLoggedError } from '../../../paths/src/log-error-serializer';
 import { handleMessage } from './orchestrator-agent';
-import { resolveChatModelRequest, resolveTitleRequest } from './chat-request';
-import { buildAiProfile } from '@archon/workflows/model-validation';
+import { resolveChatModelRequest, resolveTitleRequest, titleRequestOptions } from './chat-request';
+import { buildBaseAiProfile, UserAiPrefsError } from '@archon/workflows/base-ai-profile';
+import type { UserAiPrefs } from '../db/user-ai-prefs-store';
+import {
+  buildAiProfile,
+  TierResolutionError,
+  resolveInstallModel,
+} from '@archon/workflows/model-validation';
 
 // ─── resolveUserProviderEnvForChat — per-user credential injection ────────────
 
@@ -53,14 +58,13 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
     mockStoredProviderCredentials.mockReset();
     mockStoredProviderCredentials.mockImplementation(async () => []);
     mockChatVendor.mockReset();
-    mockListUserProviderKeys.mockClear();
     mockChatVendor.mockImplementation(() => 'anthropic');
     mockIsRegisteredProvider.mockReset();
     mockIsRegisteredProvider.mockImplementation(() => true);
-    mockIsPerUserProviderKeysEnabled.mockReset();
-    mockIsPerUserProviderKeysEnabled.mockImplementation(() => true);
     mockGenerateAndSetTitle.mockReset();
     mockGenerateAndSetTitle.mockImplementation(() => Promise.resolve());
+    mockRequireUserAiPrefs.mockReset();
+    mockRequireUserAiPrefs.mockImplementation(async () => ({}));
   });
 
   test('injects api_key env vars from a connected provider', async () => {
@@ -78,20 +82,6 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
     expect(requestOptions?.userCredentialEnvKeys).toEqual(['OPENROUTER_API_KEY']);
     expect(requestOptions?.env).toMatchObject({ OPENROUTER_API_KEY: 'or-key' });
     expect(requestOptions?.protectedEnvKeys).toEqual(['OPENROUTER_API_KEY']);
-  });
-
-  test('a Claude subscription reaches chat only as CLAUDE_CODE_OAUTH_TOKEN; Pi gets no ANTHROPIC_OAUTH_TOKEN', async () => {
-    mockStoredProviderCredentials.mockResolvedValue([
-      {
-        provider: 'anthropic',
-        cred: { kind: 'oauth', oauthApiKey: 'sk-ant-oat01-x', rawCreds: {} },
-      },
-    ]);
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', { actor: operator });
-    const requestOptions = mockSendQuery.mock.calls[0]?.[3] as { env?: Record<string, string> };
-    expect(requestOptions?.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-x' });
-    expect(requestOptions?.env).not.toHaveProperty('ANTHROPIC_OAUTH_TOKEN');
   });
 
   test('title generation receives the per-user env bag (#1984)', async () => {
@@ -115,29 +105,6 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
       | undefined;
     expect(titleOptions?.env).toMatchObject({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-x' });
     expect(titleOptions?.protectedEnvKeys).toEqual(['CLAUDE_CODE_OAUTH_TOKEN']);
-  });
-
-  test('a ChatGPT subscription reaches chat as the in-memory Codex login env, with no CODEX_HOME', async () => {
-    mockStoredProviderCredentials.mockResolvedValue([
-      {
-        provider: 'openai',
-        cred: { kind: 'oauth', oauthApiKey: 'tok', rawCreds: { access: 'tok', accountId: 'acct' } },
-      },
-    ]);
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', { actor: operator });
-    const requestOptions = mockSendQuery.mock.calls[0]?.[3] as
-      | { env?: Record<string, string>; protectedEnvKeys?: string[] }
-      | undefined;
-    expect(requestOptions?.env).toMatchObject({
-      ARCHON_CODEX_CHATGPT_ACCESS_TOKEN: 'tok',
-      ARCHON_CODEX_CHATGPT_ACCOUNT_ID: 'acct',
-    });
-    expect(requestOptions?.protectedEnvKeys).toEqual([
-      'ARCHON_CODEX_CHATGPT_ACCESS_TOKEN',
-      'ARCHON_CODEX_CHATGPT_ACCOUNT_ID',
-    ]);
-    expect(requestOptions?.env?.CODEX_HOME).toBeUndefined();
   });
 
   test('skips one broken credential but includes remaining providers', async () => {
@@ -180,8 +147,7 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
     await handleMessage(platform, 'conv-1', 'hello', { actor: operator });
     expect(mockSendQuery).not.toHaveBeenCalled();
     const sent = sentText(platform);
-    expect(sent).toContain('Your connected openai credential cannot be used');
-    expect(sent).toContain('reconnect it with `archon ai login openai`');
+    expect(sent).toContain('archon ai login openai');
     expect(sent).not.toContain('sub-access');
   });
 
@@ -267,52 +233,30 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
     expect(mockSendQuery).toHaveBeenCalledTimes(1);
   });
 
-  test('skips injection when feature is disabled', async () => {
-    // Persistent (not Once): the flag is install-level and read more than once
-    // per turn (creator-fallback warn guard + the env seam itself).
-    mockIsPerUserProviderKeysEnabled.mockReturnValue(false);
-    mockStoredProviderCredentials.mockResolvedValue([
-      { provider: 'openrouter', cred: { kind: 'api_key', apiKey: 'or-key' } },
+  // The conversation row's user_id is the creator ('u-test'); a turn runs as its sender
+  // (#1976), else the creator, and prefs and credentials must use the same identity.
+  test.each([
+    ['the sender', { kind: 'user', userId: 'sender-2' } as const, 'sender-key', 'sonnet'],
+    ['the creator when there is no sender', operator, 'creator-key', 'haiku'],
+  ])('prefs and credentials both come from %s', async (_case, actor, key, model) => {
+    mockStoredProviderCredentials.mockImplementation(async userId => [
+      {
+        provider: 'openrouter',
+        cred: { kind: 'api_key', apiKey: userId === 'sender-2' ? 'sender-key' : 'creator-key' },
+      },
     ]);
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', { actor: operator });
-    expect(mockListUserProviderKeys).not.toHaveBeenCalled();
-  });
-
-  test('resolves credentials from the SENDER, not the conversation creator (#1976)', async () => {
-    // beforeEach sets the conversation row's user_id to 'u-test' (the creator).
-    // A different sender on this turn must use their OWN credentials — never
-    // the creator's.
-    mockStoredProviderCredentials.mockResolvedValue([
-      { provider: 'openrouter', cred: { kind: 'api_key', apiKey: 'sender-key' } },
-    ]);
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', {
-      actor: { kind: 'user', userId: 'sender-2' },
-    });
-    expect(mockListUserProviderKeys).toHaveBeenCalledWith('sender-2');
-    expect(mockListUserProviderKeys).not.toHaveBeenCalledWith('u-test');
-  });
-
-  test('falls back to the conversation creator for credentials when no sender (S1)', async () => {
-    // Pins the env seam's fallback ARGUMENT — the prefs seam already asserts
-    // its fallback attribution; without this, a regression of the env seam to
-    // `undefined` would slip through the mock unnoticed.
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', { actor: operator });
-    expect(mockListUserProviderKeys).toHaveBeenCalledWith('u-test');
-  });
-
-  test('prefs and credentials resolve to the SAME identity in a single turn (S1)', async () => {
-    // Guards seam divergence: each seam's revert is caught individually, but
-    // one seam silently using a different identity than the other is not.
-    mockGetUserAiPrefsDb.mockClear();
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'hello', {
-      actor: { kind: 'user', userId: 'sender-2' },
-    });
-    expect(mockGetUserAiPrefsDb).toHaveBeenCalledWith('sender-2');
-    expect(mockListUserProviderKeys).toHaveBeenCalledWith('sender-2');
+    mockRequireUserAiPrefs.mockImplementation(async userId => ({
+      tiers: {
+        large: { provider: 'claude', model: userId === 'sender-2' ? 'sonnet' : 'haiku' },
+      },
+    }));
+    await handleMessage(makePlatform(), 'conv-1', 'hello', { actor });
+    const requestOptions = mockSendQuery.mock.calls[0]?.[3] as {
+      env?: Record<string, string>;
+      model?: string;
+    };
+    expect(requestOptions?.env?.OPENROUTER_API_KEY).toBe(key);
+    expect(requestOptions?.model).toBe(model);
   });
 });
 
@@ -320,63 +264,10 @@ describe('resolveUserProviderEnvForChat — chat env injection', () => {
 
 describe('per-user AI prefs in chat + tier-fallback nudge', () => {
   beforeEach(() => {
-    mockGetUserAiPrefsDb.mockClear();
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({}));
+    mockRequireUserAiPrefs.mockClear();
+    mockRequireUserAiPrefs.mockImplementation(async () => ({}));
     mockSendQuery.mockClear();
     mockParseCommand.mockReturnValue({ command: '', args: [] });
-  });
-
-  test("a user's tier override wins for the chat model", async () => {
-    mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
-    );
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({
-      tiers: { large: { provider: 'codex', model: 'gpt-5.5' } },
-    }));
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
-
-    expect(mockGetUserAiPrefsDb).toHaveBeenCalledWith('user-9');
-    const requestOptions = mockSendQuery.mock.calls[0][3] as Record<string, unknown>;
-    expect(requestOptions.model).toBe('gpt-5.5');
-  });
-
-  test('prefs are not consulted when the conversation has no user_id', async () => {
-    mockGetOrCreateConversation.mockReturnValueOnce(Promise.resolve(makeConversation()));
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
-
-    expect(mockGetUserAiPrefsDb).not.toHaveBeenCalled();
-  });
-
-  test("the sender's prefs win over the conversation creator's (#1976)", async () => {
-    // Multi-user thread: the conversation row carries the FIRST creator, but
-    // the turn must execute with the SENDER's prefs (mirrors the workflow
-    // executor's run-starter resolution).
-    mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ user_id: 'creator-1' } as Partial<Conversation>))
-    );
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', {
-      actor: { kind: 'user', userId: 'sender-2' },
-    });
-
-    expect(mockGetUserAiPrefsDb).toHaveBeenCalledWith('sender-2');
-    expect(mockGetUserAiPrefsDb).not.toHaveBeenCalledWith('creator-1');
-  });
-
-  test('falls back to conversation.user_id when the context has no sender', async () => {
-    mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ user_id: 'creator-1' } as Partial<Conversation>))
-    );
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
-
-    expect(mockGetUserAiPrefsDb).toHaveBeenCalledWith('creator-1');
   });
 
   test("per-user default provider wins over the conversation's stored assistant (#2241 chain)", async () => {
@@ -385,7 +276,7 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
     mockGetOrCreateConversation.mockReturnValueOnce(
       Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
     );
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({ defaultProvider: 'codex' }));
+    mockRequireUserAiPrefs.mockImplementation(async () => ({ defaultProvider: 'codex' }));
     mockLogger.info.mockClear();
 
     const platform = makePlatform();
@@ -405,7 +296,7 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
     const platform = makePlatform();
     await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
 
-    expect(mockGetUserAiPrefsDb).not.toHaveBeenCalled();
+    expect(mockRequireUserAiPrefs).not.toHaveBeenCalled();
     expect(chatDispatchLogs()[0]?.provider).toBe('codex');
   });
 
@@ -413,7 +304,7 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
     mockGetOrCreateConversation.mockReturnValueOnce(
       Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
     );
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({
+    mockRequireUserAiPrefs.mockImplementation(async () => ({
       tiers: { large: { provider: 'codex', model: 'gpt-5.5' } },
     }));
     mockLogger.info.mockClear();
@@ -432,57 +323,62 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
     expect(JSON.stringify(logs[0])).not.toContain('secret prompt text');
   });
 
-  test('structurally invalid stored prefs degrade to config-only (chat still answers)', async () => {
+  test.each([
+    ['unreadable', () => new Error('db down'), 'archon doctor'],
+    [
+      'not valid',
+      () => new UserAiPrefsError('aliases', new Error('stored detail')),
+      'archon ai alias unset',
+    ],
+  ])(
+    'stored preferences that are %s refuse the turn and name the fix',
+    async (_case, error, fix) => {
+      mockGetOrCreateConversation.mockReturnValueOnce(
+        Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
+      );
+      mockRequireUserAiPrefs.mockRejectedValueOnce(error());
+
+      const platform = makePlatform();
+      await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
+
+      expect(mockSendQuery).not.toHaveBeenCalled();
+      const sent = JSON.stringify((platform.sendMessage as ReturnType<typeof mock>).mock.calls);
+      expect(sent).toContain(fix);
+      expect(sent).not.toContain('db down');
+      expect(sent).not.toContain('stored detail');
+    }
+  );
+
+  test('a new chat replies on its own tier without a title when the title needs a broken default', async () => {
     mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
+      Promise.resolve(makeConversation({ user_id: 'user-9', title: null }))
     );
-    // An alias without the '@' prefix makes buildAiProfile throw.
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({
-      aliases: { fast: { provider: 'claude', model: 'haiku' } },
-    }));
+    mockRequireUserAiPrefs.mockResolvedValueOnce({
+      tiers: { large: { provider: 'claude', model: 'opus' } },
+      unusableDefault: new UserAiPrefsError('default provider or model', new Error('x')),
+    });
+    mockGenerateAndSetTitle.mockClear();
 
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
+    await handleMessage(makePlatform(), 'conv-1', 'Hello', { actor: operator });
 
-    // Degraded to the config profile — the chat turn still reached the AI.
-    expect(mockSendQuery).toHaveBeenCalled();
+    expect(mockSendQuery).toHaveBeenCalledTimes(1);
+    expect(mockGenerateAndSetTitle).not.toHaveBeenCalled();
   });
 
-  test('profile-invalid log attributes the EXECUTION identity, not the creator (S1)', async () => {
+  // The creator fallback is for a turn with no sender, not for one that could not be read.
+  test('a sender whose record could not be read refuses the turn', async () => {
+    mockRequireUserAiPrefs.mockClear();
     mockGetOrCreateConversation.mockReturnValueOnce(
       Promise.resolve(makeConversation({ user_id: 'creator-1' } as Partial<Conversation>))
     );
-    // Sender's stored prefs are corrupt → buildAiProfile throws → degrade path
-    // logs the identity whose prefs were at fault: the sender.
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({
-      aliases: { fast: { provider: 'claude', model: 'haiku' } },
-    }));
-    mockLogger.error.mockClear();
-
     const platform = makePlatform();
     await handleMessage(platform, 'conv-1', 'Hello', {
-      actor: { kind: 'user', userId: 'sender-2' },
+      actor: { kind: 'unresolved', error: new Error('db down') },
     });
-
-    const invalidLog = mockLogger.error.mock.calls.find(
-      c => c[1] === 'orchestrator.user_ai_prefs_profile_invalid'
-    ) as [Record<string, unknown>, string] | undefined;
-    expect(invalidLog).toBeDefined();
-    expect(invalidLog?.[0].userId).toBe('sender-2');
-  });
-
-  test('a prefs DB failure falls back to config-only (chat still answers)', async () => {
-    mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ user_id: 'user-9' } as Partial<Conversation>))
-    );
-    mockGetUserAiPrefsDb.mockImplementation(async () => {
-      throw new Error('db down');
-    });
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
-
-    expect(mockSendQuery).toHaveBeenCalled();
+    expect(mockSendQuery).not.toHaveBeenCalled();
+    expect(mockRequireUserAiPrefs).not.toHaveBeenCalled();
+    const sent = JSON.stringify((platform.sendMessage as ReturnType<typeof mock>).mock.calls);
+    expect(sent).toContain('archon doctor');
   });
 
   test("nudges once per conversation (not per message) when tier 'large' falls back", async () => {
@@ -539,7 +435,7 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
         } as Partial<Conversation>)
       )
     );
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({
+    mockRequireUserAiPrefs.mockImplementation(async () => ({
       tiers: { large: { provider: 'claude', model: 'opus' } },
     }));
 
@@ -553,21 +449,6 @@ describe('per-user AI prefs in chat + tier-fallback nudge', () => {
     expect(sendCalls.some(c => c[1].includes("isn't configured"))).toBe(false);
     const requestOptions = mockSendQuery.mock.calls[0][3] as Record<string, unknown>;
     expect(requestOptions.model).toBe('opus');
-  });
-
-  test('no nudge when the large tier resolves exactly', async () => {
-    mockGetOrCreateConversation.mockReturnValueOnce(
-      Promise.resolve(makeConversation({ ai_assistant_type: 'claude' }))
-    );
-
-    const platform = makePlatform();
-    await handleMessage(platform, 'conv-1', 'Hello', { actor: operator });
-
-    const sendCalls = (platform.sendMessage as ReturnType<typeof mock>).mock.calls as unknown as [
-      string,
-      string,
-    ][];
-    expect(sendCalls.some(c => c[1].includes("isn't configured"))).toBe(false);
   });
 });
 
@@ -632,17 +513,36 @@ describe('resolveChatModelRequest', () => {
     expect(req.model).toBe('gpt-5.5');
   });
 
-  test('an unresolvable default_model ref degrades to the large tier (never breaks chat)', () => {
-    const profile = buildAiProfile('claude');
-    const req = resolveChatModelRequest(
-      profile,
-      'claude',
-      { defaultProvider: 'claude', defaultModel: '@deleted-alias' },
-      emptyConfig
-    );
-    expect(req.provider).toBe('claude');
-    expect(req.model).toBe('opus');
-    expect(req.matchedTier).toBe('large');
+  test('an unresolvable default_model ref refuses without putting the pin in the log', () => {
+    let error: unknown;
+    try {
+      resolveChatModelRequest(
+        buildAiProfile('claude'),
+        'claude',
+        { defaultProvider: 'claude', defaultModel: '@private-pin' },
+        emptyConfig
+      );
+    } catch (caught) {
+      error = caught;
+    }
+    if (!(error instanceof UserAiPrefsError)) throw new Error('expected a refusal');
+    expect(error.fix).toContain('archon ai default');
+    const logged = JSON.stringify(serializeLoggedError(error));
+    expect(logged).toContain('UserAiPrefsError');
+    expect(logged).not.toContain('private-pin');
+  });
+
+  test('an unusable stored default refuses a model pin and an unbound tier, not a bound one', () => {
+    const unusableDefault = new UserAiPrefsError('default provider or model', new Error('x'));
+    const chat = (prefs: UserAiPrefs) => {
+      const stored = { ...prefs, unusableDefault };
+      const profile = buildBaseAiProfile(stored, { assistant: 'claude' });
+      return resolveChatModelRequest(profile, 'claude', stored, emptyConfig);
+    };
+    const tiers = { large: { provider: 'codex', model: 'gpt-5.5' } };
+    expect(() => chat({})).toThrow(unusableDefault);
+    expect(() => chat({ tiers, defaultModel: 'm' })).toThrow(unusableDefault);
+    expect(chat({ tiers })).toMatchObject(tiers.large);
   });
 
   test('install assistants.<p>.model outranks the BUILT-IN large tier default', () => {
@@ -658,6 +558,31 @@ describe('resolveChatModelRequest', () => {
     );
     expect(req.provider).toBe('claude');
     expect(req.model).toBe('sonnet');
+  });
+
+  test('install assistants.<p>.model as a ref resolves as it does for a workflow node', () => {
+    const profile = buildAiProfile('claude', {
+      globalAliases: { '@fast': { provider: 'codex', model: 'gpt-5.5' } },
+    });
+    const chat = (model: string) =>
+      resolveChatModelRequest(
+        profile,
+        'claude',
+        {},
+        {
+          assistants: { claude: { model }, codex: {} },
+          tiers: undefined,
+        }
+      );
+    expect(chat('@fast')).toMatchObject({ provider: 'codex', model: 'gpt-5.5' });
+    let refusal = '';
+    try {
+      resolveInstallModel(profile, 'claude', '@missing');
+    } catch (error) {
+      refusal = (error as Error).message;
+    }
+    expect(refusal).toContain('@missing');
+    expect(() => chat('@missing')).toThrow(refusal);
   });
 
   test('a CONFIGURED large tier beats install assistants.<p>.model', () => {
@@ -715,6 +640,53 @@ describe('resolveChatModelRequest', () => {
     );
     expect(req.model).toBe('sonnet');
   });
+
+  describe('provider without built-in tier defaults and no tier configured (pi)', () => {
+    const piConfig = (model?: string) => ({
+      assistants: { claude: {}, codex: {}, pi: model === undefined ? {} : { model } },
+      tiers: undefined,
+    });
+    const thrownBy = (fn: () => unknown): Error => {
+      try {
+        fn();
+      } catch (err) {
+        return err as Error;
+      }
+      throw new Error('expected a throw');
+    };
+
+    // Tiers are the one contract chat resolves through (#3007): the install model never
+    // stands in for a missing tier, whether it is concrete, 'inherit' or unset.
+    test.each([['litellm/qwen3.6-chat'], ['inherit'], [undefined]])(
+      'chat raises the tier error naming large, chat and Settings (install model %p)',
+      model => {
+        const err = thrownBy(() =>
+          resolveChatModelRequest(buildAiProfile('pi'), 'pi', {}, piConfig(model))
+        );
+        expect(err).toBeInstanceOf(TierResolutionError);
+        expect(err.message).toContain("'large' model tier (used for chat)");
+      }
+    );
+
+    test.each([['litellm/qwen3.6-chat'], ['inherit'], [undefined]])(
+      'titles raise the tier error naming small, titles and Settings (install model %p)',
+      model => {
+        const err = thrownBy(() =>
+          titleRequestOptions(buildAiProfile('pi'), 'pi', piConfig(model))
+        );
+        expect(err).toBeInstanceOf(TierResolutionError);
+        expect(err.message).toContain("'small' model tier (used for conversation titles)");
+      }
+    );
+
+    test('a configured tier resolves as before', () => {
+      const tiers = { large: { provider: 'pi', model: 'ollama/qwen3-coder:480b' } };
+      const profile = buildAiProfile('pi', { repoTiers: tiers });
+      const req = resolveChatModelRequest(profile, 'pi', {}, { ...piConfig(), tiers });
+      expect(req.model).toBe('ollama/qwen3-coder:480b');
+      expect(req.matchedTier).toBe('large');
+    });
+  });
 });
 
 // ─── resolveTitleRequest (#1855): small-tier title generation ────────────────
@@ -730,19 +702,19 @@ describe('resolveTitleRequest', () => {
         })
       )
     );
-    mockGetUserAiPrefsDb.mockReset();
-    mockGetUserAiPrefsDb.mockImplementation(async () => ({}));
+    mockRequireUserAiPrefs.mockReset();
+    mockRequireUserAiPrefs.mockImplementation(async () => ({}));
   });
 
   test('resolves the built-in codex small tier instead of the raw config-default model', async () => {
     const req = await resolveTitleRequest('codex');
 
-    expect(req.provider).toBe('codex');
+    expect(req?.provider).toBe('codex');
     // Built-in codex small tier — NOT the (ChatGPT-plan-unsupported) assistants default.
-    expect(req.options.model).toBe(buildAiProfile('codex').aliases.small?.model);
-    expect(req.options.assistantConfig).toEqual({ model: 'gpt-5.3-codex' });
+    expect(req?.options.model).toBe(buildAiProfile('codex').aliases.small?.model);
+    expect(req?.options.assistantConfig).toEqual({ model: 'gpt-5.3-codex' });
     // Built-in tiers carry no effort — the provider's default reasoning applies.
-    expect(req.options.nodeConfig).toBeUndefined();
+    expect(req?.options.nodeConfig).toBeUndefined();
   });
 
   // #2556: preset effort rides the one nodeConfig channel on every provider.
@@ -758,8 +730,8 @@ describe('resolveTitleRequest', () => {
 
     const req = await resolveTitleRequest('codex');
 
-    expect(req.options.model).toBe('test-small-model');
-    expect(req.options.nodeConfig).toEqual({ effort: 'minimal' });
+    expect(req?.options.model).toBe('test-small-model');
+    expect(req?.options.nodeConfig).toEqual({ effort: 'minimal' });
   });
 
   // The chat half of the shared `resolvePresetEffort` gate (#2556). Chat and the
@@ -781,11 +753,11 @@ describe('resolveTitleRequest', () => {
     try {
       const req = await resolveTitleRequest('codex');
 
-      expect(req.options.model).toBe('test-small-model');
+      expect(req?.options.model).toBe('test-small-model');
       // The tier still selects the model; only its effort is dropped, and it is
       // not quietly written onto the other channel either.
-      expect(req.options.nodeConfig?.effort).toBeUndefined();
-      expect(req.options.assistantConfig).toEqual({ model: 'gpt-5.3-codex' });
+      expect(req?.options.nodeConfig?.effort).toBeUndefined();
+      expect(req?.options.assistantConfig).toEqual({ model: 'gpt-5.3-codex' });
     } finally {
       capsMock.mockReturnValue({ ...DEFAULT_PROVIDER_CAPS });
     }
@@ -802,26 +774,20 @@ describe('resolveTitleRequest', () => {
 
     const req = await resolveTitleRequest('codex');
 
-    expect(req.provider).toBe('claude');
-    expect(req.options.model).toBe('haiku');
-    expect(req.options.assistantConfig).toEqual({});
+    expect(req?.provider).toBe('claude');
+    expect(req?.options.model).toBe('haiku');
+    expect(req?.options.assistantConfig).toEqual({});
   });
 
   test('per-user small tier participates when a userId is available', async () => {
-    mockGetUserAiPrefsDb.mockResolvedValueOnce({
+    mockRequireUserAiPrefs.mockResolvedValueOnce({
       tiers: { small: { provider: 'codex', model: 'gpt-5.4-mini' } },
     });
 
     const req = await resolveTitleRequest('codex', 'user-1');
 
-    expect(mockGetUserAiPrefsDb).toHaveBeenCalledWith('user-1');
-    expect(req.provider).toBe('codex');
-    expect(req.options.model).toBe('gpt-5.4-mini');
-  });
-
-  test('per-user prefs are NOT consulted without a userId', async () => {
-    await resolveTitleRequest('codex');
-    expect(mockGetUserAiPrefsDb).not.toHaveBeenCalled();
+    expect(req?.provider).toBe('codex');
+    expect(req?.options.model).toBe('gpt-5.4-mini');
   });
 
   test("a repo path loads that repo's tiers", async () => {
@@ -841,29 +807,22 @@ describe('resolveTitleRequest', () => {
 
     const req = await resolveTitleRequest('codex', undefined, '/repos/test-repo');
 
-    expect(req.provider).toBe('claude');
-    expect(req.options.model).toBe('haiku');
+    expect(req?.provider).toBe('claude');
+    expect(req?.options.model).toBe('haiku');
   });
 
   test('per-user default provider rebases the built-in tier defaults', async () => {
-    mockGetUserAiPrefsDb.mockResolvedValueOnce({ defaultProvider: 'claude' });
+    mockRequireUserAiPrefs.mockResolvedValueOnce({ defaultProvider: 'claude' });
 
     const req = await resolveTitleRequest('codex', 'user-1');
 
-    expect(req.provider).toBe('claude');
-    expect(req.options.model).toBe('haiku');
+    expect(req?.provider).toBe('claude');
+    expect(req?.options.model).toBe('haiku');
   });
 
-  test('structurally invalid stored prefs degrade to config-only resolution', async () => {
-    // Missing '@' prefix makes buildAiProfile throw for the user layer.
-    mockGetUserAiPrefsDb.mockResolvedValueOnce({
-      aliases: { fast: { provider: 'codex', model: 'gpt-5.5' } },
-    });
-
-    const req = await resolveTitleRequest('codex', 'user-1');
-
-    expect(req.provider).toBe('codex');
-    expect(req.options.model).toBe(buildAiProfile('codex').aliases.small?.model);
+  test('preferences that cannot be used skip the title instead of using the install model', async () => {
+    mockRequireUserAiPrefs.mockRejectedValueOnce(new Error('db down'));
+    expect(await resolveTitleRequest('codex', 'user-1')).toBeUndefined();
   });
 
   test('NEVER throws — config load failure falls back to the bare legacy request', async () => {

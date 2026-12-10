@@ -10,7 +10,7 @@ import { removeTempTree, skipCompiledBinaryTests, trackTempRoots } from '@archon
 import { receiptPath } from '@archon/plugin-manifest/store';
 import { claudeDescriptor } from '@archon/providers';
 import { pluginCommand } from './plugin';
-import { stagingName, type PluginEnvironment } from './plugin-common';
+import { stagingName, type PluginCommandEnvironment } from './plugin-common';
 import { parsePluginRef } from './plugin-source';
 
 // A local stand-in for GitHub: the repository is served over git's dumb HTTP
@@ -140,9 +140,12 @@ afterAll(async () => {
   await removeTempTree(fixtureRoot);
 });
 
-async function environment(overrides: Partial<PluginEnvironment> = {}): Promise<PluginEnvironment> {
+async function environment(
+  overrides: Partial<PluginCommandEnvironment> = {}
+): Promise<PluginCommandEnvironment> {
   const home = tempRoot(await mkdtemp(join(tmpdir(), 'plugin-install-home-')));
   return {
+    configPath: join(home, 'config.yaml'),
     pluginsDir: join(home, 'plugins'),
     archonVersion: '0.11.0',
     projectDir: home,
@@ -153,7 +156,7 @@ async function environment(overrides: Partial<PluginEnvironment> = {}): Promise<
 }
 
 async function run(
-  env: PluginEnvironment,
+  env: PluginCommandEnvironment,
   subcommand: string,
   ...args: string[]
 ): Promise<{ code: number; out: string; err: string }> {
@@ -191,11 +194,11 @@ async function snapshot(dir: string): Promise<Record<string, string>> {
   return files;
 }
 
-const receiptOf = async (env: PluginEnvironment): Promise<Record<string, unknown>> =>
+const receiptOf = async (env: PluginCommandEnvironment): Promise<Record<string, unknown>> =>
   JSON.parse(await readFile(receiptPath(env.pluginsDir, ID), 'utf8')) as Record<string, unknown>;
 
 /** Writes `{not json` as `id`'s receipt and returns its path. */
-async function breakReceipt(env: PluginEnvironment, id: string): Promise<string> {
+async function breakReceipt(env: PluginCommandEnvironment, id: string): Promise<string> {
   const file = receiptPath(env.pluginsDir, id);
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, '{not json');
@@ -235,7 +238,7 @@ describe.skipIf(skipCompiled)('archon plugin', () => {
 
       const listed = await run(env, 'list');
       expect(listed.out).toBe(
-        `${ID}  forge  v2.0.0  ${commits.get('v2.0.0')?.slice(0, 12)}  archon any`
+        `${ID}  forge  v2.0.0  ${commits.get('v2.0.0')?.slice(0, 12)}  archon any  executable archon-forge-github`
       );
 
       expect((await run(env, 'remove', ID)).code).toBe(0);
@@ -347,7 +350,7 @@ describe('archon plugin with an unreadable receipt', () => {
   const OTHER = 'acme/other';
 
   /** A hand-written forge receipt for OTHER, with the executable it names. */
-  async function installOther(env: PluginEnvironment): Promise<void> {
+  async function installOther(env: PluginCommandEnvironment): Promise<void> {
     const file = receiptPath(env.pluginsDir, OTHER);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(
@@ -378,7 +381,7 @@ describe('archon plugin with an unreadable receipt', () => {
     const listed = await run(env, 'list');
     expect(listed.code).toBe(0);
     expect(listed.out.split('\n')).toEqual([
-      `${OTHER}  forge  v1.0.0  ${'a'.repeat(12)}  archon any`,
+      `${OTHER}  forge  v1.0.0  ${'a'.repeat(12)}  archon any  executable archon-forge-other`,
       `${BROKEN}  unreadable  Invalid JSON in plugin receipt ${broken}. Repair it: archon plugin update ${BROKEN}, or archon plugin remove ${BROKEN}`,
     ]);
   });

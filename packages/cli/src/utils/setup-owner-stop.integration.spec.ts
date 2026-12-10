@@ -1,3 +1,4 @@
+// @archon-test-isolated
 import { describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -41,6 +42,7 @@ describe.skipIf(process.platform === 'win32')('setup owner stop', () => {
           {
             detached: true,
             stdio: ['ignore', 'ignore', 'pipe'],
+            windowsHide: true,
             env: {
               ...process.env,
               ARCHON_HOME: join(root, 'home'),

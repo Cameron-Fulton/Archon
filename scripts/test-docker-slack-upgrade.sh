@@ -34,7 +34,7 @@ start() {
   local selected_image=$1
   shift
   docker run -d --name "$container" --network "$network_mode" \
-    -e ARCHON_DOCKER=true -e PORT=3000 -e CLAUDE_USE_GLOBAL_AUTH=true -e ARCHON_TELEMETRY_DISABLED=1 \
+    -e ARCHON_DOCKER=true -e PORT=3000 -e ARCHON_TELEMETRY_DISABLED=1 \
     -v "$volume:/.archon" -v "$root/scripts/fixtures:/app/scripts/fixtures:ro" \
     "$@" "$selected_image" >/dev/null
 }
@@ -140,7 +140,10 @@ RUN echo tampered >> /opt/archon/image-plugins/archon-chat-slack
 DOCKERFILE
 verification_build=(--network none --build-arg "BASE=$image" -f "$scratch/Dockerfile" -t "$tampered_image")
 if [ -n "${WORKFLOW_ID:-}" ]; then
-  verification_build+=(--label "archon.run_id=$WORKFLOW_ID")
+  # The record tells Archon this run built an image, so it cleans it up.
+  mkdir -p "${ARTIFACTS_DIR:?ARTIFACTS_DIR is required with WORKFLOW_ID}/verification-images"
+  verification_build+=(--label "archon.run_id=$WORKFLOW_ID"
+    --iidfile "$ARTIFACTS_DIR/verification-images/slack-upgrade")
 fi
 docker build "${verification_build[@]}" "$root"
 docker volume rm "$volume" >/dev/null

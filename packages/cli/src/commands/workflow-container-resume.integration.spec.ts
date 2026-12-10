@@ -1,9 +1,11 @@
+// @archon-test-isolated
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
 import { createFileWorkflowHost } from '@archon/core/workflows/file-host';
+import { VERIFICATION_IMAGE_RECORD_DIR } from '@archon/core/services/cleanup/run-verification-images';
 import { isRunOwnedByThisProcess, startRunLiveOwner } from '@archon/core/services/run-live-owner';
 import { registerHostProviders } from '@archon/core/providers/register-host-providers';
 import { clearRegistry } from '@archon/providers';
@@ -97,10 +99,22 @@ async function prepare(root: string) {
   // missing container would instead of spawning a real docker for the made-up container id.
   watch(spyOn(git, 'execFileAsync')).mockRejectedValue(new Error('No such container'));
   const auth = watch(spyOn(credentials, 'assertRunCredentials')).mockResolvedValue([]);
-  const execute = watch(spyOn(subprocess, 'runSubprocess')).mockImplementation(async context => {
-    expect(context).toEqual({ kind: 'container', containerId: 'restarted' });
-    return { stdout: 'second', stderr: '', credentialValues: [] };
-  });
+  // Set by a test whose resumed node builds a verification image. The container mounts
+  // `$ARTIFACTS_DIR` at the same host path, so the node's `docker build --iidfile` record
+  // lands where cleanup looks for it.
+  const node = { buildsImage: false };
+  const execute = watch(spyOn(subprocess, 'runSubprocess')).mockImplementation(
+    async (context, _cmd, _args, options) => {
+      expect(context).toEqual({ kind: 'container', containerId: 'restarted' });
+      if (node.buildsImage) {
+        const artifacts = options.env.ARTIFACTS_DIR;
+        if (!artifacts) throw new Error('Missing $ARTIFACTS_DIR');
+        await mkdir(join(artifacts, VERIFICATION_IMAGE_RECORD_DIR), { recursive: true });
+        await writeFile(join(artifacts, VERIFICATION_IMAGE_RECORD_DIR, 'check'), 'sha256:built');
+      }
+      return { stdout: 'second', stderr: '', credentialValues: [] };
+    }
+  );
   async function paused(decision?: 'approved' | 'rejected') {
     const run = await store.createWorkflowRun({
       workflow_name: 'resume',
@@ -162,6 +176,7 @@ async function prepare(root: string) {
     discard,
     auth,
     execute,
+    node,
     paused,
     command,
   };
@@ -348,93 +363,79 @@ test('a preparation failure whose failed-status write is refused does not claim 
   });
 });
 
-test.each(['restart', 'credentials'] as const)(
-  '%s setup failure before the first node permits source-release retry',
-  async failure => {
-    await fixture(async f => {
-      const run = await f.store.createWorkflowRun({
-        workflow_name: 'resume',
-        user_message: '',
-        metadata: { isolation: 'container', isolation_env_id: f.envId },
-      });
-      const claimed = await f.store.claimPendingWorkflowRun(run.id, f.cwd);
-      if (!claimed) throw new Error('Failed to claim source-release fixture');
-      await f.store.releaseRunForUnreadableSource(run.id, {
-        claimId: executionClaim(claimed.metadata),
-        nodeId: 'first',
-        error: 'source unavailable',
-        retryAt: new Date().toISOString(),
-      });
-      const candidate = await f.store.getWorkflowRun(run.id);
-      if (!candidate) throw new Error('Missing source-released run');
-      if (failure === 'restart') f.resume.mockRejectedValueOnce(new Error('setup refused'));
-      else {
-        f.auth.mockImplementation(async (...args) => {
-          if (typeof args[2] === 'object' && args[2]?.execContext?.kind === 'container')
-            throw new Error('setup refused');
-          return [];
-        });
-      }
-      await expect(f.command(candidate)).rejects.toThrow('setup refused');
-      const failed = await f.store.getWorkflowRun(run.id);
-      expect(failed?.status).toBe('failed');
-      expect(failed?.metadata).not.toHaveProperty('source_release');
-      expect(failed?.metadata).not.toHaveProperty('pause_cause');
-      expect(f.execute).not.toHaveBeenCalled();
-      expect(f.destroy).not.toHaveBeenCalled();
-      expect(f.suspend).not.toHaveBeenCalled();
-      expect(f.overlay.contents).toBe('unapplied edits');
-      expect((await f.store.listWorkflowEvents(run.id)).at(-1)?.event_type).toBe('workflow_failed');
-      f.auth.mockResolvedValue([]);
-      if (!failed) throw new Error('Missing failed run');
-      await f.command(failed);
-      expect(f.resume).toHaveBeenCalledTimes(2);
-      expect(f.execute).toHaveBeenCalledTimes(2);
-      expect((await f.store.getWorkflowRun(run.id))?.status).toBe('completed');
+// The rejection table above covers both setup failures; one shows each retry path below.
+test('a restart failure before the first node permits source-release retry', async () => {
+  await fixture(async f => {
+    const run = await f.store.createWorkflowRun({
+      workflow_name: 'resume',
+      user_message: '',
+      metadata: { isolation: 'container', isolation_env_id: f.envId },
     });
-  }
-);
-
-test.each(['restart', 'credentials'] as const)(
-  '%s setup failure allows failed nodes to execute on ordinary resume',
-  async failure => {
-    await fixture(async f => {
-      const candidate = await f.paused();
-      await f.store.persistWorkflowEvent({
-        workflow_run_id: candidate.id,
-        event_type: 'node_failed',
-        step_name: 'second',
-        data: { error: 'prior node failure' },
-      });
-      if (failure === 'restart') f.resume.mockRejectedValueOnce(new Error('setup refused'));
-      else {
-        f.auth.mockImplementation(async (...args) => {
-          if (typeof args[2] === 'object' && args[2]?.execContext?.kind === 'container')
-            throw new Error('setup refused');
-          return [];
-        });
-      }
-      await expect(f.command(candidate)).rejects.toThrow('setup refused');
-      const failed = await f.store.getWorkflowRun(candidate.id);
-      expect(failed?.status).toBe('failed');
-      expect(failed?.metadata).not.toHaveProperty('pause_cause');
-      expect(f.execute).not.toHaveBeenCalled();
-      f.auth.mockResolvedValue([]);
-      if (!failed) throw new Error('Missing failed run');
-      await f.command(failed);
-      expect(f.execute).toHaveBeenCalledTimes(1);
-      expect((await f.store.getWorkflowRun(candidate.id))?.status).toBe('completed');
-      expect(
-        (await f.store.listWorkflowEvents(candidate.id)).filter(
-          event => event.event_type === 'node_completed' && event.step_name === 'second'
-        )
-      ).toHaveLength(1);
+    const claimed = await f.store.claimPendingWorkflowRun(run.id, f.cwd);
+    if (!claimed) throw new Error('Failed to claim source-release fixture');
+    await f.store.releaseRunForUnreadableSource(run.id, {
+      claimId: executionClaim(claimed.metadata),
+      nodeId: 'first',
+      error: 'source unavailable',
+      retryAt: new Date().toISOString(),
     });
-  }
-);
+    const candidate = await f.store.getWorkflowRun(run.id);
+    if (!candidate) throw new Error('Missing source-released run');
+    f.resume.mockRejectedValueOnce(new Error('setup refused'));
+    await expect(f.command(candidate)).rejects.toThrow('setup refused');
+    const failed = await f.store.getWorkflowRun(run.id);
+    expect(failed?.status).toBe('failed');
+    expect(failed?.metadata).not.toHaveProperty('source_release');
+    expect(failed?.metadata).not.toHaveProperty('pause_cause');
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.destroy).not.toHaveBeenCalled();
+    expect(f.suspend).not.toHaveBeenCalled();
+    expect(f.overlay.contents).toBe('unapplied edits');
+    expect((await f.store.listWorkflowEvents(run.id)).at(-1)?.event_type).toBe('workflow_failed');
+    if (!failed) throw new Error('Missing failed run');
+    await f.command(failed);
+    expect(f.resume).toHaveBeenCalledTimes(2);
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    expect((await f.store.getWorkflowRun(run.id))?.status).toBe('completed');
+  });
+});
 
-for (const stage of ['admission', 'restart', 'credentials', 'conversation'] as const) {
-  test.each(['SIGINT', 'SIGTERM'] as const)(
+test('a restart failure allows failed nodes to execute on ordinary resume', async () => {
+  await fixture(async f => {
+    const candidate = await f.paused();
+    await f.store.persistWorkflowEvent({
+      workflow_run_id: candidate.id,
+      event_type: 'node_failed',
+      step_name: 'second',
+      data: { error: 'prior node failure' },
+    });
+    f.resume.mockRejectedValueOnce(new Error('setup refused'));
+    await expect(f.command(candidate)).rejects.toThrow('setup refused');
+    const failed = await f.store.getWorkflowRun(candidate.id);
+    expect(failed?.status).toBe('failed');
+    expect(failed?.metadata).not.toHaveProperty('pause_cause');
+    expect(f.execute).not.toHaveBeenCalled();
+    if (!failed) throw new Error('Missing failed run');
+    await f.command(failed);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    expect((await f.store.getWorkflowRun(candidate.id))?.status).toBe('completed');
+    expect(
+      (await f.store.listWorkflowEvents(candidate.id)).filter(
+        event => event.event_type === 'node_completed' && event.step_name === 'second'
+      )
+    ).toHaveLength(1);
+  });
+});
+
+// One signal per stage, alternating: both signals install the same handler, so each
+// stage needs one interruption and each signal still runs in two stages.
+const alternatingSignal = (index: number): 'SIGINT' | 'SIGTERM' =>
+  index % 2 === 0 ? 'SIGINT' : 'SIGTERM';
+
+for (const [index, stage] of (
+  ['admission', 'restart', 'credentials', 'conversation'] as const
+).entries()) {
+  test.each([alternatingSignal(index)])(
     `resume interruption during ${stage} fails the admitted run on %s`,
     async signal => {
       await fixture(async f => {
@@ -697,7 +698,6 @@ test.each(['execContext', 'container', 'both'] as const)(
       });
       if (field === 'both') {
         const admission = await pending;
-        if (!admission.accepted) throw new Error('Expected admission');
         expect(await admission.settled).toMatchObject({ success: true });
         expect(f.execute).not.toHaveBeenCalled();
         expect(f.apply).toHaveBeenCalledTimes(1);
@@ -708,7 +708,7 @@ test.each(['execContext', 'container', 'both'] as const)(
       } else {
         await expect(
           pending.then(async admission => {
-            if (admission.accepted) await admission.settled;
+            await admission.settled;
             return admission;
           })
         ).rejects.toThrow(
@@ -730,8 +730,10 @@ test.each(['execContext', 'container', 'both'] as const)(
   }
 );
 
-for (const stage of ['notice', 'announcement', 'subscription', 'lease'] as const) {
-  test.each(['SIGINT', 'SIGTERM'] as const)(
+for (const [index, stage] of (
+  ['notice', 'announcement', 'subscription', 'lease'] as const
+).entries()) {
+  test.each([alternatingSignal(index)])(
     `fresh container cleanup during ${stage} on %s`,
     async signal => {
       await fixture(async f => {
@@ -775,6 +777,7 @@ for (const stage of ['notice', 'announcement', 'subscription', 'lease'] as const
 test('resumed backend owns both executor and foreground image release', async () => {
   await fixture(async f => {
     const run = await f.paused();
+    f.node.buildsImage = true;
     await f.command(run);
     expect(f.releaseImages.mock.calls).toEqual([
       [run.id, f.envId],
@@ -789,6 +792,7 @@ test('backend image cleanup failure still fails a successful foreground resume',
   const failure = new Error('owner cleanup failed');
   await fixture(async f => {
     const run = await f.paused();
+    f.node.buildsImage = true;
     f.releaseImages.mockRejectedValue(failure);
     const error = await f.command(run).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(Error);

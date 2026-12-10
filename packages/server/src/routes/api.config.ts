@@ -7,8 +7,7 @@ import { ConfigParseError, InvalidConfigError, toSafeProjectConfig } from '@arch
 import * as codebaseDb from '@archon/core/db/codebases';
 import { missingProviderMessage } from '@archon/provider-contract';
 import { isRegisteredProvider, providerRegistry } from '@archon/providers';
-import { TIER_NAMES } from '@archon/workflows/model-validation';
-import { validateAliasName } from './alias-name';
+import { TIER_NAMES, aliasNameError } from '@archon/workflows/model-validation';
 import { toCleanEntry, validatePresetEntry } from './api-preset-entry';
 import {
   apiError,
@@ -146,7 +145,9 @@ function configUpdateFailed(
   logEvent: string,
   message: string
 ): Response {
-  if (error instanceof InvalidConfigError) {
+  // A refused value, or a file on disk the save cannot be made to (invalid YAML, or YAML it
+  // cannot patch in place): the operator must act, so say what is wrong without the path.
+  if (error instanceof InvalidConfigError || error instanceof ConfigParseError) {
     return apiError(c, 400, error.summary);
   }
   getLog().error({ err: error }, logEvent);
@@ -274,7 +275,8 @@ export function registerConfigRoutes(app: OpenAPIHono): void {
       const body = getValidatedBody(c, updateAliasesBodySchema);
       const aliases: AliasesPatch = {};
       for (const [name, entry] of Object.entries(body.aliases)) {
-        const nameErr = validateAliasName(name);
+        // '@' alone was accepted before the rule refused it, so unsetting it stays allowed.
+        const nameErr = entry === null && name === '@' ? null : aliasNameError(name);
         if (nameErr) return apiError(c, 400, nameErr);
         if (entry === null) {
           aliases[name] = null;

@@ -15,8 +15,15 @@ import {
   type RunLayersContext,
   type SessionResumeIntent,
 } from '../../run-context';
+import type { ResumeFork } from '../../resume-lineage';
 import { isInsideAny } from '../../checkout-guard';
-import { resolveNodeMcp, type NodeMcpResolution } from '../../provider-resolution';
+import {
+  nodeSkillSources,
+  resolveNodeMcp,
+  resolveNodeSkills,
+  type NodeMcpResolution,
+  type NodeSkillsResolution,
+} from '../../provider-resolution';
 
 /** The provider, model and session an agent attempt was dispatched with. */
 export interface AgentBindingRequest {
@@ -30,6 +37,8 @@ export interface AgentBindingRequest {
   resumeIntent: SessionResumeIntent;
   /** The node named by `context: { resume }`, when it resumes one. */
   namedResumeSourceNodeId: string | undefined;
+  /** The point a named resume forks, when it forks one. */
+  fork: ResumeFork | undefined;
   /** Only inside a loop_group body; tags lifecycle rows with the iteration. */
   iteration: number | undefined;
   nodeContext: SendMessageContext;
@@ -38,6 +47,7 @@ export interface AgentBindingRequest {
 export interface AgentBinding {
   capabilities: ProviderCapabilities;
   nodeMcp: Exclude<NodeMcpResolution, { kind: 'read_error' }>;
+  nodeSkills: NodeSkillsResolution;
   aiClient: IAgentProvider;
   /** The started attempt, already recorded as running. */
   execution: NodeExecutionRecord;
@@ -53,13 +63,20 @@ export async function bindAgentNode(
   request: AgentBindingRequest
 ): Promise<AgentBinding> {
   const { deps, cwd, workflowSourceRoots } = ctx;
-  const { stepName, provider, namedResumeSourceNodeId } = request;
+  const { stepName, provider } = request;
   const homeMcpDirectory = readHomeMcpDirectory(node);
   const verifiedMcpFiles =
     homeMcpDirectory !== undefined
       ? await assertNodeSourceReadable(workflowSourceRoots, stepName)
       : undefined;
-  const capabilities = requireProvider(deps.providers, provider).capabilities;
+  const descriptor = requireProvider(deps.providers, provider);
+  const capabilities = descriptor.capabilities;
+  const nodeSkills = resolveNodeSkills(node.skills, capabilities.skills, {
+    cwd,
+    discovery: descriptor.skillDiscovery,
+    env: ctx.config.envVars,
+    sources: nodeSkillSources(node, capabilities, ctx.config.assistants[provider]),
+  });
   const nodeMcp = await resolveNodeMcp(
     node.mcp,
     capabilities,
@@ -95,13 +112,9 @@ export async function bindAgentNode(
     }),
     diagnostics: {
       ...(request.iteration !== undefined ? { iteration: request.iteration } : {}),
-      ...(namedResumeSourceNodeId !== undefined
-        ? {
-            sessionSourceNodeId: namedResumeSourceNodeId,
-            sessionForkRequested: request.resumeIntent !== 'owner-continuation',
-          }
-        : {}),
+      ...namedSessionDiagnostics(request),
       ...(nodeMcp.kind === 'unavailable' ? { mcpUnavailable: nodeMcp.record } : {}),
+      ...skillsDiagnostic(nodeSkills.unavailable),
     },
   };
   getLog().info({ nodeId: node.id, provider }, 'dag_node_started');
@@ -123,5 +136,64 @@ export async function bindAgentNode(
       request.nodeContext
     );
   }
-  return { capabilities, nodeMcp, aiClient, execution };
+  await reportOptionalSkills(ctx, node.id, provider, nodeSkills.unavailable, request.nodeContext);
+  return { capabilities, nodeMcp, nodeSkills, aiClient, execution };
+}
+
+function skillsDiagnostic(
+  unavailable: NodeSkillsResolution['unavailable']
+): { skillsUnavailable: NodeSkillsResolution['unavailable'] } | Record<string, never> {
+  return unavailable.length > 0 ? { skillsUnavailable: unavailable } : {};
+}
+
+async function reportOptionalSkills(
+  ctx: RunLayersContext,
+  nodeId: string,
+  provider: string,
+  unavailable: NodeSkillsResolution['unavailable'],
+  nodeContext: SendMessageContext
+): Promise<void> {
+  if (unavailable.length === 0) return;
+  getLog().warn({ nodeId, skills: unavailable }, 'dag.skills_optional_unavailable');
+  await safeSendMessage(
+    ctx.platform,
+    ctx.conversationId,
+    optionalSkillsLine(nodeId, provider, unavailable),
+    nodeContext
+  );
+}
+
+function optionalSkillsLine(
+  nodeId: string,
+  provider: string,
+  unavailable: NodeSkillsResolution['unavailable']
+): string {
+  const why = (reason: (typeof unavailable)[number]['reason']): string =>
+    reason === 'provider_unsupported'
+      ? `provider '${provider}' cannot load named skills`
+      : 'no SKILL.md in the skill directories this provider searches';
+  const reason = unavailable[0]?.reason;
+  if (reason !== undefined && unavailable.every(entry => entry.reason === reason)) {
+    const names = unavailable.map(entry => entry.name).join(', ');
+    return `Node '${nodeId}' runs without its optional skills (${names}): ${why(reason)}.`;
+  }
+  const parts = unavailable.map(entry => `${entry.name}: ${why(entry.reason)}`).join('; ');
+  return `Node '${nodeId}' runs without its optional skills (${parts}).`;
+}
+
+/** What a named resume's start record says about the session it continues. */
+function namedSessionDiagnostics({
+  namedResumeSourceNodeId: source,
+  resumeIntent,
+  fork,
+}: AgentBindingRequest): Partial<NodeExecutionRecord['diagnostics']> {
+  if (source === undefined) return {};
+  return {
+    sessionSourceNodeId: source,
+    sessionForkRequested: resumeIntent !== 'owner-continuation',
+    ...(fork !== undefined && fork.forkKey !== source ? { sessionForkedNodeId: fork.forkKey } : {}),
+    ...(fork !== undefined && fork.dropped.length > 0
+      ? { sessionDroppedBranches: [...fork.dropped] }
+      : {}),
+  };
 }

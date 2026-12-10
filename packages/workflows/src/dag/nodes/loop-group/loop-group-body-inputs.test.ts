@@ -18,12 +18,14 @@ import {
   ready,
   readAllArtifacts,
   makeWorkflowRun,
+  isEngineHousekeepingCall,
 } from '../../test-utils';
 import { executeDagWorkflow } from '../../../dag-executor';
 import type { DagNode } from '../../../schemas';
 import { workflowDefinitionSchema } from '../../../schemas';
 import { expandWorkflowIncludes } from '../../../include-expander';
 import type { IWorkflowStore } from '../../../store';
+import { commandBodies } from '../../../test-utils';
 
 describe('loop_group body inputs: included blocks, command files and loop variables', () => {
   let testDir: string;
@@ -518,7 +520,8 @@ describe('loop_group body inputs: included blocks, command files and loop variab
     let outerGatesRun = 0;
     const exitCodeErr = (code: number) =>
       Object.assign(new Error(`exit ${String(code)}`), { code });
-    const execSpy = spyOnNodeExec().mockImplementation(async (_cmd, _args, options) => {
+    const execSpy = spyOnNodeExec().mockImplementation(async (cmd, args, options) => {
+      if (isEngineHousekeepingCall([cmd, args])) return { stdout: '', stderr: '' };
       const script = options?.input ?? '';
       observedScripts.push(script);
       if (script === `echo "inner's ready"`) return { stdout: "inner's ready\n", stderr: '' };
@@ -1126,57 +1129,6 @@ describe('loop_group body inputs: included blocks, command files and loop variab
     );
   });
 
-  it('resolves $LOOP_PREV in a body command file to the previous iteration (#3954)', async () => {
-    await writeFile(
-      join(testDir, '.archon', 'commands', 'draft.md'),
-      'Prior draft: [$LOOP_PREV.draft.output]'
-    );
-    let callCount = 0;
-    mockSendQueryDag.mockImplementation(async function* () {
-      callCount++;
-      yield { type: 'agent_message_chunk', text: callCount === 1 ? 'first draft' : 'DONE' };
-      yield { type: 'result', sessionId: `lg-cmd-prev-sess-${callCount}` };
-    });
-
-    await executeDagWorkflow(
-      dagOptions({
-        deps: createMockDeps(),
-        platform: createMockPlatform(),
-        conversationId: 'conv-lg-prev-command',
-        cwd: testDir,
-        workflow: {
-          name: 'lg-prev-command',
-          nodes: [
-            {
-              id: 'grp',
-              kind: 'loop_group',
-              loop_group: {
-                until: 'DONE',
-                max_iterations: 3,
-                fresh_context: true,
-                nodes: [
-                  {
-                    id: 'draft',
-                    kind: 'agent',
-                    source: { kind: 'command', name: 'draft' },
-                    depends_on: [],
-                  },
-                ],
-              },
-              depends_on: [],
-            },
-          ],
-        },
-        workflowRun: makeWorkflowRun('lg-prev-command'),
-      })
-    );
-
-    const prompts = mockSendQueryDag.mock.calls.map(call => call[0] as string);
-    expect(prompts.length).toBe(2);
-    expect(prompts[0]).toContain('Prior draft: []');
-    expect(prompts[1]).toContain('Prior draft: [first draft]');
-  });
-
   it('runs a nested body command file through every enclosing loop scope (#3954)', async () => {
     await writeFile(
       join(testDir, '.archon', 'commands', 'polish.md'),
@@ -1360,7 +1312,7 @@ describe('loop_group body inputs: included blocks, command files and loop variab
         [block.name, block],
         [parent.name, parent],
       ]),
-      new Map([['check-pr', 'Check PR [$INPUTS.bound]']])
+      commandBodies([['check-pr', 'Check PR [$INPUTS.bound]']])
     );
     expect(errors).toHaveLength(0);
 
@@ -1377,5 +1329,173 @@ describe('loop_group body inputs: included blocks, command files and loop variab
 
     const prompts = mockSendQueryDag.mock.calls.map(call => call[0] as string);
     expect(prompts.find(prompt => prompt.includes('Check PR'))).toContain('Check PR [PR-7]');
+  });
+
+  it("gates a body node on an include's previous-round output (#5696)", async () => {
+    const returned = '{"outcome":"return"}';
+    const outcomeSchema = {
+      type: 'object',
+      properties: { outcome: { type: 'string' } },
+      required: ['outcome'],
+    };
+    const inner = workflowDefinitionSchema.parse({
+      name: 'inner',
+      description: 'Returns a fixed outcome',
+      returns: 'say',
+      nodes: [{ id: 'say', bash: `echo '${returned}'`, output_format: outcomeSchema }],
+    });
+    const outer = workflowDefinitionSchema.parse({
+      name: 'outer',
+      description: "Reads an include's previous round",
+      nodes: [
+        {
+          id: 'rounds',
+          loop_group: {
+            max_iterations: 2,
+            until_bash: 'until-check $verdict.output.outcome',
+            nodes: [
+              {
+                id: 'fix',
+                bash: 'echo fix',
+                when: "$LOOP_PREV.verdict.output.outcome == 'return'",
+              },
+              {
+                id: 'direct',
+                bash: 'echo direct',
+                depends_on: ['fix'],
+                trigger_rule: 'all_done',
+                output_format: outcomeSchema,
+              },
+              {
+                id: 'fix2',
+                bash: 'echo fix2',
+                depends_on: ['direct'],
+                when: "$LOOP_PREV.direct.output.outcome == 'return'",
+              },
+              { id: 'verdict', include: 'inner', depends_on: ['fix2'], trigger_rule: 'all_done' },
+            ],
+          },
+        },
+      ],
+    });
+    const { workflows, errors } = expandWorkflowIncludes(
+      new Map([
+        [inner.name, inner],
+        [outer.name, outer],
+      ])
+    );
+    expect(errors).toHaveLength(0);
+    const expanded = workflows.get(outer.name);
+    if (!expanded) throw new Error('expected expanded workflow');
+
+    let untilChecks = 0;
+    const execSpy = spyOnNodeExec().mockImplementation(async (_cmd, _args, options) => {
+      const script = options?.input ?? '';
+      if (script.startsWith('until-check')) {
+        untilChecks += 1;
+        if (untilChecks === 1) throw Object.assign(new Error('exit 1'), { code: 1 });
+        return { stdout: '', stderr: '' };
+      }
+      if (script === 'echo direct' || script.startsWith("echo '{")) {
+        return { stdout: `${returned}\n`, stderr: '' };
+      }
+      return { stdout: `${script.slice('echo '.length)}\n`, stderr: '' };
+    });
+
+    const store = createMockStore();
+    try {
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          conversationId: 'conv-lg',
+          cwd: testDir,
+          workflow: ready(expanded),
+          workflowRun: makeWorkflowRun('dag-loopgroup-include-prev'),
+        })
+      );
+    } finally {
+      execSpy.mockRestore();
+    }
+
+    const events = store.createWorkflowEvent.mock.calls.map(([event]) => event);
+    const iterations = (step: string, type: string) =>
+      events
+        .filter(event => event.step_name === `rounds.${step}` && event.event_type === type)
+        .map(event => event.data?.iteration);
+    // Round one reads every `$LOOP_PREV` as empty; round two reads the include's return
+    // exactly as it reads the plain node's.
+    for (const step of ['fix', 'fix2']) {
+      expect(iterations(step, 'node_skipped')).toEqual([1]);
+      expect(iterations(step, 'node_completed')).toEqual([2]);
+    }
+  });
+
+  it("resolves an include's previous-round output in a command file (#5696)", async () => {
+    await writeFile(
+      join(testDir, '.archon', 'commands', 'prior-review.md'),
+      'Prior include: [$LOOP_PREV.verdict.output]'
+    );
+    mockSendQueryDag.mockImplementation(async function* () {
+      yield { type: 'agent_message_chunk', text: 'read' };
+      yield { type: 'result', sessionId: 'prior-review-sess' };
+    });
+    const inner = workflowDefinitionSchema.parse({
+      name: 'inner',
+      description: 'Returns a fixed verdict',
+      returns: 'say',
+      nodes: [{ id: 'say', bash: 'echo RETURNED' }],
+    });
+    const outer = workflowDefinitionSchema.parse({
+      name: 'outer',
+      description: "A command file reads an include's previous round",
+      nodes: [
+        {
+          id: 'rounds',
+          loop_group: {
+            max_iterations: 2,
+            until_bash: 'until-check',
+            nodes: [
+              { id: 'reader', command: 'prior-review' },
+              { id: 'verdict', include: 'inner', depends_on: ['reader'] },
+            ],
+          },
+        },
+      ],
+    });
+    const { workflows, errors } = expandWorkflowIncludes(
+      new Map([
+        [inner.name, inner],
+        [outer.name, outer],
+      ])
+    );
+    expect(errors).toHaveLength(0);
+    const expanded = workflows.get(outer.name);
+    if (!expanded) throw new Error('expected expanded workflow');
+
+    const execSpy = spyOnNodeExec().mockImplementation(async (_cmd, _args, options) => {
+      const script = options?.input ?? '';
+      if (script === 'until-check') throw Object.assign(new Error('exit 1'), { code: 1 });
+      return { stdout: `${script.slice('echo '.length)}\n`, stderr: '' };
+    });
+    try {
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(),
+          platform: createMockPlatform(),
+          conversationId: 'conv-lg',
+          cwd: testDir,
+          workflow: ready(expanded),
+          workflowRun: makeWorkflowRun('dag-loopgroup-command-include-prev'),
+        })
+      );
+    } finally {
+      execSpy.mockRestore();
+    }
+
+    const prompts = mockSendQueryDag.mock.calls.map(call => call[0] as string);
+    expect(prompts.map(prompt => prompt.match(/Prior include: \[[^\]]*\]/)?.[0])).toEqual([
+      'Prior include: []',
+      'Prior include: [RETURNED]',
+    ]);
   });
 });

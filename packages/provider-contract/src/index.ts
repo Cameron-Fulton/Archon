@@ -16,6 +16,13 @@ export {
   type ProviderLifecycleEvent,
 } from './lifecycle';
 export {
+  providerCredentialInputSchema,
+  providerCredentialKeySchema,
+  providerCredentialKeysSchema,
+  type ProviderCredentialInput,
+  type ProviderCredentialKey,
+} from './credential-input';
+export {
   credentialSourceSchema,
   credentialStatusSchema,
   type CredentialSource,
@@ -28,6 +35,8 @@ export {
   SESSION_PREVIEW_LENGTH,
   sessionPreview,
   tokenUsageSchema,
+  modelCallUsageSchema,
+  type ModelCallUsage,
   type ProviderResult,
   type ProviderStopReason,
   type ResolvedModel,
@@ -42,6 +51,7 @@ export {
   mcpServerStatusSchema,
   providerChunkSchema,
   providerEventSchema,
+  providerSessionSchema,
   providerWarningSchema,
   stateUpdateSchema,
   subtaskSchema,
@@ -55,9 +65,15 @@ export {
   warningSchema,
   type ProviderChunk,
   type ProviderEvent,
+  type ProviderSession,
   type ProviderWarning,
 } from './events';
 export { awaitingTurnSettlement, providerSettledSchema, type ProviderSettled } from './settled';
+export {
+  createTurnMessageQueue,
+  TURN_MESSAGE_REFUSED_WARNING_CODE,
+  type TurnMessageQueue,
+} from './turn-messages';
 export { providerCapabilitiesSchema, type ProviderCapabilities } from './capabilities';
 
 export {
@@ -67,7 +83,12 @@ export {
   type EffortRung,
   type AssertNever,
 } from './effort';
-export { addResultUsage, mergeTokenUsage, type ResultUsageTotal } from './result';
+export {
+  addResultUsage,
+  mergeTokenUsage,
+  reportedCostUsd,
+  type ResultUsageTotal,
+} from './result';
 export {
   isObjectSchemaNode,
   findStrictSchemaIssues,
@@ -78,8 +99,9 @@ export {
   agentDefinitionSchema,
   executionContextSchema,
   systemPromptInputSchema,
+  systemPromptText,
   type AgentDefinition,
-  CONTAINER_ENV_DENYLIST,
+  dockerExecPrefix,
   defineNativeToolInputSchema,
   type MessageChunk,
   type ResultChunk,
@@ -98,9 +120,8 @@ export {
 export {
   MAINTAINED_PROVIDER_IDS,
   isMaintainedProvider,
-  hasInstalledProvider,
-  installedProviders,
   missingProviderMessage,
+  knownMissingProviderMessage,
   noDefaultProviderMessage,
   NO_DEFAULT_PROVIDER_MESSAGE,
   NoDefaultProviderError,
@@ -119,6 +140,7 @@ export {
   type ProviderCredentialCatalog,
   type StoredCredentialKind,
   consumesStoredCredential,
+  hasInstallCredentialEnv,
   unconsumedStoredCredentialReason,
   type ProviderRegistration,
   type ProviderDescriptor,
@@ -137,7 +159,12 @@ export {
 
 export { buildProviderSubprocessEnv } from './agent-provider';
 
-export { mcpServerMap, type McpServerMap } from './mcp-config';
+export {
+  mcpServerMap,
+  parseMcpConfigText,
+  type CheckedMcpServer,
+  type McpServerMap,
+} from './mcp-config';
 
 export {
   providerDiagnosticsSchema,
@@ -147,14 +174,17 @@ export {
 } from './information';
 
 export {
+  CONFIG_ERROR_MESSAGE_KEY,
   CONFIG_STRING_NORMALIZATION_KEY,
   configStringNormalizationSchema,
   normalizeConfigString,
   normalizedConfigString,
   snapshotConfigSchema,
+  withConfigError,
 } from './config-schema';
 
 export { nativeToolInputParser } from './native-tools';
+export { nativeToolInputSchema } from './agent-provider';
 
 export {
   normalizeJsonSchemaForOpenAiStrict,

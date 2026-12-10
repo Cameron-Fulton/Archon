@@ -1,10 +1,14 @@
 // @archon-test-isolated
 import { describe, expect, mock, test } from 'bun:test';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
-import { subtaskSchema, subtaskTerminalStatusSchema } from '@archon/provider-contract';
+import {
+  subtaskSchema,
+  subtaskTerminalStatusSchema,
+  type ProviderEvent,
+} from '@archon/provider-contract';
 import type { IWorkflowPlatform } from './deps';
 import { getWorkflowEventEmitter } from './event-emitter';
 import {
@@ -12,7 +16,11 @@ import {
   createProviderEventHandler,
   type AttemptEventSequence,
 } from './provider-events';
-import { orderProviderEventRecords, providerEventEnvelopeSchema } from './schemas/provider-event';
+import {
+  orderProviderEventRecords,
+  providerEventEnvelopeSchema,
+  providerEventLineSchema,
+} from './schemas/provider-event';
 import orderFixture from './schemas/provider-event-order.fixture.json';
 import type { IWorkflowStore } from './store';
 import { createRunToolCallAttention } from './tool-call-attention';
@@ -31,6 +39,7 @@ async function makeHandler(
   handler: ReturnType<typeof createProviderEventHandler>;
   rows: Parameters<CreateEvent>[0][];
   sent: string[];
+  logDir: string;
 }> {
   const rows: Parameters<CreateEvent>[0][] = [];
   const sent: string[] = [];
@@ -41,6 +50,7 @@ async function makeHandler(
     getStreamingMode: () => 'batch',
     getPlatformType: () => 'test',
   };
+  const logDir = trackTempRoot(await mkdtemp(join(tmpdir(), 'provider-events-')));
   const handler = createProviderEventHandler({
     toolAttention: createRunToolCallAttention({
       store: {
@@ -55,6 +65,7 @@ async function makeHandler(
       thresholdMs: 0,
       env: {},
     }),
+    stallMessages: { refused: async () => undefined },
     store: {
       createWorkflowEvent: mock(async (event: Parameters<CreateEvent>[0]) => {
         rows.push(event);
@@ -63,7 +74,7 @@ async function makeHandler(
     platform: options.platform ?? platform,
     conversationId: 'conv-1',
     messageContext: {},
-    logDir: trackTempRoot(await mkdtemp(join(tmpdir(), 'provider-events-'))),
+    logDir,
     runId: 'run-1',
     nodeId: 'node-1',
     stepName: 'node-1',
@@ -71,7 +82,7 @@ async function makeHandler(
     configuredMcpServers: new Set(options.configuredMcpServers),
     onMessageText: async () => undefined,
   });
-  return { handler, rows, sent };
+  return { handler, rows, sent, logDir };
 }
 
 describe('createProviderEventHandler', () => {
@@ -79,7 +90,8 @@ describe('createProviderEventHandler', () => {
     'records and emits tools before forwarding them in %s mode',
     async mode => {
       const actions: string[] = [];
-      const { handler, rows } = await makeHandler({
+      const forwarded: unknown[] = [];
+      const { handler, rows, logDir } = await makeHandler({
         platform: {
           getStreamingMode: () => mode,
           getPlatformType: () => 'test',
@@ -88,22 +100,41 @@ describe('createProviderEventHandler', () => {
           },
           sendStructuredEvent: async (_conversationId, event) => {
             actions.push(`structured:${event.type}`);
+            forwarded.push(event);
           },
         },
       });
       const recordedCounts: number[] = [];
+      const emitted: ProviderEvent[] = [];
       const unsubscribe = getWorkflowEventEmitter().subscribe(event => {
         if (event.type !== 'provider_event' || event.runId !== 'run-1') return;
         recordedCounts.push(rows.length);
+        emitted.push(event.event);
         actions.push(`emitted:${event.event.type}`);
       });
+      const update: ProviderEvent = {
+        type: 'tool_call_update',
+        toolCallId: 'a',
+        status: 'failed',
+        refused: true,
+        output: 'Provider policy denied this call',
+      };
       try {
         await handler.handle({ type: 'tool_call', toolCallId: 'a', name: 'Read' });
-        await handler.handle({ type: 'tool_call_update', toolCallId: 'a', status: 'completed' });
+        await handler.handle(update);
       } finally {
         unsubscribe();
       }
       expect(recordedCounts).toEqual([1, 2]);
+      const stored = rows.map(row => providerEventEnvelopeSchema.parse(row.data).event);
+      const transcript = (await readFile(join(logDir, 'run-1.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map(line => providerEventLineSchema.parse(JSON.parse(line)).event);
+      expect(stored[1]).toEqual(update);
+      expect(emitted).toEqual(stored);
+      expect(transcript).toEqual(stored);
+      expect(forwarded).toEqual(mode === 'stream' ? stored : []);
       expect(actions).toEqual(
         mode === 'stream'
           ? [
@@ -127,18 +158,6 @@ describe('createProviderEventHandler', () => {
     expect(handler.hasOpenTools()).toBe(true);
     await handler.handle({ type: 'tool_call_update', toolCallId: 'b', status: 'failed' });
     expect(handler.hasOpenTools()).toBe(false);
-  });
-  test('tracks a subtask from its start until a terminal status', async () => {
-    const { handler } = await makeHandler();
-
-    await handler.handle({ type: 'subtask', taskId: 't-1', status: 'started' });
-    await handler.handle({ type: 'subtask', taskId: 't-2', status: 'started' });
-    await handler.handle({ type: 'subtask', taskId: 't-1', status: 'running' });
-    expect(handler.liveSubtaskIds()).toEqual(['t-1', 't-2']);
-
-    await handler.handle({ type: 'subtask', taskId: 't-1', status: 'completed' });
-    await handler.handle({ type: 'subtask', taskId: 't-2', status: 'stopped' });
-    expect(handler.liveSubtaskIds()).toEqual([]);
   });
 
   test('keeps every contract non-terminal status live and removes only terminal statuses', async () => {
@@ -202,6 +221,28 @@ describe('createProviderEventHandler', () => {
     });
 
     expect(sent).toEqual(['⚠️ Open the link']);
+  });
+
+  test('streams a titled tool call under its name, with the title case intact (#3575 regression)', async () => {
+    const sent: string[] = [];
+    const platform: IWorkflowPlatform = {
+      sendMessage: mock(async (_conversationId: string, message: string) => {
+        sent.push(message);
+      }),
+      getStreamingMode: () => 'stream',
+      getPlatformType: () => 'test',
+    };
+    const { handler } = await makeHandler({ platform });
+
+    await handler.handle({
+      type: 'tool_call',
+      toolCallId: 'a',
+      name: 'Bash',
+      title: 'cat "$U"/status.json',
+      rawInput: { command: 'cat "$U"/status.json' },
+    });
+
+    expect(sent).toEqual(['🔧 BASH\ncat "$U"/status.json']);
   });
 
   test('surfaces a failed MCP server only when the node configured it', async () => {

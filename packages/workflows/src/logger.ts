@@ -5,10 +5,11 @@ import type { NodeExecutionMetadata } from './schemas/node-execution';
  */
 import { appendFile, mkdir } from 'fs/promises';
 import { join, dirname } from 'path';
-import type { WorkflowTokenUsage } from './deps';
-import type { MessageChunk } from '@archon/provider-contract';
+import type { MessageChunk, TokenUsage } from '@archon/provider-contract';
 import type { SkipCause } from './schemas';
+import type { FanOutOutcome } from './schemas/fan-out-outcome';
 import type { ProviderEventEnvelope } from './schemas/provider-event';
+import type { StallMessageEventData } from './schemas/workflow-event';
 import { createLogger } from '@archon/paths';
 
 /** Lazy-initialized logger (deferred so test mocks can intercept createLogger) */
@@ -50,15 +51,18 @@ export interface WorkflowEvent extends Partial<ProviderEventEnvelope> {
     | 'node_error'
     | 'watchdog_reset'
     | 'exec_output'
-    | 'provider_event';
+    | 'provider_event'
+    | 'stall_message';
   workflow_id: string;
+  /** A `stall_message` row: the engine's message to a stalled session, or why there was none. */
+  stall_message?: StallMessageEventData;
   workflow_name?: string;
   step?: string;
   content?: string;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
   duration_ms?: number;
-  tokens?: WorkflowTokenUsage;
+  tokens?: TokenUsage;
   cost_usd?: number;
   check?: string;
   result?: 'pass' | 'fail' | 'warn' | 'unknown';
@@ -84,17 +88,20 @@ export interface WorkflowEvent extends Partial<ProviderEventEnvelope> {
    * name for a timeout kill, or `'unknown'`.
    */
   exit_code?: number | string;
+  /**
+   * `node_complete` and `node_error` of a settled `workflow:` fan-out only: the same
+   * per-child record its `node_completed` or `node_failed` event carries.
+   */
+  fan_out_outcome?: FanOutOutcome;
   ts: string;
 }
 
 /**
  * What a node or a whole run spent, in the transcript's own field names.
  *
- * One carrier, passed whole. The same payload used to be spelled out by hand at every
- * sink, and cost was simply forgotten at the transcript one — an axis added here now
- * reaches the JSONL row and the DB event together or not at all (#2674). A node that
- * failed after spending reports that spend the same way a node that completed does
- * (#2693).
+ * One carrier, passed whole, so an axis added here reaches the JSONL row and the DB event
+ * together or not at all (#2674). A node that failed after spending reports that spend the
+ * same way a node that completed does (#2693).
  *
  * A row reports `cost_usd` and `tokens` as its OWN spend only when the record's
  * `accounting` is `'node'`. Every other value restates spend other rows of the same run
@@ -126,7 +133,7 @@ export type WorkflowUsage = Pick<WorkflowEvent, 'tokens' | 'cost_usd'>;
 
 /**
  * Get log file path for a workflow run.
- * @param logDir - The log directory (project-scoped or legacy cwd-based)
+ * @param logDir - The run's log directory
  * @param workflowRunId - The workflow run ID
  */
 function getLogPath(logDir: string, workflowRunId: string): string {
@@ -135,7 +142,7 @@ function getLogPath(logDir: string, workflowRunId: string): string {
 
 /**
  * Append event to workflow log.
- * @param logDir - The log directory (project-scoped or legacy cwd-based)
+ * @param logDir - The run's log directory
  */
 export async function logWorkflowEvent(
   logDir: string,

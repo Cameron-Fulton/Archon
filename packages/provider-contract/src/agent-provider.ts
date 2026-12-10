@@ -1,4 +1,4 @@
-import type { checkCredentialRequestSchema } from './plugin/wire';
+import type { checkCredentialRequestSchema, diagnoseRequestSchema } from './plugin/wire';
 import type { ProviderDiagnostics, ProviderModelList } from './information';
 import { z } from 'zod';
 import type { CredentialStatus } from './credential-status';
@@ -57,6 +57,15 @@ export const systemPromptInputSchema = z.union([z.string(), z.array(z.string())]
 export type SystemPromptInput = z.infer<typeof systemPromptInputSchema>;
 
 /**
+ * The text of a request's system prompt: an array's parts joined by a blank line. Every
+ * provider reads the prompt through this, so a multi-part prompt is the same text whichever
+ * provider runs it; how the text reaches the vendor SDK stays the provider's own.
+ */
+export function systemPromptText(systemPrompt: SystemPromptInput): string {
+  return typeof systemPrompt === 'string' ? systemPrompt : systemPrompt.join('\n\n');
+}
+
+/**
  * Where a provider turn (or a deterministic bash/script subprocess) runs.
  *  - `host`      — directly on the Archon host process, inheriting its environment.
  *    This is today's behavior and the default everywhere.
@@ -83,16 +92,44 @@ export type ExecutionContext = z.infer<typeof executionContextSchema>;
  * Env keys NEVER forwarded into a container via `docker exec -e` — the runner
  * image sets these correctly and a host/project value would break in-container
  * resolution (PATH must point at the in-container binaries; HOME must be the
- * container user's home). Shared by BOTH container exec paths (the Claude spawn
- * hook and the bash/script deterministic exec) so their env policy can't drift.
+ * container user's home). Read only by `dockerExecPrefix`.
  */
-export const CONTAINER_ENV_DENYLIST: ReadonlySet<string> = new Set([
+const CONTAINER_ENV_DENYLIST: ReadonlySet<string> = new Set([
   'PATH',
   'HOME',
   'PWD',
   'OLDPWD',
   'SHLVL',
 ]);
+
+/**
+ * `exec [-i] [-u user] [-w cwd] -e K=V... <container>`: the `docker exec` argv
+ * every container command runs after. BOTH container exec paths (the Claude
+ * spawn hook and the bash/script deterministic exec) build it here, so which
+ * host env reaches a container can't drift between them. Env is delivered only
+ * as `-e` flags, in insertion order; undefined values and denylisted keys are
+ * left out.
+ */
+export function dockerExecPrefix(
+  execContext: Extract<ExecutionContext, { kind: 'container' }>,
+  options: {
+    /** Keep stdin open (`-i`) for a command that reads it. */
+    interactive: boolean;
+    cwd?: string;
+    env: Readonly<Record<string, string | undefined>>;
+  }
+): string[] {
+  const args = ['exec'];
+  if (options.interactive) args.push('-i');
+  if (execContext.execUser) args.push('-u', execContext.execUser);
+  if (options.cwd !== undefined) args.push('-w', options.cwd);
+  for (const [key, value] of Object.entries(options.env)) {
+    if (value === undefined || CONTAINER_ENV_DENYLIST.has(key)) continue;
+    args.push('-e', `${key}=${value}`);
+  }
+  args.push(execContext.containerId);
+  return args;
+}
 
 /**
  * Universal request options accepted by all providers.
@@ -105,8 +142,7 @@ export interface AgentRequestOptions {
   /**
    * Instructions added to the provider's own system prompt. A provider that
    * cannot extend its prompt uses them as its system prompt. A `systemPrompt`
-   * (request or node) takes precedence, using the provider's native behavior.
-   * Copilot appends explicit prompts to preserve its foundation instructions.
+   * takes precedence, using the provider's native behavior.
    */
   appendSystemPrompt?: string;
   outputFormat?: { type: 'json_schema'; schema: Record<string, unknown> };
@@ -131,8 +167,7 @@ export interface AgentRequestOptions {
    * In-process tools the model may call this turn. Defined once by the caller
    * (e.g. core's manage_run) and adapted per provider — Claude wraps each via
    * `createSdkMcpServer`/`tool()`, Codex via dynamic tools, Pi via `customTools`.
-   * Providers without an
-   * in-process tool path (OpenCode/Copilot) ignore them. Gated on the
+   * Providers without an in-process tool path ignore them. Gated on the
    * `nativeTools` capability.
    */
   nativeTools?: NativeTool[];
@@ -156,20 +191,24 @@ export const nativeToolPropertySchema = z.discriminatedUnion('kind', [
 export type NativeToolProperty = z.infer<typeof nativeToolPropertySchema>;
 
 /**
- * The closed input shape a native tool may declare: a flat object of string /
- * string-enum / boolean properties, plus the names of the required ones. Every
- * provider maps this to its SDK's schema form, so the supported subset lives
- * here once instead of being re-derived by each converter.
+ * The input shape a native tool may declare. The flat form is a closed object of
+ * string / string-enum / boolean properties plus the names of the required ones, which
+ * every provider maps to its SDK's schema form. The `jsonSchema` form is an authored
+ * JSON Schema: a provider advertises it to the model as written and passes the call's
+ * arguments through, and the tool's handler is the one place they are validated.
  */
-export const nativeToolInputSchema = z
-  .object({
-    properties: z.record(z.string(), nativeToolPropertySchema),
-    required: z.array(z.string()).readonly(),
-  })
-  .refine(input => input.required.every(key => Object.hasOwn(input.properties, key)), {
-    message: 'Required tool keys must be declared in properties',
-    path: ['required'],
-  });
+export const nativeToolInputSchema = z.union([
+  z
+    .object({
+      properties: z.record(z.string(), nativeToolPropertySchema),
+      required: z.array(z.string()).readonly(),
+    })
+    .refine(input => input.required.every(key => Object.hasOwn(input.properties, key)), {
+      message: 'Required tool keys must be declared in properties',
+      path: ['required'],
+    }),
+  z.object({ jsonSchema: z.record(z.string(), z.json()) }),
+]);
 export type NativeToolInputSchema = z.infer<typeof nativeToolInputSchema>;
 
 /**
@@ -191,16 +230,15 @@ export function defineNativeToolInputSchema<P extends Record<string, NativeToolP
  * `@archon/providers` never imports `@archon/core` — the tool crosses the
  * boundary as data + a function on the request options.
  *
- * `inputSchema` is the closed typed shape each provider maps to its SDK's
- * schema form. Handlers should return a text result rather than throw; an
- * uncaught throw may surface into the agent loop. (core's `buildManageRunTool` guarantees this with
- * an outer try/catch around its dispatch.)
+ * `inputSchema` is the shape each provider maps to its SDK's schema form. A handler
+ * that throws returns its message to the model as a failed tool call; the turn goes on.
+ * `call.providerCallId` is the provider's own id for the call, for the handler's records.
  */
 export interface NativeTool {
   name: string;
   description: string;
   inputSchema: NativeToolInputSchema;
-  handler: (input: Record<string, unknown>) => Promise<string>;
+  handler: (input: Record<string, unknown>, call?: { providerCallId: string }) => Promise<string>;
 }
 
 /**
@@ -226,10 +264,6 @@ export interface NodeConfig {
   effort?: EffortRung;
   sandbox?: unknown;
   betas?: string[];
-  output_format?: Record<string, unknown>;
-  maxBudgetUsd?: number;
-  systemPrompt?: SystemPromptInput;
-  fallbackModel?: string;
   /**
    * Per-node override for Claude Code settingSources — which filesystem
    * setting sources the SDK loads (CLAUDE.md, skills, commands, agents).
@@ -249,7 +283,11 @@ export interface NodeConfig {
   [key: string]: unknown;
 }
 
-/** Typed admission transitions for one capped provider attempt. */
+/**
+ * Typed admission transitions for one capped provider attempt. `admitted` reports that the
+ * attempt proceeds; one that proceeds because its cap was removed mid-wait holds no slot, and
+ * no `released` follows. A wait that is cancelled or fails ends without `admitted`.
+ */
 export interface ProviderAdmissionEvent {
   state: 'waiting' | 'admitted' | 'released';
   /** Provider registration ID. */
@@ -272,6 +310,14 @@ export interface SendQueryOptions extends AgentRequestOptions {
   purpose?: 'title-generation';
   /** Observer for capped-provider admission transitions (queue visibility, #2817). */
   onAdmission?: (event: ProviderAdmissionEvent) => void;
+  /**
+   * Engine-written texts to deliver, in order, as user messages into this call's live
+   * session while its turn runs, without interrupting it. The engine passes it only to
+   * a provider that declares `turnMessages`. The provider stops reading when its turn
+   * ends, and reports a text its runtime refuses as a `warning` with code
+   * `TURN_MESSAGE_REFUSED_WARNING_CODE`.
+   */
+  turnMessages?: AsyncIterable<string>;
   /** Raw YAML node config — provider translates internally to SDK-specific options. */
   nodeConfig?: NodeConfig;
   /** Per-provider defaults from .archon/config.yaml assistants section. */
@@ -288,10 +334,12 @@ export interface SendQueryOptions extends AgentRequestOptions {
  * Allows supporting multiple agent providers (Claude, Codex, etc.)
  */
 export interface IAgentProvider {
-  diagnose?(request: {
-    signal: AbortSignal;
-    assistantConfig?: SendQueryOptions['assistantConfig'];
-  }): Promise<ProviderDiagnostics>;
+  diagnose?(
+    request: Omit<z.infer<typeof diagnoseRequestSchema>, 'assistantConfig'> & {
+      assistantConfig?: SendQueryOptions['assistantConfig'];
+      signal: AbortSignal;
+    }
+  ): Promise<ProviderDiagnostics>;
   listModels?(request: { signal: AbortSignal }): Promise<ProviderModelList>;
 
   resolveCredentialModel?(request: {

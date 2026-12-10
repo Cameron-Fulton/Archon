@@ -9,6 +9,8 @@
 import type { DynamicToolCallParams } from '../codex/protocol/v2/DynamicToolCallParams';
 import type { DynamicToolCallResponse } from '../codex/protocol/v2/DynamicToolCallResponse';
 import type { GetAccountResponse } from '../codex/protocol/v2/GetAccountResponse';
+import type { AuthMode } from '../codex/protocol/AuthMode';
+import type { GetAuthStatusResponse } from '../codex/protocol/GetAuthStatusResponse';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
 import type { ChildProcessWithoutNullStreams } from 'child_process';
@@ -53,6 +55,11 @@ export interface FakeTurnScript {
   /** `requiresOpenaiAuth` in the default `account/read` answer (default true). */
   requiresOpenaiAuth?: boolean;
   accountResponse?: unknown;
+  /** The stored login `getAuthStatus` reports; `null` is none. The default `'chatgpt'` lets
+   * an `account: null` script drive the refresh path. */
+  authMethod?: AuthMode | null;
+  /** Replaces the whole `getAuthStatus` answer. */
+  authStatusResponse?: unknown;
   /** Never answer `initialize`, as a Codex that hangs on startup would not. */
   ignoreInitialize?: boolean;
   /** Answer `account/read` only when the test calls `answer`; never calling it ignores the read. */
@@ -238,12 +245,19 @@ export function createFakeAppServer(script: () => FakeTurnScript = () => ({})): 
           ? turn.accountResponse
           : ({
               workspaceRouting: null,
+              userId: null,
               account: turn.account ?? null,
               requiresOpenaiAuth: turn.requiresOpenaiAuth ?? true,
             } satisfies GetAccountResponse);
       const answer = (): void => send({ id, result });
       if (turn.deferAccountRead) turn.deferAccountRead(answer);
       else answer();
+    };
+    const readAuthStatus = (id: number): void => {
+      const authMethod = turn.authMethod === undefined ? 'chatgpt' : turn.authMethod;
+      const requiresOpenaiAuth = turn.requiresOpenaiAuth ?? true;
+      const answer: GetAuthStatusResponse = { authMethod, authToken: null, requiresOpenaiAuth };
+      send({ id, result: 'authStatusResponse' in turn ? turn.authStatusResponse : answer });
     };
     const loginAccount = (id: number, params: unknown): void => {
       const login = params as LoginAccountParams;
@@ -274,12 +288,11 @@ export function createFakeAppServer(script: () => FakeTurnScript = () => ({})): 
         case 'thread/start':
           send({ id, result: threadStartResponse(THREAD_ID) });
           break;
-        case 'thread/resume':
-          send({
-            id,
-            result: threadResumeResponse((params as { threadId: string }).threadId),
-          });
+        case 'thread/resume': {
+          const { threadId } = params as { threadId: string };
+          send({ id, result: threadResumeResponse(threadId) });
           break;
+        }
         case 'thread/fork': {
           forks += 1;
           const source = (params as { threadId: string }).threadId;
@@ -291,6 +304,9 @@ export function createFakeAppServer(script: () => FakeTurnScript = () => ({})): 
           send({ id, result: { turn: turnOf('inProgress', null) } satisfies TurnStartResponse });
           nextToolCall();
           break;
+        case 'turn/steer':
+          send({ id, result: { turnId: TURN_ID } });
+          break;
         case 'turn/interrupt':
           if (turn.ignoreInterrupt) break;
           send({ id, result: {} satisfies TurnInterruptResponse });
@@ -298,6 +314,9 @@ export function createFakeAppServer(script: () => FakeTurnScript = () => ({})): 
           break;
         case 'account/read':
           readAccount(id);
+          break;
+        case 'getAuthStatus':
+          readAuthStatus(id);
           break;
         case 'account/login/start':
           loginAccount(id, params);
@@ -397,6 +416,7 @@ function threadOf(id: string): Thread {
     daybreakEnabled: null,
     forkedFromId: null,
     parentThreadId: null,
+    attachedToThreadId: null,
     preview: '',
     ephemeral: false,
     section: null,
@@ -474,6 +494,7 @@ function configReadResponse(servers: string[]): ConfigReadResponse {
       forced_chatgpt_workspace_id: null,
       forced_login_method: null,
       web_search: null,
+      client_search_provider: null,
       tools: null,
       instructions: null,
       developer_instructions: null,
@@ -561,6 +582,7 @@ function mcpStatusResponse(pages: ServerStatus[][], index: number): ListMcpServe
       serverInfo: null,
       serverCapabilities: null,
       tools: {},
+      toolListMeta: null,
       toolsError: server.toolsError ?? null,
       resources: [],
       resourceTemplates: [],
@@ -624,6 +646,7 @@ export function itemCompleted(
 export function agentMessage(text: string, id = 'msg-1'): ServerNotification {
   return itemCompleted({
     type: 'agentMessage',
+    moderation: null,
     id,
     text,
     phase: null,
@@ -671,6 +694,7 @@ export function mcpToolCall(
     type: 'mcpToolCall',
     id,
     server,
+    environmentId: null,
     tool,
     status,
     arguments: args,
@@ -721,12 +745,13 @@ function breakdownOf(usage: Usage): TokenUsageBreakdown {
 export function tokenUsage(
   total: Usage,
   last: Usage = total,
-  turnId = TURN_ID
+  turnId = TURN_ID,
+  threadId = THREAD_ID
 ): ServerNotification {
   return {
     method: 'thread/tokenUsage/updated',
     params: {
-      threadId: THREAD_ID,
+      threadId,
       turnId,
       tokenUsage: { total: breakdownOf(total), last: breakdownOf(last), modelContextWindow: null },
     },

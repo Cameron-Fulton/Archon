@@ -3,6 +3,7 @@
 import { z } from 'zod';
 import {
   contentDigest,
+  type ForgeError,
   type ForgeWorkItemRecord,
   type ForgeSubjectRecord,
   type ForgeLabelRecord,
@@ -11,16 +12,24 @@ import {
   type ForgeResponse,
 } from '@archon/forge/operations';
 import type { ForgeSubjectRef, PrRef, RepoRef } from '@archon/forge';
-import { GitHubError, githubPages, githubRequest, location, type Fetch } from './api';
-import { authorField, userSchema } from './actor';
-import { applied, failure, refused, unverified, type Submit } from './mutation-outcome';
+import {
+  GitHubError,
+  githubPages,
+  githubRequest,
+  location,
+  readRepository,
+  type Fetch,
+} from './api';
+import { namesRepository } from './api-url';
+import { actor, authorField, userSchema } from './actor';
+import { applied, failure, refused, unreadable, unverified, type Submit } from './mutation-outcome';
 
 const labelSchema = z.object({
   name: z.string().min(1),
   color: z.string(),
   description: z.string().nullable(),
 });
-const issueSchema = z.object({
+export const issueSchema = z.object({
   number: z.number().int().positive(),
   repository_url: z.url(),
   labels: z.array(z.object({ name: z.string().min(1) })),
@@ -38,12 +47,12 @@ type Issue = z.infer<typeof issueSchema>;
  * GitHub's issues endpoint serves pull requests too, and only `pull_request`
  * distinguishes them.
  */
-function itemRecord(repo: RepoRef, item: Issue, number = item.number): ForgeSubjectRecord {
-  const { root, path } = location(repo);
-  if (
-    item.number !== number ||
-    item.repository_url.toLowerCase() !== `${root}/repos/${path}`.toLowerCase()
-  ) {
+export function itemRecord(
+  repo: RepoRef,
+  item: Pick<Issue, 'number' | 'repository_url' | 'html_url' | 'state' | 'pull_request'>,
+  number = item.number
+): ForgeSubjectRecord {
+  if (item.number !== number || !namesRepository(item.repository_url, location(repo).path)) {
     throw new GitHubError(
       {
         kind: 'invalid_response',
@@ -89,9 +98,105 @@ export async function readIssue(fetchImpl: Fetch, token: string, ref: PrRef): Pr
     await githubRequest(fetchImpl, token, `${root}/repos/${path}/issues/${String(ref.number)}`)
   );
 }
-function firstLine(body: string | null): string {
+export function firstLine(body: string | null): string {
   return (body ?? '').split(/\r?\n/, 1)[0];
 }
+const searchSchema = z.object({
+  total_count: z.number().int(),
+  incomplete_results: z.boolean(),
+  items: z.array(issueSchema),
+});
+
+/** GitHub refuses a search query longer than 256 characters. */
+const SEARCH_TERM_CHARS = 200;
+
+/**
+ * The issues that may already carry `marker`, read in two bounded calls rather than by
+ * listing every issue the repository has ever had, which outgrows the plugin's time
+ * limit on a large repository. Search finds an issue of any age by the marker's words;
+ * its index lags new issues by up to a minute, so the newest hundred issues are read
+ * too, which covers an issue a lost create response left moments ago. Callers match
+ * the marker exactly against each body's first line.
+ */
+async function markedCandidates(
+  fetchImpl: Fetch,
+  token: string,
+  root: string,
+  path: string,
+  marker: string
+): Promise<Issue[]> {
+  // The marker's words as one quoted phrase: quotes dropped so the marker cannot add
+  // qualifiers, and cut to a length GitHub accepts. The exact match is the caller's.
+  // Whole words only: a cut inside a word changes the term search matches.
+  const words = marker
+    .replace(/<!--|-->|"/g, ' ')
+    .split(/\s+/)
+    .filter(word => word !== '')
+    .reduce((kept, word) => {
+      const next = kept === '' ? word : `${kept} ${word}`;
+      return next.length <= SEARCH_TERM_CHARS ? next : kept;
+    }, '');
+  const query = encodeURIComponent(`repo:${path} is:issue in:body "${words}"`);
+  const search = searchSchema.parse(
+    await githubRequest(fetchImpl, token, `${root}/search/issues?q=${query}&per_page=100`)
+  );
+  // A partial result cannot show that no issue carries the marker, or that only one does.
+  if (search.incomplete_results || search.total_count > search.items.length)
+    throw new Error(
+      `marker search returned ${String(search.items.length)} of ${String(search.total_count)} results${search.incomplete_results ? ', incomplete' : ''}`
+    );
+  const found = search.items;
+  const newest = z
+    .array(issueSchema)
+    .parse(
+      await githubRequest(
+        fetchImpl,
+        token,
+        `${root}/repos/${path}/issues?state=all&sort=created&direction=desc&per_page=100`
+      )
+    );
+  return [...found, ...newest];
+}
+
+/**
+ * Why GitHub would create the issue without the labels it was asked for, checked before the
+ * write so the create is refused rather than leaving an unlabelled issue behind. GitHub drops
+ * every label from a token without push access, and any name the repository lacks, and
+ * reports neither.
+ */
+async function labelledCreateRefusal(
+  fetchImpl: Fetch,
+  token: string,
+  repo: RepoRef,
+  wanted: readonly string[]
+): Promise<ForgeError | undefined> {
+  if (wanted.length === 0) return undefined;
+  if ((await readRepository(fetchImpl, token, repo)).permissions?.push === false)
+    return {
+      kind: 'authorization',
+      message: `the token cannot push to ${repo.path}; GitHub creates the issue without its labels for such a token`,
+    };
+  const known = new Set((await repositoryLabels(fetchImpl, token, repo)).map(label => label.name));
+  const missing = wanted.filter(name => !known.has(name));
+  return missing.length > 0
+    ? { kind: 'not_found', message: `No such repository label: ${missing.join(', ')}` }
+    : undefined;
+}
+
+/** A freshly created issue read back as requested: open, with its title, body and every label. */
+function createdAsRequested(
+  request: Extract<ForgeMutationRequest, { op: 'workitem.create' }>,
+  after: Issue,
+  labels: readonly string[]
+): boolean {
+  return (
+    after.title === request.title &&
+    after.body === request.body &&
+    after.state === 'open' &&
+    (request.labels ?? []).every(name => labels.includes(name))
+  );
+}
+
 export async function createWorkItem(
   request: Extract<ForgeMutationRequest, { op: 'workitem.create' }>,
   fetchImpl: Fetch,
@@ -99,15 +204,14 @@ export async function createWorkItem(
   submit: Submit
 ): Promise<ForgeResponse> {
   const { root, path } = location(request.repo);
-  const issues = await githubPages(
-    fetchImpl,
-    token,
-    `${root}/repos/${path}/issues?state=all`,
-    raw => z.array(issueSchema).parse(raw)
-  );
-  const matches = issues.filter(
-    item => item.pull_request === undefined && firstLine(item.body) === request.marker
-  );
+  const issues = await markedCandidates(fetchImpl, token, root, path, request.marker);
+  const matches = [
+    ...new Map(
+      issues
+        .filter(item => item.pull_request === undefined && firstLine(item.body) === request.marker)
+        .map(item => [item.number, item])
+    ).values(),
+  ];
   if (matches.length > 1)
     return refused(request, {
       kind: 'conflict',
@@ -115,7 +219,13 @@ export async function createWorkItem(
     });
   let number: number;
   const changed = matches.length === 0;
+  const wanted = request.labels ?? [];
   if (changed) {
+    // The labels ride in the create request itself. Added one call each afterwards, the issue
+    // is visible without them in between, and a create that fails in that window leaves it
+    // unlabelled for good.
+    const refusal = await labelledCreateRefusal(fetchImpl, token, request.repo, wanted);
+    if (refusal) return refused(request, refusal);
     submit('submitted');
     const raw = await githubRequest(
       fetchImpl,
@@ -123,7 +233,11 @@ export async function createWorkItem(
       `${root}/repos/${path}/issues`,
       {
         method: 'POST',
-        body: JSON.stringify({ title: request.title, body: request.body }),
+        body: JSON.stringify({
+          title: request.title,
+          body: request.body,
+          ...(wanted.length > 0 ? { labels: wanted } : {}),
+        }),
       },
       () => {
         submit('acknowledged');
@@ -135,10 +249,10 @@ export async function createWorkItem(
   }
   const after = await readIssue(fetchImpl, token, { repo: request.repo, number });
   const workitem = issueRecord(request.repo, after, number);
+  const labels = labelNames(after);
   if (
     firstLine(after.body) !== request.marker ||
-    (changed &&
-      (after.title !== request.title || after.body !== request.body || after.state !== 'open'))
+    (changed && !createdAsRequested(request, after, labels))
   ) {
     return changed
       ? unverified(
@@ -152,9 +266,20 @@ export async function createWorkItem(
           message: 'Recovered issue no longer carries the marker',
         });
   }
+  // Reached only on recovery: a fresh create without them is unverified above. Recovery never
+  // writes, so an item a failed create left unlabelled is refused here rather than reported
+  // applied without the labels the caller selects work by.
+  const unlabelled = wanted.filter(name => !labels.includes(name));
+  if (unlabelled.length > 0)
+    return refused(request, {
+      kind: 'conflict',
+      message: `Issue ${String(number)} carries the marker but not the label(s) ${unlabelled.join(', ')}; recovery does not add labels`,
+    });
   return applied(request, {
     changed,
     workitem,
+    // The item's labels as read back; a recovery reports its own, which the request did not set.
+    labels,
     markerDigest: contentDigest(firstLine(after.body)),
     titleDigest: contentDigest(after.title),
     bodyDigest: contentDigest(after.body ?? ''),
@@ -422,9 +547,12 @@ export async function editWorkItemBody(
   const before = await readIssue(fetchImpl, token, request.ref);
   // subjectRecord refuses a pull request number, so the record is an issue's.
   const workitem = { ...subjectRecord(issue, before), kind: 'issue' as const };
-  const bodyDigest = contentDigest(request.body);
   if ((before.body ?? '') === request.body)
-    return applied(request, { changed: false, workitem, bodyDigest });
+    return applied(request, {
+      changed: false,
+      workitem,
+      bodyDigest: contentDigest(before.body ?? ''),
+    });
   const { root, path } = location(request.ref.repo);
   submit('submitted');
   await githubRequest(
@@ -440,15 +568,16 @@ export async function editWorkItemBody(
   let after: Issue;
   try {
     after = await readIssue(fetchImpl, token, request.ref);
-  } catch {
-    return unverified(request, 'Edited issue could not be read back', leaveBehind);
+  } catch (cause) {
+    return unreadable(request, 'Edited issue could not be read back', cause, leaveBehind);
   }
-  const observed = issueRecord(request.ref.repo, after, request.ref.number);
-  return (after.body ?? '') === request.body
-    ? applied(request, { changed: true, workitem: observed, bodyDigest })
-    : unverified(request, 'Issue body read-back did not match', leaveBehind, {
-        workitem: observed,
-      });
+  // The receipt is the body GitHub stored, whatever it is; the host says whether it is the
+  // requested one.
+  return applied(request, {
+    changed: true,
+    workitem: issueRecord(request.ref.repo, after, request.ref.number),
+    bodyDigest: contentDigest(after.body ?? ''),
+  });
 }
 
 export async function handleGithubWorkItemView(
@@ -489,7 +618,7 @@ export async function handleGithubWorkItemList(
     fetchImpl,
     token,
     `${root}/repos/${path}/issues?state=open&labels=${encodeURIComponent(request.label)}`,
-    raw => z.array(issueSchema).parse(raw)
+    raw => z.array(issueSchema.extend({ updated_at: z.iso.datetime({ offset: true }) })).parse(raw)
   );
   return {
     operationId: request.operationId,
@@ -502,7 +631,110 @@ export async function handleGithubWorkItemList(
         // GitHub matches label names case-insensitively; the seam's names are exact.
         items: items
           .filter(item => item.labels.some(label => label.name === request.label))
-          .map(item => itemRecord(request.repo, item)),
+          .map(item => ({ ...itemRecord(request.repo, item), updatedAt: item.updated_at })),
+      },
+    },
+  };
+}
+
+const issueEventSchema = z.object({
+  id: z.number().int(),
+  event: z.string(),
+  created_at: z.iso.datetime({ offset: true }),
+  actor: userSchema.optional(),
+  label: z.object({ name: z.string().min(1) }).optional(),
+});
+
+export async function handleGithubWorkItemLabelAdded(
+  request: Extract<ForgeRequest, { op: 'workitem.label.added' }>,
+  fetchImpl: Fetch,
+  token: string
+): Promise<ForgeResponse> {
+  const { repo, number } = request.subject.ref;
+  const { root, path } = location(repo);
+  const events = await githubPages(
+    fetchImpl,
+    token,
+    `${root}/repos/${path}/issues/${String(number)}/events`,
+    raw => z.array(issueEventSchema).parse(raw)
+  );
+  // GitHub matches label names case-insensitively elsewhere; the seam's names are exact.
+  const order = (event: z.infer<typeof issueEventSchema>): [number, number] => [
+    Date.parse(event.created_at),
+    event.id,
+  ];
+  const latest = events
+    .filter(event => event.event === 'labeled' && event.label?.name === request.name)
+    .reduce<z.infer<typeof issueEventSchema> | undefined>((last, event) => {
+      if (last === undefined) return event;
+      const [at, id] = order(event);
+      const [lastAt, lastId] = order(last);
+      return at > lastAt || (at === lastAt && id > lastId) ? event : last;
+    }, undefined);
+  return {
+    operationId: request.operationId,
+    ok: true,
+    result: {
+      op: request.op,
+      value: {
+        subject: request.subject,
+        name: request.name,
+        added:
+          latest === undefined
+            ? null
+            : {
+                id: String(latest.id),
+                at: latest.created_at,
+                actor: latest.actor === undefined ? null : actor(repo.host, latest.actor),
+              },
+      },
+    },
+  };
+}
+
+const openedIssueSchema = issueSchema.extend({ created_at: z.iso.datetime({ offset: true }) });
+
+/**
+ * The open issues created at or after `since`, newest first. GitHub's `since` filters on
+ * the last update, which is never before creation, so it narrows the pages without losing
+ * an issue; the read stops at the first issue created before `since`. Pull requests share
+ * the issues endpoint and are dropped.
+ */
+export async function handleGithubWorkItemOpened(
+  request: Extract<ForgeRequest, { op: 'workitem.opened' }>,
+  fetchImpl: Fetch,
+  token: string
+): Promise<ForgeResponse> {
+  const { root, path } = location(request.repo);
+  const since = Date.parse(request.since);
+  const issues: z.infer<typeof openedIssueSchema>[] = [];
+  for (let page = 1; ; page++) {
+    const rows = z
+      .array(openedIssueSchema)
+      .parse(
+        await githubRequest(
+          fetchImpl,
+          token,
+          `${root}/repos/${path}/issues?state=open&sort=created&direction=desc&since=${encodeURIComponent(request.since)}&per_page=100&page=${String(page)}`
+        )
+      );
+    const fresh = rows.filter(row => Date.parse(row.created_at) >= since);
+    issues.push(...fresh.filter(row => row.pull_request === undefined));
+    if (rows.length < 100 || fresh.length < rows.length) break;
+  }
+  return {
+    operationId: request.operationId,
+    ok: true,
+    result: {
+      op: request.op,
+      value: {
+        repo: request.repo,
+        since: request.since,
+        items: issues.map(issue => ({
+          ...issueRecord(request.repo, issue),
+          createdAt: issue.created_at,
+          ...authorField(request.repo.host, issue.user),
+        })),
       },
     },
   };

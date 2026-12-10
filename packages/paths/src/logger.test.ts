@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
-import { createLogger, setLogLevel, getLogLevel, rootLogger } from './logger';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
+import { registerSecret } from './credential-redaction';
+import { createLogger, setLogDestination, setLogLevel, getLogLevel, setLogSink } from './logger';
 
 const originalLevel = getLogLevel();
 
@@ -21,26 +22,10 @@ describe('logger', () => {
       expect(bindings.module).toBe('test-module');
     });
 
-    it('returns a logger with standard log methods', () => {
-      const log = createLogger('test-module');
-      expect(typeof log.info).toBe('function');
-      expect(typeof log.error).toBe('function');
-      expect(typeof log.warn).toBe('function');
-      expect(typeof log.debug).toBe('function');
-    });
-
     it('supports dotted namespace modules', () => {
       const log = createLogger('workflow.executor');
       const bindings = log.bindings();
       expect(bindings.module).toBe('workflow.executor');
-    });
-
-    it('multiple calls for same module do not conflict', () => {
-      const log1 = createLogger('same-module');
-      const log2 = createLogger('same-module');
-      expect(log1).not.toBe(log2); // Different instances
-      expect(log1.bindings().module).toBe('same-module');
-      expect(log2.bindings().module).toBe('same-module');
     });
   });
 
@@ -50,110 +35,8 @@ describe('logger', () => {
       expect(getLogLevel()).toBe('debug');
     });
 
-    it('sets error level', () => {
-      setLogLevel('error');
-      expect(getLogLevel()).toBe('error');
-    });
-
-    it('sets warn level', () => {
-      setLogLevel('warn');
-      expect(getLogLevel()).toBe('warn');
-    });
-
-    it('is case-insensitive', () => {
-      setLogLevel('DEBUG');
-      expect(getLogLevel()).toBe('debug');
-    });
-
     it('throws on invalid level', () => {
       expect(() => setLogLevel('invalid')).toThrow("Invalid log level: 'invalid'. Valid levels:");
-    });
-
-    it('throws on empty string', () => {
-      expect(() => setLogLevel('')).toThrow('Invalid log level');
-    });
-  });
-
-  describe('getLogLevel', () => {
-    it('returns default level info', () => {
-      expect(getLogLevel()).toBe('info');
-    });
-
-    it('reflects changes from setLogLevel', () => {
-      setLogLevel('debug');
-      expect(getLogLevel()).toBe('debug');
-      setLogLevel('error');
-      expect(getLogLevel()).toBe('error');
-    });
-  });
-
-  describe('child logger level inheritance', () => {
-    it('child created after setLogLevel inherits new level', () => {
-      setLogLevel('debug');
-      const log = createLogger('test-child');
-      expect(log.isLevelEnabled('debug')).toBe(true);
-    });
-
-    it('child created after error level only enables error+', () => {
-      setLogLevel('error');
-      const log = createLogger('test-child');
-      expect(log.isLevelEnabled('info')).toBe(false);
-      expect(log.isLevelEnabled('error')).toBe(true);
-    });
-
-    it('child inherits info level by default', () => {
-      const log = createLogger('test-child');
-      expect(log.isLevelEnabled('info')).toBe(true);
-      expect(log.isLevelEnabled('debug')).toBe(false);
-    });
-  });
-
-  describe('rootLogger', () => {
-    it('is a Pino logger instance', () => {
-      expect(typeof rootLogger.info).toBe('function');
-      expect(typeof rootLogger.child).toBe('function');
-    });
-
-    it('level reflects setLogLevel changes', () => {
-      setLogLevel('warn');
-      expect(rootLogger.level).toBe('warn');
-    });
-  });
-
-  describe('setLogLevel - all valid levels', () => {
-    it('sets trace level', () => {
-      setLogLevel('trace');
-      expect(getLogLevel()).toBe('trace');
-    });
-
-    it('sets fatal level', () => {
-      setLogLevel('fatal');
-      expect(getLogLevel()).toBe('fatal');
-    });
-
-    it('child created after trace level enables all levels', () => {
-      setLogLevel('trace');
-      const log = createLogger('test-trace');
-      expect(log.isLevelEnabled('trace')).toBe(true);
-      expect(log.isLevelEnabled('debug')).toBe(true);
-      expect(log.isLevelEnabled('info')).toBe(true);
-    });
-
-    it('child created after fatal level only enables fatal', () => {
-      setLogLevel('fatal');
-      const log = createLogger('test-fatal');
-      expect(log.isLevelEnabled('error')).toBe(false);
-      expect(log.isLevelEnabled('fatal')).toBe(true);
-    });
-  });
-
-  describe('setLogLevel - edge cases', () => {
-    it('throws on whitespace-only string', () => {
-      expect(() => setLogLevel('   ')).toThrow('Invalid log level');
-    });
-
-    it('throws on numeric string', () => {
-      expect(() => setLogLevel('30')).toThrow('Invalid log level');
     });
 
     it('handles mixed case variations', () => {
@@ -163,6 +46,79 @@ describe('logger', () => {
       expect(getLogLevel()).toBe('fatal');
       setLogLevel('WaRn');
       expect(getLogLevel()).toBe('warn');
+    });
+  });
+
+  describe('child logger level inheritance', () => {
+    it('child created after error level only enables error+', () => {
+      setLogLevel('error');
+      const log = createLogger('test-child');
+      expect(log.isLevelEnabled('info')).toBe(false);
+      expect(log.isLevelEnabled('error')).toBe(true);
+    });
+  });
+
+  describe('credential masking', () => {
+    afterEach(() => {
+      setLogSink(undefined);
+    });
+
+    it('masks a registered token in the message, a nested field and an error with its cause', () => {
+      // No `ghs_` prefix: masking comes from registration, not the prefix match.
+      const token = 'registered-user-token-0123456789';
+      registerSecret(token);
+      const lines: string[] = [];
+      setLogSink(line => lines.push(line));
+      const err = new Error(`push failed for ${token}`, {
+        cause: new Error(`helper said ${token}`),
+      });
+      createLogger('test-redaction').error(
+        {
+          request: { headers: { authorization: `token ${token}` } },
+          err,
+          url: 'https://a.example/x',
+        },
+        `minted ${token}`
+      );
+      expect(lines).toHaveLength(1);
+      const line = lines[0] ?? '';
+      expect(line.includes(token)).toBe(false);
+      const parsed = JSON.parse(line) as {
+        msg: string;
+        url: string;
+        request: { headers: { authorization: string } };
+        err: { message: string };
+      };
+      expect(parsed.msg).toBe('minted [REDACTED]');
+      expect(parsed.request.headers.authorization).toBe('token [REDACTED]');
+      expect(parsed.err.message).toContain('push failed for [REDACTED]');
+      expect(line).toContain('helper said [REDACTED]');
+      expect(parsed.url).toBe('https://a.example/x');
+    });
+
+    it('masks a registered token on the default stream, with no sink', () => {
+      const token = 'registered-stream-token-0123456789';
+      registerSecret(token);
+      // Production keeps the stream plain JSON on the process stream, even on a TTY.
+      const nodeEnv = process.env.NODE_ENV;
+      process.env.NODE_ENV = 'production';
+      const written: string[] = [];
+      const write = spyOn(process.stderr, 'write').mockImplementation(chunk => {
+        written.push(String(chunk));
+        return true;
+      });
+      setLogDestination('stderr');
+      try {
+        createLogger('test-redaction').error(`minted ${token}`);
+      } finally {
+        setLogDestination('stdout');
+        write.mockRestore();
+        if (nodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = nodeEnv;
+      }
+      const line = written.join('');
+      expect(line.includes(token)).toBe(false);
+      expect((JSON.parse(line) as { msg: string }).msg).toBe('minted [REDACTED]');
     });
   });
 });

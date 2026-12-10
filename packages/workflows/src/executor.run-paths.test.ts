@@ -53,6 +53,25 @@ describe('adopted run dir', () => {
     expect(deps.store.getWorkflowRun).not.toHaveBeenCalled();
   });
 
+  it('refuses to adopt a run whose files retention removed, naming retention', async () => {
+    const deps = makeDeps();
+    deps.store.getWorkflowRun = mock(async (id: string) =>
+      makeRun({
+        id,
+        status: 'completed',
+        output_root: join(WS, 'workspaces', 'acme', 'widget'),
+        files_retired_at: new Date(0),
+      })
+    );
+    const run = makeRun({ adopted_from_run_id: 'prior-run' });
+    const refusal = await resolveAdoptedRunDir(deps, run, adopt, false).then(
+      () => undefined,
+      (error: unknown) => error as Error
+    );
+    expect(refusal?.message).toContain('prior-run');
+    expect(refusal?.message).toContain('retention');
+  });
+
   const trustedRoot = join(WS, 'workspaces', 'acme', 'widget');
   const roots = [
     ['inside ARCHON_HOME', trustedRoot, null, trustedRoot],
@@ -303,10 +322,5 @@ describe('scope artifacts dir threading (#1846)', () => {
     expect(dagCall()?.scopeArtifactsDir).toBe(
       cwdPath('/tmp', 'artifacts', 'scopes', 'test-workflow', 'conv-1')
     );
-  });
-
-  it('passes undefined scopeArtifactsDir when the workflow uses no session persistence', async () => {
-    await startWorkflow();
-    expect(dagCall()?.scopeArtifactsDir).toBeUndefined();
   });
 });

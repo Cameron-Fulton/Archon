@@ -24,7 +24,9 @@
  *    CLAUDE_CODE_USE_VERTEX) are kept.
  */
 import { config } from 'dotenv';
+import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { isLauncherOwnedKey, parseWorkOrderMode, WORK_ORDER_MODE_KEY } from './work-order-env';
 import {
   captureDetachedInstallContext,
   restoreDetachedInstallContext,
@@ -40,13 +42,23 @@ const CLAUDE_CODE_AUTH_VARS = new Set([
   'CLAUDE_CODE_USE_VERTEX',
 ]);
 
+/** The target repo env files and key names stripCwdEnv() removed. Names only, never values. */
+export interface CwdEnvStrip {
+  cwd: string;
+  files: string[];
+  keys: string[];
+}
+
 /**
  * Strip every key named in CWD .env files, whatever its value or source
  * (detached children then restore DETACHED_INSTALL_CONTEXT_KEYS), and nested Claude Code session markers from process.env.
  * Keys in ~/.archon/.env (loaded afterward by each entry point) are unaffected.
  * Safe to call even when no CWD .env files exist.
+ *
+ * Returns what it stripped and prints nothing about it: loadArchonEnv logs it at debug,
+ * and `archon doctor` shows it.
  */
-export function stripCwdEnv(cwd: string = process.cwd()): void {
+export function stripCwdEnv(cwd: string = process.cwd()): CwdEnvStrip {
   const preserveDetachedInstallContext = process.argv
     .slice(2)
     .includes('--internal-detached-run-config');
@@ -54,11 +66,16 @@ export function stripCwdEnv(cwd: string = process.cwd()): void {
     ? captureDetachedInstallContext()
     : undefined;
 
-  const { cwdKeys, strippedFiles } = collectCwdEnvKeys(cwd);
-
-  for (const key of cwdKeys) {
+  const { files, keys } = readCwdEnvKeys(cwd);
+  // A work-order launcher's mode survives a target repository's .env naming it. Bun keeps
+  // an inherited value over the file's, so a value that is not off came from the launcher
+  // or turns the mode on, which only narrows what the run may do.
+  const keepWorkOrderMode = !isWorkOrderModeOff(process.env[WORK_ORDER_MODE_KEY]);
+  for (const key of keys) {
+    if (key === WORK_ORDER_MODE_KEY && keepWorkOrderMode) continue;
     Reflect.deleteProperty(process.env, key);
   }
+  if (keepWorkOrderMode) restoreLauncherOwnedKeys(keys);
 
   // A detached parent already sealed the run config with this install context.
   // Bun's target-repo .env stripping must not delete it before CLI boot can
@@ -67,16 +84,51 @@ export function stripCwdEnv(cwd: string = process.cwd()): void {
     restoreDetachedInstallContext(inheritedInstallContext);
   }
 
-  // Tell the operator what we just did — otherwise the delete loop is silent
-  // and users think their env file was loaded (see #1302).
-  if (cwdKeys.size > 0) {
-    process.stderr.write(
-      `[archon] stripped ${cwdKeys.size} keys from ${cwd} (${strippedFiles.join(', ')}) to prevent target repo env from leaking into Archon processes\n`
-    );
-  }
-
   stripNestedSessionMarkers();
   stripDebuggerEnv();
+  return { cwd, files, keys };
+}
+
+function isWorkOrderModeOff(raw: string | undefined): boolean {
+  try {
+    return !parseWorkOrderMode(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * In work-order mode, put back the launcher-owned keys (the granted Claude login, the
+ * Factory relay) the strip removed because the target repository's .env names them. Only
+ * the value the process was started with counts, never one Bun loaded from that file: on
+ * Linux `/proc/self/environ` holds the environment as exec'd. Elsewhere there is no such
+ * record, so the keys stay stripped and a call needing the login fails closed.
+ */
+function restoreLauncherOwnedKeys(stripped: readonly string[]): void {
+  const owned = stripped.filter(isLauncherOwnedKey);
+  if (owned.length === 0) return;
+  const launched = execEnvironment();
+  for (const key of owned) {
+    const value = launched?.get(key);
+    if (value !== undefined) process.env[key] = value;
+  }
+}
+
+/** The environment this process was exec'd with, where the platform records it. */
+function execEnvironment(): ReadonlyMap<string, string> | undefined {
+  if (process.platform !== 'linux') return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync('/proc/self/environ', 'utf8');
+  } catch {
+    return undefined;
+  }
+  const entries = new Map<string, string>();
+  for (const line of raw.split('\0')) {
+    const at = line.indexOf('=');
+    if (at > 0) entries.set(line.slice(0, at), line.slice(at + 1));
+  }
+  return entries;
 }
 
 function stripNestedSessionMarkers(): void {
@@ -110,9 +162,14 @@ function stripDebuggerEnv(): void {
   }
 }
 
-function collectCwdEnvKeys(cwd: string): { cwdKeys: Set<string>; strippedFiles: string[] } {
-  const cwdKeys = new Set<string>();
-  const strippedFiles: string[] = [];
+/**
+ * The env files in `cwd` that name keys, and the sorted key names; never values. The
+ * single source for what the guard strips: stripCwdEnv() and loadArchonEnv's debug
+ * record read it.
+ */
+export function readCwdEnvKeys(cwd: string): { files: string[]; keys: string[] } {
+  const keys = new Set<string>();
+  const files: string[] = [];
   for (const filename of BUN_AUTO_LOADED_ENV_FILES) {
     const filepath = resolve(cwd, filename);
     // dotenv.config with processEnv:{} parses without writing to process.env.
@@ -132,8 +189,8 @@ function collectCwdEnvKeys(cwd: string): { cwdKeys: Set<string>; strippedFiles: 
     }
     const parsedKeys = Object.keys(result.parsed ?? {});
     if (parsedKeys.length === 0) continue;
-    strippedFiles.push(filename);
-    for (const key of parsedKeys) cwdKeys.add(key);
+    files.push(filename);
+    for (const key of parsedKeys) keys.add(key);
   }
-  return { cwdKeys, strippedFiles };
+  return { files, keys: [...keys].sort() };
 }

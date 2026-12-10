@@ -1,5 +1,6 @@
 import { captureApprovalResolved } from '@archon/paths';
 import {
+  authoredGateDecisions,
   isApprovalContext,
   isGateResolved,
   runAttention,
@@ -15,6 +16,7 @@ import type { OperationContext } from './context';
 import {
   answerText,
   assertAnswerAdmissible,
+  assertGateTakesNoAnswerer,
   ChildRunRedirectError,
   lostGateError,
   unreadableGateMessage,
@@ -127,12 +129,9 @@ export function assertDeclaredDecision(
   approval: ApprovalContext,
   decision: string
 ): void {
-  if (
-    (approval.type !== 'approval' && approval.type !== undefined) ||
-    approval.decisionsAuthored !== true
-  )
-    return;
-  const declaredIds = approval.decisions.map(d => d.id);
+  const declared = authoredGateDecisions(approval);
+  if (declared === undefined) return;
+  const declaredIds = declared.map(d => d.id);
   if (!declaredIds.includes(decision)) {
     throw new Error(
       `Run ${run.id}'s gate does not declare decision '${decision}'. Declared decisions: ` +
@@ -147,7 +146,7 @@ export function assertDeclaredDecision(
  * Handles both interactive_loop and standard approval gate paths.
  * The run STAYS 'paused' — the resolution is recorded on the approval context
  * (`metadata.approval.resolved`, #2075) and the resume machinery already picks
- * up paused runs (resumableStatusClause / findResumableRunByParentConversation).
+ * up paused runs (listResumableRunsByParentConversation, `resumeWorkflow`).
  * Does NOT auto-resume — callers decide whether to execute.
  */
 export async function approveWorkflow(
@@ -164,6 +163,7 @@ export async function approveWorkflow(
   await ctx.assertMayAct(run, actor, 'approve');
   assertAnswerAdmissible(run, origin);
   const approval = assertApprovable(run);
+  assertGateTakesNoAnswerer(run, actor);
 
   const approvalComment = comment ?? 'Approved';
   const isInteractiveLoop = approval.type === 'interactive_loop';
@@ -183,7 +183,7 @@ export async function approveWorkflow(
   let events: GateResolutionEvent[];
   switch (approval.type) {
     case 'writeback': {
-      // Engine-level container write-back gate (Phase C): record the approval so the
+      // Engine-level container write-back gate: record the approval so the
       // resumed executor applies the overlay diff to the live root. The gate discriminates
       // on the gate's OWN `metadata.approval.resolved` (set here) — NOT the run-wide
       // `approval_response`, which is kept only for backward-compat/telemetry (H1). NO

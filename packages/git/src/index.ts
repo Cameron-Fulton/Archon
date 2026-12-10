@@ -20,7 +20,6 @@ export { execFileAsync, mkdirAsync, resolveBashPath } from './exec';
 // Worktree operations
 export {
   getWorktreeBase,
-  isProjectScopedWorktreeBase,
   worktreeExists,
   listWorktrees,
   findWorktreeByBranch,
@@ -53,21 +52,22 @@ export {
   getCurrentBranchStrict,
   localBranchExists,
   countCommitsAhead,
-  countCommitsMissingFromRemotes,
-  checkout,
+  countCommitsNotReachedBy,
   hasUncommittedChanges,
   hasUncommittedChangesStrict,
-  commitAllChanges,
+  hasIndexHidingChanges,
   isBranchMerged,
   isPatchEquivalent,
   isAncestorOf,
   isRevCoveredBy,
   getLastCommitDate,
 } from './branch';
+export {
+  readUncommittedWork,
+  recordUntrackedCopies,
+} from './copy-record';
+export type { UncommittedWork } from './copy-record';
 
-// Forge detection
-export { detectForge } from './forge';
-export type { ForgeType, ForgeInfo } from './forge';
 export { GITHUB_COM_HOST, parseGitHubHost, readGitHubHost, resolveGitHubHost } from './github-host';
 export type { GitHubHost } from './github-host';
 
@@ -75,24 +75,30 @@ export type { GitHubHost } from './github-host';
 export {
   findRepoRoot,
   getDefaultRemote,
-  getRemoteUrl,
   listChildRepos,
   syncWorkspace,
   fetchWithRetry,
   cloneRepository,
   validateCloneUrl,
   syncRepository,
-  addSafeDirectory,
 } from './repo';
+export { addSafeDirectory, removeSafeDirectory } from './safe-directory';
 export type { CloneCredentials, CloneRepositoryOptions } from './repo';
 export { trustRegisteredPath } from './registration-trust';
 
 export {
-  inspectRemoteBranches,
+  inspectRemoteBranch,
+  inspectRemoteDefaultBranch,
   validateBranchName,
   ConfiguredBaseBranchNotFoundError,
   InvalidBaseBranchError,
 } from './remote-branches';
-export type { RemoteBranchTarget, RemoteBranches } from './remote-branches';
+export type {
+  RemoteBranchPresence,
+  RemoteBranchTarget,
+  RemoteDefaultBranch,
+  RemoteReadOptions,
+  RemoteUnavailable,
+} from './remote-branches';
 
 export { githubTokenCredentials } from './credentials';

@@ -1,7 +1,15 @@
+import { formatAge, formatDuration } from '@archon/paths/duration';
+import type { RunThroughput } from '@archon/workflows/throughput';
+import { printRunThroughput } from './workflow-throughput';
+import { printItemLine } from './workflow-run-items';
 import { existsSync, readdirSync, type Dirent } from 'node:fs';
 import * as archonPaths from '@archon/paths';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
-import type { DashboardWorkflowRun } from '@archon/workflows/schemas/workflow-run-listing';
+import {
+  activeNodeLabels,
+  type DashboardWorkflowRun,
+  type RunOwnerObservation,
+} from '@archon/workflows/schemas/workflow-run-listing';
 import type { WorkflowEventRow } from '@archon/workflows/schemas/workflow-event';
 import { join } from 'node:path';
 import type {
@@ -9,52 +17,104 @@ import type {
   UnknownOwnerLiveness,
 } from '@archon/core/services/run-attention-watch';
 import {
+  displayedRunOutcome,
   isApprovalContext,
   isScheduledWorkflowResume,
   isWorkflowWaitContext,
   readRunStopReason,
+  readWorkflowSourceState,
   runAttention,
 } from '@archon/workflows/schemas/workflow-run';
-import { getApprovalDecisions } from '@archon/workflows/schemas/dag-node';
-import type { getTerminalRecord } from '@archon/workflows/terminal-record';
+import { operatorPause } from '@archon/workflows/schemas/operator-pause';
+import {
+  runAttentionLines,
+  stallActionsLine,
+  stalledCallLines,
+} from '@archon/workflows/attention-text';
+import { terminalReason, type getTerminalRecord } from '@archon/workflows/terminal-record';
 import type {
   WorkflowRun,
   WorkflowRunStatus,
-  RunAttention,
   ExecutionOwnerRecord,
-  WorkflowWaitContext,
 } from '@archon/workflows/schemas/workflow-run';
-import { attentionAnswerLines } from '@archon/workflows/deps';
-import { CLI_WORKFLOW_SURFACE } from '../utils/workflow-surface';
+import { CLI_WORKFLOW_SURFACE, attentionAnswerLines } from '@archon/workflows/deps';
 import { writeJsonLine, writeStderr } from '../utils/stdout';
-import { formatAge, getLog } from './workflow-shared';
-import { formatRunUsage } from './workflow-usage';
+import { getLog } from './workflow-shared';
+import type { LatestWorkflowNotice } from '@archon/workflows/workflow-notice';
+import { formatUsageReport } from '@archon/workflows/run-usage-format';
+import type { RunUsageReport } from '@archon/workflows/schemas/run-usage-report';
+import { printRefusedStart, stallMessageLine } from './workflow-run-output';
 import { printRequestedBy, type RequestedBy } from '../utils/requested-by';
 import {
   formatFanOutOutcome,
   fetchVerboseEvents,
+  printLoopRounds,
   printVerboseNodes,
 } from './workflow-node-summaries';
+
+/**
+ * Where a run's definitions came from, when it read them from the base branch: the commit,
+ * the commit its code started at when that differs (a continued or reused checkout), and
+ * every file taken from a checkout, so a forgotten local edit shows.
+ */
+function printDefinitions(run: Pick<WorkflowRun, 'metadata' | 'checkout_baseline'>): void {
+  const state = readWorkflowSourceState(run.metadata);
+  const definitions = state.kind === 'recorded' ? state.record.definitions : undefined;
+  if (definitions?.from !== 'base') return;
+  const code = run.checkout_baseline?.kind === 'git' ? run.checkout_baseline.commit : null;
+  const differs =
+    code && code !== definitions.commit ? `; code starts at ${code.slice(0, 12)}` : '';
+  console.log(
+    `  Definitions: ${definitions.remote === undefined ? '' : `${definitions.remote}/`}${definitions.branch} at ${definitions.commit.slice(0, 12)}${differs}`
+  );
+  printFiles(`Local files from ${definitions.checkout}`, definitions.local_files);
+  if (definitions.run_files)
+    printFiles(
+      `Files from the parent run's checkout ${definitions.run_files.checkout}`,
+      definitions.run_files.files
+    );
+}
+
+function printFiles(title: string, files: readonly { change: string; path: string }[]): void {
+  if (files.length === 0) return;
+  console.log(`  ${title}:`);
+  for (const file of files) console.log(`    ${file.change} ${file.path}`);
+}
 
 export async function printStatusRun(
   host: WorkflowHost,
   run: DashboardWorkflowRun,
-  verbose: boolean | undefined
+  verbose: boolean | undefined,
+  notice?: LatestWorkflowNotice,
+  owner?: RunOwnerObservation | null
 ): Promise<void> {
-  const age = formatAge(run.started_at);
   console.log(`  ID:     ${run.id}`);
   console.log(`  Name:   ${run.workflow_name}`);
+  printItemLine(run.item_key);
   console.log(`  Path:   ${run.working_path ?? '(none)'}`);
   console.log(`  Status: ${run.status}`);
-  const attention = runAttention(run);
-  if (attention?.kind === 'stalled_tool_calls') console.log(formatToolAttention(attention));
-  if (attention?.kind === 'usage_limit')
-    console.log(usageLimitWaitLine(attention.nodeId, attention.resumeAt));
-  if (run.outcome) console.log(`  Authored outcome: ${run.outcome}`);
-  console.log(`  Age:    ${age}`);
+  // Only a run reported unreachable has a move to name; `unknown` has none.
+  const ownerLine =
+    owner === 'unreachable'
+      ? `unreachable — resume: archon workflow resume ${run.id}   abandon: archon workflow abandon ${run.id}`
+      : (owner ?? null);
+  if (ownerLine !== null) console.log(`  Owner:  ${ownerLine}`);
+  for (const line of runAttentionLines(CLI_WORKFLOW_SURFACE, run)) console.log(`  ${line}`);
+  await printStallMessages(host, run);
+  const outcome = displayedRunOutcome(run);
+  if (outcome !== null) console.log(`  Authored outcome: ${outcome}`);
+  printDefinitions(run);
+  console.log(runTimeLine(run));
+  if (notice !== undefined) {
+    // The run's own latest account of what it is doing or did.
+    const labels = Object.entries(notice.labels).map(([key, value]) => `${key}=${value}`);
+    console.log(
+      `  Notice: ${[notice.text, ...(labels.length > 0 ? [labels.join(' ')] : [])].join('  ')} (${formatAge(notice.at)} ago)`
+    );
+  }
   if (run.active_nodes.length > 0) {
     console.log(
-      `  Active node${run.active_nodes.length === 1 ? '' : 's'}: ${run.active_nodes.join(', ')}`
+      `  Active node${run.active_nodes.length === 1 ? '' : 's'}: ${activeNodeLabels(run).join(', ')}`
     );
   }
 
@@ -69,23 +129,34 @@ export async function printStatusRun(
   console.log('');
 }
 
-export function usageLimitWaitLine(nodeId: string, resumeAt: string): string {
-  return `  Wait:   provider usage or rate limit at '${nodeId}' — tries again at ${resumeAt}`;
+/** The engine's messages to a running run's stalled sessions: a CLI fact, not advice. */
+async function printStallMessages(host: WorkflowHost, run: DashboardWorkflowRun): Promise<void> {
+  const attention = runAttention(run);
+  if (attention?.kind !== 'stalled_tool_calls') return;
+  const stalledSteps = new Set(attention.calls.map(call => call.nodeId));
+  for (const line of await stallMessageStatusLines(host, run.id, stalledSteps)) console.log(line);
 }
 
-export function formatToolAttention(
-  attention: Extract<RunAttention, { kind: 'stalled_tool_calls' }>
-): string {
-  return (
-    `Run ${attention.runId} is still running; tool calls need attention:\n` +
-    attention.calls
-      .map(
-        call =>
-          `  ${call.nodeId} · ${call.provider} · ${call.name}: ${call.title || call.name} (running ${Math.floor(call.elapsedMs / 1000)}s; no progress ${Math.floor(call.stalledForMs / 1000)}s)`
-      )
-      .join('\n') +
-    `\nInspect with archon workflow logs ${attention.runId}, or request recovery with archon workflow end-turn ${attention.runId}.`
-  );
+/** The engine's latest message to each step that has stalled calls now; other steps' history is left out. */
+async function stallMessageStatusLines(
+  host: WorkflowHost,
+  runId: string,
+  stalledSteps: ReadonlySet<string>
+): Promise<string[]> {
+  let rows: WorkflowEventRow[];
+  try {
+    rows = (await host.deps.store.listEventsForRuns([runId], ['stall_message'])).get(runId) ?? [];
+  } catch (error) {
+    getLog().warn({ err: error as Error, runId }, 'cli.stall_messages_fetch_failed');
+    return ['  Engine: messages to stalled sessions unavailable — see logs'];
+  }
+  const latest = new Map<string, WorkflowEventRow>();
+  for (const row of rows)
+    if (row.step_name !== null && stalledSteps.has(row.step_name)) latest.set(row.step_name, row);
+  return [...latest.values()].flatMap(row => {
+    const line = stallMessageLine(row);
+    return line === undefined ? [] : [`  Engine: ${line} (${formatAge(row.created_at)} ago)`];
+  });
 }
 
 export async function writeWaitOutcome(
@@ -94,29 +165,24 @@ export async function writeWaitOutcome(
   result: RunWaitResult,
   json: boolean | undefined
 ): Promise<void> {
-  if (result.kind === 'not_found') {
-    if (json) {
-      await writeJsonLine({ ok: false, runId, action: 'wait', error: 'not_found' });
-    } else {
-      console.log(formatWaitOutcome(resolvedId, result));
-    }
-    return;
-  }
+  if (json) await writeJsonLine(waitOutcomePayload(runId, resolvedId, result));
+  else console.log(formatWaitOutcome(resolvedId, result));
+}
 
-  if (json) {
-    await writeJsonLine({
-      ok: true,
-      action: 'wait',
-      runId: resolvedId,
-      result: result.kind,
-      ...(result.kind === 'attention' ? { attention: result.attention } : {}),
-      ...(result.kind === 'deadline' || result.kind === 'owner_lost'
-        ? { observedStatus: result.observedStatus }
-        : {}),
-    });
-  } else {
-    console.log(formatWaitOutcome(resolvedId, result));
-  }
+/** The `--json` value `workflow wait` prints for one run: `runId` is the id as the caller gave it. */
+export function waitOutcomePayload(runId: string, resolvedId: string, result: RunWaitResult) {
+  if (result.kind === 'not_found')
+    return { ok: false, runId, action: 'wait', error: 'not_found' } as const;
+  return {
+    ok: true,
+    action: 'wait',
+    runId: resolvedId,
+    result: result.kind,
+    ...(result.kind === 'attention' ? { attention: result.attention } : {}),
+    ...(result.kind === 'deadline' || result.kind === 'owner_lost'
+      ? { observedStatus: result.observedStatus }
+      : {}),
+  } as const;
 }
 
 /**
@@ -146,7 +212,12 @@ export function formatWaitOutcome(watchedRunId: string, result: RunWaitResult): 
   const attention = result.attention;
   switch (attention.kind) {
     case 'stalled_tool_calls':
-      return formatToolAttention(attention);
+      return [
+        `Run ${attention.runId} is still running; tool calls need attention:`,
+        ...stalledCallLines(attention).map(line => `  ${line}`),
+        `Inspect with archon workflow logs ${attention.runId}`,
+        stallActionsLine(attention.runId),
+      ].join('\n');
     case 'terminal':
       return `Run ${watchedRunId} ${attention.status}.`;
     case 'awaiting_response':
@@ -427,6 +498,19 @@ export function readParseWarningEvents(events: readonly WorkflowEventRow[]): str
 
 type TerminalRecord = ReturnType<typeof getTerminalRecord>;
 
+/**
+ * How long a run has been going, or for an ended run when it ended and how long it ran: an
+ * age that keeps growing after the end reads as a run still at work.
+ */
+export function runTimeLine(run: {
+  started_at: Date | string;
+  completed_at: Date | string | null;
+}): string {
+  if (run.completed_at === null) return `  Age:    ${formatAge(run.started_at)}`;
+  const ran = new Date(run.completed_at).getTime() - new Date(run.started_at).getTime();
+  return `  Ended:  ${formatAge(run.completed_at)} ago (ran ${formatDuration(ran)})`;
+}
+
 /** The text view of `workflow get`, in its fixed line order. */
 export function printRunDetail(
   run: WorkflowRun,
@@ -437,6 +521,8 @@ export function printRunDetail(
     events: WorkflowEventRow[];
     verbose: boolean | undefined;
     requestedBy?: RequestedBy;
+    throughput?: RunThroughput;
+    usage: RunUsageReport;
   }
 ): void {
   const { transcriptPath, terminalRecord, leaveBehind, events, verbose } = detail;
@@ -445,11 +531,16 @@ export function printRunDetail(
   printRequestedBy(detail.requestedBy);
   console.log(`  Path:   ${run.working_path ?? '(none)'}`);
   console.log(`  Start:  ${describeCheckoutBaseline(run.checkout_baseline)}`);
+  printDefinitions(run);
   console.log(`  Transcript: ${transcriptPath ?? '(unavailable)'}`);
   console.log(`  Status: ${run.status}`);
-  if (run.outcome) console.log(`  Authored outcome: ${run.outcome}`);
-  console.log(`  Age:    ${formatAge(run.started_at)}`);
-  for (const line of formatRunUsage(run.metadata)) console.log(line);
+  const outcome = displayedRunOutcome(run);
+  if (outcome !== null) console.log(`  Authored outcome: ${outcome}`);
+  printRefusedStart(run);
+  printReason(terminalRecord);
+  console.log(runTimeLine(run));
+  for (const line of formatUsageReport(detail.usage)) console.log(line);
+  printRunThroughput(detail.throughput);
   printRunPauseLines(run);
   // Only a failed run's stop reason describes how it ended. A run can leave 'failed'
   // with the key still set (cancelWorkflowRun abandons a failed run without touching
@@ -471,12 +562,25 @@ export function printRunDetail(
       for (const w of parseWarnings) console.log(`    - ${w}`);
     }
     printVerboseNodes(events);
+    printLoopRounds(run, events);
   }
 }
 
-/** The gate, choices, wait and scheduled-resume lines of a paused or failed run. */
+/** Why a run that failed, or completed with a failed outcome, ended that way. */
+function printReason(terminalRecord: TerminalRecord | null): void {
+  for (const reason of terminalReason(terminalRecord)) console.log(`  Reason: ${reason}`);
+}
+
+/**
+ * What a paused or running run needs and how to answer it, then the CLI's own facts beside
+ * it: an interactive loop's completion, an event or time wait, an answered attention wait,
+ * and a failed run's scheduled resume.
+ */
 function printRunPauseLines(run: WorkflowRun): void {
-  printApprovalGateLines(run);
+  for (const line of runAttentionLines(CLI_WORKFLOW_SURFACE, run)) console.log(`  ${line}`);
+  // Any gate or wait beside an operator pause is history.
+  if (operatorPause(run)?.state === 'paused') return;
+  printLoopGateLine(run);
   printWaitLines(run);
   const scheduledResume = run.metadata.scheduled_resume;
   if (
@@ -490,15 +594,14 @@ function printRunPauseLines(run: WorkflowRun): void {
   }
 }
 
-function printApprovalGateLines(run: WorkflowRun): void {
+function printLoopGateLine(run: WorkflowRun): void {
   // Paused interactive-loop gate: one honest line so a human (or an agent parsing
   // the plain output) sees whether any declared completion condition completed
   // the paused iteration (#2074). --json already carries the full metadata.approval.
   const gateMeta = run.metadata.approval;
-  const waitMeta = run.metadata.wait;
   if (
     run.status === 'paused' &&
-    !isWorkflowWaitContext(waitMeta) &&
+    !isWorkflowWaitContext(run.metadata.wait) &&
     isApprovalContext(gateMeta) &&
     gateMeta.type === 'interactive_loop'
   ) {
@@ -507,51 +610,30 @@ function printApprovalGateLines(run: WorkflowRun): void {
       `  Gate:   awaiting approval — completion condition met: ${completionMet} (iteration ${String(gateMeta.iteration ?? '?')})`
     );
   }
-  if (
-    run.status === 'paused' &&
-    !isWorkflowWaitContext(waitMeta) &&
-    isApprovalContext(gateMeta) &&
-    gateMeta.type !== 'child_workflow' &&
-    gateMeta.type !== 'fan_out' &&
-    !gateMeta.resolved
-  ) {
-    console.log(`  Choices: ${gateMeta.message}`);
-    for (const decision of getApprovalDecisions(gateMeta)) {
-      const display = decision.label ? `${decision.label} (${decision.id})` : decision.id;
-      console.log(`    ${display}: archon workflow respond ${run.id} ${decision.id} [text]`);
-    }
-  }
 }
 
+/** The waits the shared attention lines do not describe: event, time, and an attention wait's occurrence or answer. */
 function printWaitLines(run: WorkflowRun): void {
   const waitMeta = run.metadata.wait;
   if (run.status !== 'paused' || !isWorkflowWaitContext(waitMeta)) return;
-  if (waitMeta.kind === 'attention') {
-    printAttentionWaitLines(run, waitMeta);
-  } else {
-    console.log(
-      waitMeta.kind === 'event'
-        ? `  Wait:   event '${waitMeta.event ?? '?'}' until ${waitMeta.resumeAt}`
-        : waitMeta.kind === 'quota'
-          ? usageLimitWaitLine(waitMeta.nodeId, waitMeta.resumeAt)
-          : `  Wait:   until ${waitMeta.resumeAt}`
-    );
+  switch (waitMeta.kind) {
+    case 'attention': {
+      const attention = runAttention(run);
+      console.log(
+        attention?.kind === 'attention'
+          ? `  Occurrence: ${attention.occurrence}`
+          : `  Wait:   answered via ${String(waitMeta.answeredVia)} at ${String(waitMeta.answeredAt)}; awaiting continuation`
+      );
+      return;
+    }
+    case 'quota':
+      return;
+    case 'event':
+      console.log(`  Wait:   event '${waitMeta.event ?? '?'}' until ${waitMeta.resumeAt}`);
+      return;
+    case 'time':
+      console.log(`  Wait:   until ${waitMeta.resumeAt}`);
   }
-}
-
-function printAttentionWaitLines(
-  run: WorkflowRun,
-  waitMeta: Extract<WorkflowWaitContext, { kind: 'attention' }>
-): void {
-  const attention = runAttention(run);
-  console.log(
-    attention?.kind === 'attention'
-      ? `  Wait:   needs attention — ${waitMeta.message} (occurrence ${attention.occurrence})`
-      : `  Wait:   answered via ${String(waitMeta.answeredVia)} at ${String(waitMeta.answeredAt)}; awaiting continuation`
-  );
-  if (attention?.kind === 'attention')
-    for (const line of attentionAnswerLines(CLI_WORKFLOW_SURFACE, attention))
-      console.log(`    ${line}`);
 }
 
 /** Unfinished fan-out child work under each node of a finished run. */

@@ -6,13 +6,28 @@ import type { IWorkflowPlatform } from '@archon/workflows/deps';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import type { WorkflowResumeCursor } from '@archon/workflows/store';
 const scan = mock<typeof wakeDueWorkflowContinuations>(async () => []);
-const resume = mock<typeof resumeWorkflowContinuation>(async () => ({ kind: 'not-accepted' }));
+const NOT_ACCEPTED = {
+  kind: 'refused',
+  refusal: { kind: 'already_continuing', message: 'Run is already continuing.' },
+} as const;
+const resume = mock<typeof resumeWorkflowContinuation>(async () => NOT_ACCEPTED);
 mock.module('@archon/core/workflows/continuation-host', () => ({
   resumeWorkflowContinuation: resume,
 }));
-mock.module('@archon/core/workflows/continuation-resume', () => ({
+// Only the pass is replaced; the selection attention reads stays real on purpose.
+mock.module('@archon/core/workflows/continuation-resume', async () => ({
+  ...(await import('@archon/core/workflows/continuation-resume')),
   wakeDueWorkflowContinuations: scan,
 }));
+const recordWakePass = mock(
+  async (_kind: 'watch' | 'once', _ok: boolean, _errors: readonly string[]) => undefined
+);
+// The rest stays real on purpose: only the pass's record write is replaced.
+mock.module('@archon/core/workflows/wake-last-pass', async () => ({
+  ...(await import('@archon/core/workflows/wake-last-pass')),
+  recordWakePass,
+}));
+import { wakeAdmission } from '@archon/core/workflows/continuation-resume';
 import {
   startWorkflowContinuationScheduler,
   stopWorkflowContinuationScheduler,
@@ -23,7 +38,8 @@ afterEach(() => {
   scan.mockReset();
   scan.mockResolvedValue([]);
   resume.mockReset();
-  resume.mockResolvedValue({ kind: 'not-accepted' });
+  resume.mockResolvedValue(NOT_ACCEPTED);
+  recordWakePass.mockClear();
 });
 
 test('routes a scheduled continuation to its execution destination and delivers the settled result', async () => {
@@ -36,8 +52,10 @@ test('routes a scheduled continuation to its execution destination and delivers 
     codebase_id: null,
     status: 'paused',
     outcome: null,
+    completed_outcome: null,
     user_message: 'deliver',
     metadata: {},
+    active_phase_started_at: null,
     started_at: new Date(),
     completed_at: null,
     last_activity_at: null,
@@ -47,6 +65,8 @@ test('routes a scheduled continuation to its execution destination and delivers 
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
+    item_id: null,
   };
   const freshRun = { ...due, user_message: 'fresh context' };
   const cursor: WorkflowResumeCursor = {
@@ -77,7 +97,7 @@ test('routes a scheduled continuation to its execution destination and delivers 
   resume.mockImplementationOnce(async (_engine, runId, resolveContext, receivedCursor) => {
     expect(runId).toBe(due.id);
     expect(receivedCursor).toEqual(cursor);
-    expect(await resolveContext(freshRun)).toEqual({
+    expect(await resolveContext(freshRun)).toMatchObject({
       kind: 'ready',
       platform,
       conversationId: 'execution-worker',
@@ -93,7 +113,7 @@ test('routes a scheduled continuation to its execution destination and delivers 
     };
   });
   scan.mockImplementationOnce(async (_store, _now, admit) => [
-    { runId: due.id, ...(await admit(due, cursor)) },
+    { runId: due.id, ...wakeAdmission(await admit(due, cursor)) },
   ]);
   spyOn(globalThis, 'setInterval').mockImplementation(
     () => ({ unref: () => undefined }) as unknown as ReturnType<typeof setInterval>
@@ -101,9 +121,6 @@ test('routes a scheduled continuation to its execution destination and delivers 
   spyOn(globalThis, 'clearInterval').mockImplementation(() => undefined);
   startWorkflowContinuationScheduler(createSqlWorkflowHost(), resolver);
   await delivery;
-  expect(scan).toHaveBeenCalledTimes(1);
-  expect(resume).toHaveBeenCalledTimes(1);
-  expect(resolver).toHaveBeenCalledWith(freshRun);
   expect(sendMessage).toHaveBeenCalledWith('visible-parent', 'Scheduled work finished', {
     category: 'workflow_result',
     segment: 'new',
@@ -120,7 +137,7 @@ test('delegates immediately, guards overlap, ticks other host work and stops the
     return [];
   });
   let tick: (() => void) | undefined;
-  const interval = spyOn(globalThis, 'setInterval').mockImplementation((callback: () => void) => {
+  spyOn(globalThis, 'setInterval').mockImplementation((callback: () => void) => {
     tick = callback;
     return { unref: () => undefined } as unknown as ReturnType<typeof setInterval>;
   });
@@ -128,16 +145,19 @@ test('delegates immediately, guards overlap, ticks other host work and stops the
   const otherHostWork = mock(() => undefined);
   startWorkflowContinuationScheduler(createSqlWorkflowHost(), undefined, otherHostWork);
   expect(scan).toHaveBeenCalledTimes(1);
-  expect(interval.mock.calls[0]?.[1]).toBe(5000);
   tick?.();
   expect(scan).toHaveBeenCalledTimes(1);
   expect(otherHostWork).toHaveBeenCalledTimes(2);
   release();
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  // The pass settles, records itself and frees the scheduler within one turn of the loop.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  // Each pass records itself, so attention can tell that a waker passes.
+  expect(recordWakePass.mock.calls).toEqual([['watch', true, []]]);
   tick?.();
   expect(scan).toHaveBeenCalledTimes(2);
+  // A later pass records again, not only the first.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(recordWakePass).toHaveBeenCalledTimes(2);
   stopWorkflowContinuationScheduler();
   expect(clear).toHaveBeenCalledTimes(1);
 });

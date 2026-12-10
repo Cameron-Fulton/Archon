@@ -13,9 +13,12 @@ import {
 } from '@archon/forge/operations';
 import type { PrRef } from '@archon/forge';
 import { githubPages, githubRequest, location, type Fetch } from './api';
-import { applied, refused, unverified, type Submit } from './mutation-outcome';
-import { readIssue, subjectRecord } from './workitems';
+import { applied, refused, unreadable, unverified, type Submit } from './mutation-outcome';
+
+import { namesRepository } from './api-url';
+import { firstLine, readIssue, subjectRecord } from './workitems';
 import { actor, userSchema } from './actor';
+import { readPull } from './pull-requests';
 
 const commentSchema = z.object({
   id: z.union([z.number().int(), z.string().min(1)]),
@@ -51,11 +54,17 @@ export async function upsertComment(
   }
   const ref = request.op === 'comment.upsert' ? request.ref : request.subject.ref;
   // GitHub serves issue and pull-request comments from one endpoint, so a subject's
-  // kind is proved against the item before anything is written to it.
-  const subject =
-    request.op === 'workitem.comment.upsert'
-      ? { workitem: subjectRecord(request.subject, await readIssue(fetchImpl, token, ref)) }
-      : {};
+  // kind is proved against the item before anything is written to it. The legacy form
+  // is the pull-request form: it is proved by reading the pull request, which answers
+  // not found for an issue number and needs only the pull-request read the form already
+  // needs (a builder token may lack issues:read). Work-order mode relies on this to keep
+  // review verdicts off issues (forge `dispatch.ts`).
+  let subject: { workitem?: ReturnType<typeof subjectRecord> } = {};
+  if (request.op === 'workitem.comment.upsert') {
+    subject = { workitem: subjectRecord(request.subject, await readIssue(fetchImpl, token, ref)) };
+  } else {
+    await readPull(fetchImpl, token, ref);
+  }
   const { root, path } = location(ref.repo);
   const issue = `${root}/repos/${path}/issues/${String(ref.number)}`;
   const comments = await githubPages(fetchImpl, token, `${issue}/comments`, raw =>
@@ -77,6 +86,7 @@ export async function upsertComment(
       changed: false,
       ...subject,
       comment: commentRecord(ref, previous),
+      markerDigest: contentDigest(firstLine(previous.body)),
     });
   }
   submit('submitted');
@@ -110,14 +120,13 @@ export async function upsertComment(
         `${root}/repos/${path}/issues/comments/${String(written.id)}`
       )
     );
-  } catch {
-    return unverified(request, 'Comment could not be read back', leaveBehind, subject);
+  } catch (cause) {
+    return unreadable(request, 'Comment could not be read back', cause, leaveBehind, subject);
   }
   const comment = commentRecord(ref, observed);
   if (
     String(observed.id) !== String(written.id) ||
-    // GitHub echoes owner/name in its registered case (see sameRepo).
-    observed.issue_url.toLowerCase() !== issue.toLowerCase() ||
+    !namesRepository(observed.issue_url, path, ref.number) ||
     (observed.body ?? '') !== request.body
   ) {
     return unverified(request, 'Comment read-back did not match', leaveBehind, {
@@ -125,7 +134,12 @@ export async function upsertComment(
       comment,
     });
   }
-  return applied(request, { changed: true, ...subject, comment });
+  return applied(request, {
+    changed: true,
+    ...subject,
+    comment,
+    markerDigest: contentDigest(firstLine(observed.body)),
+  });
 }
 
 export async function handleGithubWorkItemComments(
@@ -134,7 +148,12 @@ export async function handleGithubWorkItemComments(
   token: string
 ): Promise<ForgeResponse> {
   const { ref } = request.subject;
-  // One endpoint serves issue and pull-request comments, so the kind is proved first.
+  // One endpoint serves issue and pull-request comments, so the kind is proved first. A
+  // pull-request subject is proved by reading the pull request, which answers not found
+  // for an issue number, before the item endpoint is read at all: work-order mode allows
+  // this read only on a pull request (forge `dispatch.ts`), and an issue's text must never
+  // reach that caller.
+  if (request.subject.kind === 'pr') await readPull(fetchImpl, token, ref);
   const workitem = subjectRecord(request.subject, await readIssue(fetchImpl, token, ref));
   const { root, path } = location(ref.repo);
   const comments = await githubPages(

@@ -10,10 +10,9 @@
  * How the layers merge lives in config-merge.ts, and what each block may hold in
  * config-validation.ts.
  */
-import { validateWorktreePostCreate } from '@archon/isolation';
-import type { OpencodeProviderDefaults } from '@archon/providers/types';
 import { readFile as fsReadFile, writeFile, mkdir } from 'fs/promises';
 import { join, dirname } from 'path';
+import { YAMLParseError } from 'yaml';
 import { createLogger, getArchonConfigPath } from '@archon/paths';
 import { buildAiProfile, TIER_NAMES } from '@archon/workflows/model-validation';
 import type { RawAliasEntry, TierName } from '@archon/workflows/model-validation';
@@ -23,29 +22,21 @@ import type {
   MergedConfig,
   SafeConfig,
   AssistantDefaults,
+  AssistantDefaultsConfig,
   ClaudeProviderDefaults,
   CodexProviderDefaults,
-  CopilotProviderDefaults,
   PiProviderDefaults,
   RawTiersConfig,
 } from './config-types';
+import { logConfigWarnings, parseConfigMapping, validateConfigMapping } from './config-file';
 import {
   ConfigParseError,
-  type ConfigFileLabel,
   InvalidConfigError,
   isConfigRecord,
-  validateAssistantDefaults,
-  validateGlobalConfigBlocks,
-  validateModelBindingConfig,
-  validateWorkflowContinuationConfig,
+  validateProviderConcurrencyConfig,
 } from './config-validation';
-import {
-  applyEnvOverrides,
-  getDefaults,
-  mergeAssistantDefaults,
-  mergeGlobalConfig,
-  mergeRepoConfig,
-} from './config-merge';
+import { patchYamlText, yamlTextReadsAs } from './config-yaml-patch';
+import { applyEnvOverrides, getDefaults, mergeGlobalConfig, mergeRepoConfig } from './config-merge';
 
 // Wrapper functions for file I/O - allows mocking without polluting fs/promises globally
 export async function readConfigFile(path: string): Promise<string> {
@@ -93,18 +84,14 @@ const SAFE_ASSISTANT_FIELDS: {
   codex: ['model', 'modelReasoningEffort', 'webSearchMode'],
   // community providers — list each field we're confident is safe to
   // show in the web UI. Unknown providers fall through with no fields.
-  opencode: ['model'],
   pi: ['model'],
-  copilot: ['model'],
 };
 
 /** Each listed field must be a key of its provider's schema-derived defaults. */
 interface SafeFieldOwners {
   claude: ClaudeProviderDefaults;
   codex: CodexProviderDefaults;
-  opencode: OpencodeProviderDefaults;
   pi: PiProviderDefaults;
-  copilot: CopilotProviderDefaults;
 }
 
 const safeFieldsByProvider: Partial<Record<string, readonly string[]>> = SAFE_ASSISTANT_FIELDS;
@@ -137,38 +124,6 @@ function getLog(): ReturnType<typeof createLogger> {
   return cachedLog;
 }
 
-/**
- * Parse YAML using Bun's native YAML parser
- */
-function parseYaml(content: string): unknown {
-  return Bun.YAML.parse(content);
-}
-
-/**
- * Parse a config file into its top-level map of settings; an empty file is `{}`.
- * Bun's YAML error names neither the file nor the line, so the message adds the file.
- */
-function parseConfigMapping(
-  content: string,
-  configPath: string,
-  label: ConfigFileLabel
-): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(content);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new ConfigParseError(label, configPath, `is not valid YAML (${reason}).`, {
-      cause: error,
-    });
-  }
-  if (parsed === null || parsed === undefined) return {};
-  if (!isConfigRecord(parsed)) {
-    throw new ConfigParseError(label, configPath, 'is not a map of settings at its top level.');
-  }
-  return parsed;
-}
-
 // Cache for loaded configs
 let cachedGlobalConfig: GlobalConfig | null = null;
 
@@ -189,7 +144,7 @@ const DEFAULT_CONFIG_CONTENT = `# Archon Global Configuration
 #   claude:
 #     model: sonnet
 #   codex:
-#     model: gpt-5.6-sol
+#     model: gpt-6.1-sol
 #     modelReasoningEffort: medium
 #     webSearchMode: disabled
 #     additionalDirectories:
@@ -198,13 +153,11 @@ const DEFAULT_CONFIG_CONTENT = `# Archon Global Configuration
 # Model tier presets (usable as model: small / medium / large)
 # tiers:
 #   large: { provider: claude, model: opus }
-#   medium: { provider: codex, model: gpt-5.6-terra, effort: high }
+#   medium: { provider: codex, model: gpt-6.1-terra, effort: high }
 #   small: { provider: pi, model: minimax-m3 }
 
 # Streaming mode per platform (stream or batch)
 # streaming:
-#   telegram: stream
-#   discord: batch
 #   slack: batch
 
 # Concurrency settings
@@ -212,6 +165,12 @@ const DEFAULT_CONFIG_CONTENT = `# Archon Global Configuration
 #   maxConversations: 10
 #   providers:        # optional cap on simultaneous attempts per provider; unlisted = unlimited
 #     pi: 1
+#   runs: 6           # optional number of run trees this install executes at once; unset = no limit
+
+# Days an ended run keeps its workflow source snapshot, artifacts, log and streamed
+# provider text; its row and every other event stay
+# retention:
+#   days: 14          # the default; false turns retention off
 `;
 
 /**
@@ -248,10 +207,9 @@ async function readConfigFileIfPresent(configPath: string): Promise<string | und
 }
 
 /**
- * Read ~/.archon/config.yaml. A missing file loads as empty and, unless
- * `readOnly`, is created from the documented template. Every other failure throws, naming the file:
- * permissions, YAML syntax, a top level that is not a mapping, or a rejected `tiers`/`aliases`, `streaming`,
- * `attentionNotices`, `concurrency` or `workflows` block.
+ * Read ~/.archon/config.yaml through its schema (`config-file.ts`). A missing file loads
+ * as empty and, unless `readOnly`, is created from the documented template. Every other
+ * failure throws, naming the file and the key. Warnings are logged once per process.
  */
 async function readGlobalConfig(configPath: string, readOnly: boolean): Promise<GlobalConfig> {
   const content = await readConfigFileIfPresent(configPath);
@@ -259,9 +217,13 @@ async function readGlobalConfig(configPath: string, readOnly: boolean): Promise<
     if (!readOnly) await createDefaultConfig(configPath);
     return {};
   }
-  const parsed = parseConfigMapping(content, configPath, 'Global config');
-  validateGlobalConfigBlocks(parsed, configPath);
-  return parsed as GlobalConfig;
+  const { config, warnings } = validateConfigMapping(
+    parseConfigMapping(content, configPath, 'global'),
+    configPath,
+    'global'
+  );
+  logConfigWarnings(configPath, 'global', warnings);
+  return config;
 }
 
 /** Options for config reads. */
@@ -291,78 +253,31 @@ export async function loadGlobalConfig(
 
   const configPath = getArchonConfigPath();
   const parsed = await readGlobalConfig(configPath, readOnly);
-  validateAssistantDefaults(parsed, configPath);
   if (readOnly) return parsed;
   cachedGlobalConfig = parsed;
   return cachedGlobalConfig;
 }
 
-/**
- * Coerce `recommendedWorkflows` to a clean `string[]` of trimmed non-empty
- * entries. Non-array values, non-string entries, and empties are dropped.
- * Advisory data — never throws.
- */
-function sanitizeRecommendedWorkflows(raw: unknown, configPath: string): string[] | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (!Array.isArray(raw)) {
-    getLog().debug(
-      { configPath, rawType: typeof raw },
-      'config.recommended_workflows_not_array_ignored'
-    );
-    return undefined;
-  }
-  const cleaned: string[] = [];
-  for (const entry of raw) {
-    if (typeof entry === 'string' && entry.trim().length > 0) {
-      cleaned.push(entry.trim());
-    } else {
-      getLog().debug({ configPath, entry }, 'config.recommended_workflows_entry_ignored');
-    }
-  }
-  return cleaned;
-}
-
 async function readRepoConfig(configPath: string): Promise<RepoConfig> {
   const content = await readConfigFileIfPresent(configPath);
   if (content === undefined) return {};
-  const raw = parseConfigMapping(content, configPath, 'Project config');
-  validateWorkflowContinuationConfig(raw, configPath);
-  validateModelBindingConfig(raw, configPath);
-  const parsed = raw as RepoConfig;
-  const recommendedWorkflows = sanitizeRecommendedWorkflows(
-    (parsed as { recommendedWorkflows?: unknown }).recommendedWorkflows,
-    configPath
+  const { config, warnings } = validateConfigMapping(
+    parseConfigMapping(content, configPath, 'repo'),
+    configPath,
+    'repo'
   );
-  if (recommendedWorkflows !== undefined) {
-    parsed.recommendedWorkflows = recommendedWorkflows;
-  } else {
-    delete parsed.recommendedWorkflows;
-  }
-  return parsed;
+  logConfigWarnings(configPath, 'repo', warnings);
+  return config;
 }
 
 /**
  * Load repository config from .archon/config.yaml. A missing file loads as `{}`.
  *
  * Every other failure throws, naming the file: an unreadable file, invalid
- * YAML, a top level that is not a mapping, or a refused `workflows`, `tiers`,
- * `aliases`, `assistants.*`, `worktree.postCreate` or `env` value.
+ * YAML, a top level that is not a mapping, or a value the schema refuses.
  */
 export async function loadRepoConfig(repoPath: string): Promise<RepoConfig> {
-  const configPath = join(repoPath, '.archon', 'config.yaml');
-  const parsed = await readRepoConfig(configPath);
-  try {
-    validateWorktreePostCreate(parsed.worktree);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new InvalidConfigError('Invalid worktree config', configPath, detail, { cause: error });
-  }
-  // A list or scalar would spread into envVars as keys '0', '1', ...
-  if (parsed.env !== undefined && !isConfigRecord(parsed.env)) {
-    throw new InvalidConfigError('Invalid env config', configPath, 'env must be a map of names');
-  }
-  validateAssistantDefaults(parsed, configPath);
-  return parsed;
+  return readRepoConfig(join(repoPath, '.archon', 'config.yaml'));
 }
 
 /**
@@ -425,16 +340,17 @@ export function logConfig(config: MergedConfig): void {
  * mapping throws, because merging into `{}` would replace the operator's whole
  * file with just the patch.
  */
-async function readGlobalConfigForUpdate(configPath: string): Promise<GlobalConfig> {
-  const content = await readConfigFileIfPresent(configPath);
-  if (content === undefined) return {};
-  return parseConfigMapping(content, configPath, 'Global config') as GlobalConfig;
+async function readGlobalConfigForUpdate(
+  configPath: string
+): Promise<{ text: string; current: GlobalConfig }> {
+  const text = (await readConfigFileIfPresent(configPath)) ?? '';
+  return { text, current: parseConfigMapping(text, configPath, 'global') as GlobalConfig };
 }
 
 /**
- * Apply a `tiers`/`aliases` patch per key: `null` unsets, a value sets, an
- * absent key keeps the existing entry as-is. Collapses to `undefined` when
- * nothing is left, so no empty block is serialized.
+ * Apply a `tiers`, `aliases` or `concurrency.providers` patch per key: `null`
+ * unsets, a value sets, an absent key keeps the existing entry as-is. Collapses
+ * to `undefined` when nothing is left, so no empty block is serialized.
  */
 function mergeBindingPatch<T>(
   existing: unknown,
@@ -453,31 +369,42 @@ function mergeBindingPatch<T>(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-type GlobalConfigUpdates = Partial<Omit<GlobalConfig, 'tiers' | 'aliases'>> & {
+/**
+ * A per-key patch for `concurrency.providers` — `null` explicitly UNSETS a cap, and a
+ * provider the patch does not name keeps its cap.
+ */
+type ProviderCapsPatch = Record<string, number | null>;
+
+type ConcurrencyConfig = NonNullable<GlobalConfig['concurrency']>;
+
+type GlobalConfigUpdates = Partial<Omit<GlobalConfig, 'tiers' | 'aliases' | 'concurrency'>> & {
   tiers?: TiersPatch;
   aliases?: AliasesPatch;
+  concurrency?: Omit<ConcurrencyConfig, 'providers'> & { providers?: ProviderCapsPatch };
 };
 
 /**
  * Update global config (~/.archon/config.yaml) with partial updates.
- * Reads current config, deep-merges updates, and writes back to YAML.
+ * Reads current config, deep-merges updates, and writes back only the changed keys
+ * into the existing YAML text, so comments and block layout are kept.
  * Invalidates the cached config so next loadConfig() picks up changes.
  */
 export async function updateGlobalConfig(updates: GlobalConfigUpdates): Promise<void> {
   const configPath = getArchonConfigPath();
 
   try {
-    const current = await readGlobalConfigForUpdate(configPath);
+    const { text, current } = await readGlobalConfigForUpdate(configPath);
     const merged = applyGlobalConfigUpdates(current, updates);
 
     // Refuse to persist what the loaders would then refuse to read: a bad value
     // from the settings UI would otherwise brick every later config load, and a
-    // bad block already on disk must be repaired, not kept.
-    validateGlobalConfigBlocks(merged, configPath);
-    validateAssistantDefaults(merged, configPath);
+    // bad block already on disk must be repaired, not kept. A write also refuses provider
+    // caps that admission would refuse; that check is write-only so a bad cap on disk
+    // refuses provider attempts without breaking config loads.
+    validateConfigMapping(merged, configPath, 'global');
+    validateProviderConcurrencyConfig(merged, configPath);
 
-    // Serialize to YAML and write
-    const yaml = Bun.YAML.stringify(merged);
+    const yaml = patchInPlace(text, current, merged, configPath);
     await mkdir(dirname(configPath), { recursive: true });
     await writeConfigFile(configPath, yaml);
 
@@ -489,6 +416,47 @@ export async function updateGlobalConfig(updates: GlobalConfigUpdates): Promise<
     logUpdateFailure(configPath, error);
     throw error;
   }
+}
+
+/**
+ * Write `merged` into the operator's file text, keeping its comments and layout, and prove
+ * the result loads back as `merged` with the loader's own parser. The patch is made with a
+ * different parser than the loader reads with, and where they disagree (a `<<` merge key, a
+ * repeated key, an anchor other keys share) the patch can land on a value the loader does
+ * not read. Such a save is refused rather than rewritten: a file using those features is
+ * hand-crafted, and a full rewrite would silently drop everything the operator wrote in it.
+ */
+function patchInPlace(
+  text: string,
+  current: GlobalConfig,
+  merged: GlobalConfig,
+  configPath: string
+): string {
+  const refuse = (cause?: unknown): ConfigParseError =>
+    new ConfigParseError(
+      'Global config',
+      configPath,
+      'cannot take this change without altering other settings (it uses YAML such as a `<<` merge key, a repeated key or a shared anchor where the change lands). Nothing was written; make the change by hand.',
+      { cause }
+    );
+  let patched: string;
+  try {
+    patched = patchYamlText(text, current, merged);
+  } catch (error) {
+    if (error instanceof YAMLParseError) {
+      throw new ConfigParseError(
+        'Global config',
+        configPath,
+        `is not valid YAML (${error.message}).`,
+        {
+          cause: error,
+        }
+      );
+    }
+    throw refuse(error);
+  }
+  if (!yamlTextReadsAs(patched, merged)) throw refuse();
+  return patched;
 }
 
 /** Deep-merge: only overwrite defined keys. */
@@ -508,7 +476,12 @@ function applyGlobalConfigUpdates(
   }
 
   if (updates.concurrency) {
-    merged.concurrency = { ...current.concurrency, ...updates.concurrency };
+    const { providers, ...rest } = updates.concurrency;
+    merged.concurrency = { ...current.concurrency, ...rest };
+    // Per-key, like tiers: repairing one cap must not drop another provider's cap.
+    if (providers) {
+      merged.concurrency.providers = mergeBindingPatch(current.concurrency?.providers, providers);
+    }
   }
 
   if (updates.workflows) {
@@ -532,22 +505,23 @@ function applyGlobalConfigUpdates(
   return merged;
 }
 
+/**
+ * Merge an assistants patch into what is on disk. Only the patched providers change; every
+ * other entry is kept exactly as written, including a `null` slot or one validation then
+ * refuses, so saving one provider's model never rewrites another provider's setting.
+ */
 function mergeAssistantsUpdate(
   current: GlobalConfig,
   patch: NonNullable<GlobalConfigUpdates['assistants']>
-): AssistantDefaults {
-  const assistants = mergeAssistantDefaults(
-    mergeAssistantDefaults(getDefaults().assistants, current.assistants),
-    patch
-  );
-  // mergeAssistantDefaults skips a non-object slot, which would let the
-  // built-in default silently replace it. Keep what is on disk for every
-  // provider the patch does not touch so validation refuses it.
-  if (isConfigRecord(current.assistants)) {
-    for (const [provider, existing] of Object.entries(current.assistants)) {
-      if (existing === null || isConfigRecord(existing)) continue;
-      if (patch[provider] === undefined) assistants[provider] = existing;
-    }
+): AssistantDefaultsConfig {
+  const onDisk: AssistantDefaultsConfig = isConfigRecord(current.assistants)
+    ? current.assistants
+    : {};
+  const assistants: AssistantDefaultsConfig = { ...onDisk };
+  for (const [provider, update] of Object.entries(patch)) {
+    if (!update) continue;
+    const existing = onDisk[provider];
+    assistants[provider] = { ...(isConfigRecord(existing) ? existing : {}), ...update };
   }
   return assistants;
 }

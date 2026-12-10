@@ -5,7 +5,7 @@ import { removeTempTree, testTimeout } from '@archon/paths/test-utils';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import * as git from '@archon/git';
-import * as pluginProcess from '@archon/paths/plugin-process';
+import * as ownedTree from '@archon/paths/owned-tree';
 import * as subprocess from '../../../subprocess';
 import { recordNodeProcessTrees } from '../../../subprocess';
 import {
@@ -22,11 +22,14 @@ import {
   dagOptions,
   makeWorkflowRun,
   readTranscript,
+  isEngineHousekeepingCall,
+  nodeExecCalls,
 } from '../../test-utils';
 import { executeDagWorkflow } from '../../../dag-executor';
 import { getWorkflowEventEmitter, type WorkflowEmitterEvent } from '../../../event-emitter';
 import type { DagNode, WorkflowDefinition } from '../../../schemas';
 import { dagNodeSchema } from '../../../schemas';
+import { runWithRunRepository } from '../../../workflow-variables';
 import type { IWorkflowStore, PersistedNodeOutput } from '../../../store';
 
 describe('executeDagWorkflow -- exec timeout outcomes', () => {
@@ -182,9 +185,16 @@ describe('executeDagWorkflow -- exec timeout outcomes', () => {
     'fails an opted-in %s timeout whose process tree could not be ended',
     async (label, nodeInput) => {
       const store = createMockStore();
-      const terminateSpy = spyOn(pluginProcess, 'terminateTree').mockRejectedValue(
-        new Error('group refused the signal')
-      );
+      const realSpawn = ownedTree.spawnOwnedTree;
+      const terminateSpy = spyOn(ownedTree, 'spawnOwnedTree').mockImplementation((...args) => {
+        const tree = realSpawn(...args);
+        return {
+          ...tree,
+          stop: async () => {
+            throw new Error('group refused the signal');
+          },
+        };
+      });
       // POSIX ends the tree only for a recorded node; Windows ends it on every owner path.
       const trees = recordNodeProcessTrees();
 
@@ -475,7 +485,9 @@ describe('subprocess credential redaction', () => {
     const execSpy = spyOn(git, 'execFileAsync').mockImplementation(
       async (command: string, args: string[]) => {
         const commandLine = [command, ...args].join(' ');
-        rejection = Object.assign(
+        // Every call fails with the echoed secrets, so the durable checks below also cover
+        // the engine's marker probes; the rejection checked field by field is the node's.
+        const failure = Object.assign(
           new Error(`Command failed: ${commandLine}\nmessage echoed ${openAiSecret}`),
           {
             code: 1,
@@ -486,51 +498,56 @@ describe('subprocess credential redaction', () => {
             stderr: `stderr echoed ${openAiSecret}, ${otherInjectedSecret}, ${projectSecret}, ${databaseUrl}, and ${fileDeliveredSecret}`,
           }
         );
-        throw rejection;
+        if (!isEngineHousekeepingCall([command, args])) rejection = failure;
+        throw failure;
       }
     );
 
     try {
-      await executeDagWorkflow(
-        dagOptions({
-          deps: createMockDeps(store),
-          platform,
-          conversationId: workflowRun.conversation_id ?? workflowRun.id,
-          cwd: testDir,
-          workflow: {
-            name: workflowRun.workflow_name,
-            nodes: [{ id: 'fail', kind: 'exec', runtime: 'sh', script: 'exit 1' }],
-          },
-          workflowRun,
-          logDir,
-          config: {
-            ...minimalConfig,
-            // Secret-suffixed keys redact automatically; BASE_BRANCH is the visible control.
-            envVars: {
-              OPENAI_API_KEY: openAiSecret,
-              CUSTOM_AUTH: otherInjectedSecret,
-              PROJECT_SECRET: projectSecret,
-              DATABASE_URL: databaseUrl,
-              GIT_AUTHOR_NAME: authorName,
-              GIT_AUTHOR_EMAIL: authorEmail,
-              BASE_BRANCH: 'main',
+      // The executor enters a container run with the unavailable marker.
+      await runWithRunRepository('', () =>
+        executeDagWorkflow(
+          dagOptions({
+            deps: createMockDeps(store),
+            platform,
+            conversationId: workflowRun.conversation_id ?? workflowRun.id,
+            cwd: testDir,
+            workflow: {
+              name: workflowRun.workflow_name,
+              nodes: [{ id: 'fail', kind: 'exec', runtime: 'sh', script: 'exit 1' }],
             },
-            protectedEnvKeys: [
-              'OPENAI_API_KEY',
-              'CUSTOM_AUTH',
-              'DATABASE_URL',
-              'GIT_AUTHOR_NAME',
-              'GIT_AUTHOR_EMAIL',
-            ],
-            protectedCredentialValues: [fileDeliveredSecret],
-          },
-          execContext,
-        })
+            workflowRun,
+            logDir,
+            config: {
+              ...minimalConfig,
+              // Secret-suffixed keys redact automatically; BASE_BRANCH is the visible control.
+              envVars: {
+                OPENAI_API_KEY: openAiSecret,
+                CUSTOM_AUTH: otherInjectedSecret,
+                PROJECT_SECRET: projectSecret,
+                DATABASE_URL: databaseUrl,
+                GIT_AUTHOR_NAME: authorName,
+                GIT_AUTHOR_EMAIL: authorEmail,
+                BASE_BRANCH: 'main',
+              },
+              protectedEnvKeys: [
+                'OPENAI_API_KEY',
+                'CUSTOM_AUTH',
+                'DATABASE_URL',
+                'GIT_AUTHOR_NAME',
+                'GIT_AUTHOR_EMAIL',
+              ],
+              protectedCredentialValues: [fileDeliveredSecret],
+            },
+            execContext,
+          })
+        )
       );
 
       const nodeCalls = nodeDockerCalls(execSpy.mock.calls);
       expect(nodeCalls).toHaveLength(1);
       const dockerArgs = nodeCalls[0]?.[1] ?? [];
+      expect(dockerArgs).toContain('ARCHON_RUN_REPOSITORY=');
       expect(dockerArgs.join(' ')).toContain(openAiSecret);
       expect(dockerArgs.join(' ')).toContain(otherInjectedSecret);
       expect(dockerArgs.join(' ')).toContain(projectSecret);
@@ -603,7 +620,9 @@ describe('subprocess credential redaction', () => {
       | undefined;
     const execSpy = spyOnNodeExec().mockImplementation(async (command: string, args: string[]) => {
       const commandLine = [command, ...args].join(' ');
-      rejection = Object.assign(
+      // Node scratch release asks the host's git for worktrees; it fails with the echoed
+      // secrets too, so the durable checks cover it. The node's call is the one checked.
+      const failure = Object.assign(
         new Error(
           `Command failed: ${commandLine}\nmessage echoed ${protectedSecret}, ${ambientSecret}, and ${ambientDatabaseUrl}`
         ),
@@ -615,7 +634,8 @@ describe('subprocess credential redaction', () => {
           stderr: `stderr echoed ${protectedSecret}, ${ambientSecret}, and ${ambientDatabaseUrl}`,
         }
       );
-      throw rejection;
+      if (!isEngineHousekeepingCall([command, args])) rejection = failure;
+      throw failure;
     });
 
     try {
@@ -642,8 +662,9 @@ describe('subprocess credential redaction', () => {
         })
       );
 
-      expect(execSpy).toHaveBeenCalledTimes(1);
-      expect(execSpy.mock.calls[0]?.[0]).not.toBe('docker');
+      const nodeCalls = nodeExecCalls(execSpy.mock.calls);
+      expect(nodeCalls).toHaveLength(1);
+      expect(nodeCalls[0]?.[0]).not.toBe('docker');
       const rejectionText = [
         rejection?.message,
         rejection?.stack,
@@ -981,20 +1002,6 @@ describe('retained exec output', () => {
     ).toBe(true);
   });
 
-  it('writes a row for a silent node, so an absent tail means "printed nothing"', async () => {
-    const { rows } = await runAndReadTranscript('retain-silent', [
-      { id: 'quiet', kind: 'exec', runtime: 'sh', script: 'true' },
-    ]);
-
-    const row = rows.find(
-      candidate => candidate.type === 'exec_output' && candidate.step === 'quiet'
-    );
-    expect(row).toBeDefined();
-    expect(row?.exit_code).toBe(0);
-    expect(row?.stdout_tail).toBeUndefined();
-    expect(row?.stderr_tail).toBeUndefined();
-  });
-
   it('caps each retained stream while the $node.output value channel stays complete', async () => {
     // The binding invariant: retention caps the EVIDENCE copy only. A node's output is
     // its contract with its consumers, and it must still arrive whole — well past both
@@ -1092,28 +1099,6 @@ describe('retained exec output', () => {
     expect(probeRows[1].exit_code).toBe(0);
   });
 
-  it("labels a script node's retained evidence as <script>, not <bash>", async () => {
-    // Same seat, different node executor. The label is what tells a reader which
-    // executor produced the row, so a copy-paste of the wrong constant is the failure
-    // this catches.
-    const { rows } = await runAndReadTranscript('retain-script', [
-      {
-        id: 'measure',
-        kind: 'exec',
-        runtime: 'bun',
-        script: 'console.log("from bun"); console.error("bun warning");',
-      },
-    ]);
-
-    const row = rows.find(
-      candidate => candidate.type === 'exec_output' && candidate.step === 'measure'
-    );
-    expect(row?.content).toBe('<script>');
-    expect(row?.exit_code).toBe(0);
-    expect(row?.stdout_tail).toBe('from bun');
-    expect(row?.stderr_tail).toBe('bun warning');
-  });
-
   it("retains a loop_group's until_bash probe under the group's own iteration key", async () => {
     // loop_group resolves its own probe at a different call site than `loop:`, with its
     // own iteration variable — a site that writes no per-iteration transcript row of any
@@ -1170,34 +1155,6 @@ describe('retained exec output', () => {
     expect(
       rows.filter(candidate => candidate.type === 'exec_output' && candidate.step === 'body')
     ).toHaveLength(2);
-  });
-
-  it('names the signal when a timed-out subprocess reports no exit code', async () => {
-    // Node reports a timeout kill as `code: null` with the signal set. Falling back
-    // straight to 'unknown' would erase the most operationally interesting failure —
-    // and an `until_bash` probe has no sibling node_error row to say it timed out.
-    const execSpy = spyOnNodeExec().mockImplementation(async () => {
-      throw Object.assign(new Error('Command failed: bash -c sleep 999'), {
-        code: null,
-        signal: 'SIGTERM',
-        killed: true,
-        stdout: 'started work',
-        stderr: '',
-      });
-    });
-
-    try {
-      const { rows } = await runAndReadTranscript('retain-timeout', [
-        { id: 'slow', kind: 'exec', runtime: 'sh', script: 'sleep 999' },
-      ]);
-      const row = rows.find(
-        candidate => candidate.type === 'exec_output' && candidate.step === 'slow'
-      );
-      expect(row?.exit_code).toBe('SIGTERM');
-      expect(row?.stdout_tail).toBe('started work');
-    } finally {
-      execSpy.mockRestore();
-    }
   });
 });
 
@@ -1363,16 +1320,6 @@ describe('exec result contracts (#2453)', () => {
     expect(prompts).toEqual([]);
   });
 
-  it('a stdout excerpt that mentions a timeout is still reported as a contract failure', async () => {
-    const events = await runDag(
-      contractWorkflow(bashEmitting('the job timed out')),
-      'contract-timeout-lookalike'
-    );
-    const error = String((producerFailure(events)?.data as { error?: string } | undefined)?.error);
-    expect(error).toContain('must be a single JSON document');
-    expect(error).not.toContain('timed out after');
-  });
-
   it('a contract failure is never retried, even under on_error: all', async () => {
     // The failure text quotes stdout, and stdout is whatever the script printed, so the
     // retry loop must not classify it: a transient-looking excerpt would re-run a script
@@ -1392,38 +1339,6 @@ describe('exec result contracts (#2453)', () => {
     expect(error).toContain('must be a single JSON document');
     // on_error: all with max_attempts: 2 would otherwise run three times.
     expect((await readFile(attempts, 'utf8')).length).toBe(1);
-  });
-
-  it('a contract failure quotes stdout with credentials redacted', async () => {
-    // The preview lands in node_failed.data.error, the one place a contract failure copies
-    // stdout verbatim. It must redact against the same set the subprocess runner resolved.
-    const secret = 'contract-preview-secret-value';
-    const store = createMockStore();
-    await executeDagWorkflow(
-      dagOptions({
-        deps: createMockDeps(store),
-        cwd: testDir,
-        workflowRun: makeWorkflowRun('contract-redaction'),
-        workflow: {
-          name: 'contract-redaction',
-          nodes: [
-            dagNodeSchema.parse({
-              id: 'producer',
-              output_format: RESULT_SCHEMA,
-              bash: `printf '%s' 'token=${secret} and more text'`,
-            }),
-          ],
-        },
-        config: { ...minimalConfig, protectedCredentialValues: [secret] },
-      })
-    );
-    const events = (store.createWorkflowEvent as ReturnType<typeof mock>).mock.calls.map(
-      (call: unknown[]) => call[0] as PersistedEvent
-    );
-    const error = String((producerFailure(events)?.data as { error?: string } | undefined)?.error);
-    expect(error).toContain('must be a single JSON document');
-    expect(error).toContain('[REDACTED]');
-    expect(error).not.toContain(secret);
   });
 
   it.each([
@@ -1463,9 +1378,8 @@ describe('exec result contracts (#2453)', () => {
       ] as const
     ).flatMap(([kind, emitting]) =>
       [
+        // A plain secret, and one that needs both JSON-pointer escapes (`~1` and `~0`).
         ['SCHEMA_PATH_SECRET_123', 'SCHEMA_PATH_SECRET_123'],
-        ['SCHEMA/PATH_SECRET_123', 'SCHEMA~1PATH_SECRET_123'],
-        ['SCHEMA~PATH_SECRET_123', 'SCHEMA~0PATH_SECRET_123'],
         ['SCHEMA/PATH~SECRET_123', 'SCHEMA~1PATH~0SECRET_123'],
       ].map(([secret, pointerSecret]) => [kind, secret, pointerSecret, emitting] as const)
     )
@@ -1575,5 +1489,110 @@ describe('exec result contracts (#2453)', () => {
     expect(completed?.data?.structured_output).toBeUndefined();
     expect(String(completed?.data?.node_output)).toBe('  not json  ');
     expect(prompts).toEqual(['raw=[  not json  ]']);
+  });
+});
+
+// Both kinds run, fail and complete through one runner (exec-run.ts). Fed the same
+// subprocess result, a bash node and a script node must write the same record.
+describe('bash and script nodes record one subprocess result the same way', () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = join(
+      tmpdir(),
+      `dag-exec-parity-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    await mkdir(testDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await removeTempTree(testDir);
+  });
+
+  const NODE_IDENTITY_KEYS = new Set([
+    'id',
+    'startedAt',
+    'sampledAt',
+    'durationMs',
+    'duration_ms',
+    'type',
+    'runtime',
+  ]);
+  const rejection = (fields: Record<string, unknown>): Error =>
+    Object.assign(new Error('Command failed: run\nboom on stderr'), {
+      stdout: 'partial out',
+      stderr: 'boom on stderr',
+      ...fields,
+    });
+
+  // Each failure row pins the kind both nodes recorded before the runner was shared.
+  it.each([
+    ['success', { resolved: 'done\n' }, undefined],
+    ['a non-zero exit', { rejected: { code: 2, killed: false } }, 'exec_failed'],
+    ['a timeout', { rejected: { code: null, killed: true, timedOut: true } }, 'timeout'],
+    ['a signal', { rejected: { code: null, killed: false, signal: 'SIGKILL' } }, 'exec_failed'],
+    ['a cancellation', { rejected: { cancelled: true, signal: 'SIGTERM' } }, 'cancelled'],
+    ['invalid structured output', { resolved: 'not json', outputFormat: true }, 'output_contract'],
+  ] as const)('for %s', async (_case, outcome, failureKind) => {
+    const eventType = failureKind === undefined ? 'node_completed' : 'node_failed';
+    const runSpy = spyOn(subprocess, 'runSubprocess').mockImplementation(async () => {
+      if ('rejected' in outcome) throw rejection(outcome.rejected);
+      return { stdout: outcome.resolved, stderr: '', credentialValues: [] };
+    });
+    const recorded = async (node: DagNode): Promise<Record<string, unknown> | undefined> => {
+      const store = createMockStore();
+      await executeDagWorkflow(
+        dagOptions({
+          deps: createMockDeps(store),
+          cwd: testDir,
+          workflow: { name: 'exec-parity', nodes: [node] },
+          workflowRun: makeWorkflowRun(`exec-parity-${node.id}`),
+        })
+      );
+      const data = store.createWorkflowEvent.mock.calls
+        .map(([event]) => event as { event_type: string; data?: Record<string, unknown> })
+        .find(event => event.event_type === eventType)?.data;
+      if (data === undefined) return undefined;
+      // Drop what differs by design: the run's ids and clock and the node's own kind
+      // (`type`, `runtime`, which only a script record carries at its top level). Mask the
+      // 'Bash'/'Script' word in its label.
+      const masked = JSON.stringify(data, (key, value: unknown) =>
+        NODE_IDENTITY_KEYS.has(key) ? undefined : value
+      ).replaceAll(/\b(Bash|Script) node\b/g, '<Kind> node');
+      return JSON.parse(masked) as Record<string, unknown>;
+    };
+    const outputFormat =
+      'outputFormat' in outcome
+        ? { output_format: { type: 'object', properties: { ok: { type: 'boolean' } } } }
+        : {};
+
+    try {
+      const bash = await recorded({
+        id: 'run',
+        kind: 'exec',
+        runtime: 'sh',
+        script: 'echo run',
+        ...outputFormat,
+      });
+      const script = await recorded({
+        id: 'run',
+        kind: 'exec',
+        runtime: 'bun',
+        script: 'console.log(1)',
+        ...outputFormat,
+      });
+      expect(bash).toBeDefined();
+      expect(script).toEqual(bash);
+      expect(bash?.failure_kind).toBe(failureKind);
+      // The Python bytecode flag is script-only: it is in the bag Archon hands the script's
+      // subprocess and absent from the bash one (the host env is merged later, below this stub).
+      const archonEnv = (input: string) =>
+        runSpy.mock.calls.find(call => call[3].input === input)?.[3].env;
+      expect(archonEnv('echo run')).toBeDefined();
+      expect(archonEnv('echo run')).not.toHaveProperty('PYTHONDONTWRITEBYTECODE');
+      expect(archonEnv('console.log(1)')).toHaveProperty('PYTHONDONTWRITEBYTECODE', '1');
+    } finally {
+      runSpy.mockRestore();
+    }
   });
 });

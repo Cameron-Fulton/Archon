@@ -14,27 +14,27 @@ import {
   validateLoopGroupProseCompletion,
   validateNodeOutputFormats,
   validateRunBudgetShape,
-  validateWorkflowOutcomeDeclaration,
+  validateWorkflowResultContract,
 } from './loader/contracts';
 import {
   collectConditionalJoinWarnings,
   collectLegacyPauseWarnings,
   collectUnknownWorkflowKeys,
-  warnSignalCompletesWithoutInteractive,
 } from './loader/parse-warnings';
 import {
   parseBetas,
   parseContainerPolicy,
   parseDeprecation,
-  parseEvidencePolicy,
+  parseDisplay,
   parseFallbackModel,
   parseWorkflowModel,
   inputEnvKeyCollision,
   parseInputs,
   parseMutatesCheckout,
   parseOptionalField,
-  parseOutcomeField,
+  parseWorkflowResource,
   parseRequires,
+  parseObserves,
   parseReturns,
   parseRunBudget,
   parseTags,
@@ -42,21 +42,14 @@ import {
   resolveEffort,
 } from './loader/workflow-fields';
 import { parseDagNodes } from './loader/node-parse';
-import {
-  persistSessionError,
-  sessionResumeProviderError,
-  unknownProviderError,
-} from './loader/provider-checks';
+import { withoutDisplayProblems } from './loader/display-contract';
+import { unknownProviderError } from './loader/provider-checks';
 import { validateDagStructure } from './loader/dag-structure';
+import { locateYamlError, parseYaml } from './loader/yaml';
+import { resolveNamedSchemas, type PackParseContext } from './pack-schemas';
+import { isValidWorkflowName, WORKFLOW_NAME_RULE } from './command-validation';
 
-/**
- * Parse workflow YAML with Bun's parser. Every reader of a workflow file goes through here.
- * CRLF is normalized first: Bun keeps the line break of a multi-line quoted scalar in a CRLF
- * file where the YAML spec (and LF input) folds it to a space.
- */
-export function parseYaml(content: string): unknown {
-  return Bun.YAML.parse(content.replaceAll('\r\n', '\n'));
-}
+export { parseYaml } from './loader/yaml';
 
 export type ParseResult =
   | { workflow: WorkflowDefinition; error: null; warnings: string[] }
@@ -82,6 +75,12 @@ function parseWorkflowHeader(
 
   if (Object.hasOwn(raw, 'thinking')) {
     return "'thinking:' has been removed; use 'effort:' instead";
+  }
+  if (Object.hasOwn(raw, 'outcome_field')) {
+    return "'outcome_field:' has been removed; declare 'returns: { node: <id>, outcome: <field> }' instead";
+  }
+  if (Object.hasOwn(raw, 'evidence_policy')) {
+    return "'evidence_policy:' has been removed; use a 'bash:' or 'script:' node that exits non-zero to fail the run instead";
   }
 
   // A load failure reaches the author through the returned `error`, which discovery
@@ -144,13 +143,13 @@ export function parseWorkflow(
   filename: string,
   providers: ProviderRegistry,
   configuredEnvNames?: ReadonlySet<string>,
-  pack?: WorkflowPack
+  pack?: PackParseContext
 ): ParseResult {
   try {
     const raw = parseYaml(content) as Record<string, unknown>;
     return parseWorkflowDocument(raw, filename, providers, configuredEnvNames, pack);
   } catch (error) {
-    return yamlParseFailure(filename, error as Error);
+    return yamlParseFailure(filename, content, error as Error);
   }
 }
 
@@ -160,7 +159,7 @@ function parseWorkflowDocument(
   filename: string,
   providers: ProviderRegistry,
   configuredEnvNames: ReadonlySet<string> | undefined,
-  pack: WorkflowPack | undefined
+  pack: PackParseContext | undefined
 ): ParseResult {
   const reject = (error: string): ParseResult => ({
     workflow: null,
@@ -170,8 +169,49 @@ function parseWorkflowDocument(
   const header = parseWorkflowHeader(raw, filename);
   if (typeof header === 'string') return reject(header);
 
+  // The HTTP routes address a workflow by this rule, so a name they would refuse does not
+  // load. The error carries the name so `workflow run <name>` finds it instead of "not found".
+  // An installed pack's workflow is addressed as `owner/pack:<manifest key>`, which the
+  // manifest schema keeps valid; its `name:` only names it inside the pack.
+  if (pack?.pack.source !== 'installed' && !isValidWorkflowName(header.name)) {
+    getLog().debug({ filename }, 'workflow_invalid_name');
+    return {
+      workflow: null,
+      error: {
+        filename,
+        workflowName: header.name,
+        error: `Invalid workflow name '${header.name}': ${WORKFLOW_NAME_RULE}`,
+        errorType: 'validation_error',
+      },
+    };
+  }
+
+  const schemaError = resolveNamedSchemas(header.nodes, pack);
+  if (schemaError !== null) {
+    // Named for its declared name too: a surface that refuses the workflow (the Web UI
+    // builder has no pack to resolve names in) finds it by that name.
+    return {
+      workflow: null,
+      error: {
+        filename,
+        workflowName: header.name,
+        error: schemaError,
+        errorType: 'validation_error',
+      },
+    };
+  }
   const parsedNodes = parseDagNodes(header.nodes, filename);
-  if (typeof parsedNodes === 'string') return reject(parsedNodes);
+  if ('error' in parsedNodes) {
+    return {
+      workflow: null,
+      error: {
+        filename,
+        error: parsedNodes.error,
+        errorType: 'validation_error',
+        problems: parsedNodes.problems,
+      },
+    };
+  }
   const { nodes: dagNodes, warnings: parseWarnings } = parsedNodes;
 
   const graphError = nodeGraphError(dagNodes, filename);
@@ -193,7 +233,11 @@ function parseWorkflowDocument(
 
   collectUnknownWorkflowKeys(raw, header.name, parseWarnings);
 
-  const workflow = buildWorkflowDefinition(header, dagNodes, fields, pack);
+  const words = withoutDisplayProblems(
+    buildWorkflowDefinition(header, dagNodes, fields, pack?.pack)
+  );
+  parseWarnings.push(...words.warnings);
+  const workflow = words.workflow;
   const contractError = workflowContractError(workflow, configuredEnvNames, parseWarnings);
   if (contractError !== null) return reject(contractError);
 
@@ -226,20 +270,22 @@ interface WorkflowFields {
   readonly webSearchMode: WorkflowDefinition['webSearchMode'];
   readonly persistSessions: boolean;
   readonly mutatesCheckout: ReturnType<typeof parseMutatesCheckout>;
+  readonly resource: WorkflowDefinition['resource'];
   readonly effort: ReturnType<typeof resolveEffort>;
   readonly fallbackModel: ReturnType<typeof parseFallbackModel>;
   readonly betas: ReturnType<typeof parseBetas>;
   readonly sandbox: WorkflowDefinition['sandbox'];
   readonly worktree: ReturnType<typeof parseWorktreePolicy>;
   readonly container: ReturnType<typeof parseContainerPolicy>;
-  readonly evidencePolicy: WorkflowDefinition['evidence_policy'];
   readonly budget: WorkflowDefinition['budget'];
   readonly tags: ReturnType<typeof parseTags>;
   readonly requires: ReturnType<typeof parseRequires>;
   readonly inputs: WorkflowDefinition['inputs'];
   readonly returns: WorkflowDefinition['returns'];
-  readonly outcomeField: WorkflowDefinition['outcome_field'];
+  readonly result: WorkflowDefinition['result'];
+  readonly observes: boolean | undefined;
   readonly deprecated: WorkflowDefinition['deprecated'];
+  readonly display: WorkflowDefinition['display'];
 }
 
 /**
@@ -261,10 +307,7 @@ function parseWorkflowFields(
   if ('error' in model) return model.error;
 
   const persistSessions = raw.persist_sessions === true;
-  const providerError =
-    unknownProviderError(provider, dagNodes, providers) ??
-    sessionResumeProviderError(dagNodes, provider, providers) ??
-    persistSessionError(dagNodes, persistSessions, provider, providers, parseWarnings);
+  const providerError = unknownProviderError(provider, dagNodes, providers);
   if (providerError !== null) return providerError;
 
   const modelReasoningEffort = parseOptionalField(
@@ -285,25 +328,24 @@ function parseWorkflowFields(
     { valid: webSearchModeSchema.options }
   );
 
-  warnSignalCompletesWithoutInteractive(dagNodes, filename);
-
   const worktree = parseWorktreePolicy(raw.worktree, filename);
   const container = parseContainerPolicy(raw.container, filename);
-  const evidencePolicy = parseEvidencePolicy(raw.evidence_policy);
-  if ('error' in evidencePolicy) return evidencePolicy.error;
   const budget = parseRunBudget(raw.budget);
   if ('error' in budget) return budget.error;
   const deprecated = parseDeprecation(raw.deprecated);
   if ('error' in deprecated) return deprecated.error;
   const mutatesCheckout = parseMutatesCheckout(raw.mutates_checkout, filename);
+  const resource = parseWorkflowResource(raw.resource);
+  if ('error' in resource) return resource.error;
   const tags = parseTags(raw.tags, filename);
   const requires = parseRequires(raw.requires, filename);
   const inputs = parseInputs(raw.inputs, filename);
   if ('error' in inputs) return inputs.error;
   const returns = parseReturns(raw.returns, dagNodes, filename);
   if ('error' in returns) return returns.error;
-  const outcomeField = parseOutcomeField(raw.outcome_field, filename);
-  if ('error' in outcomeField) return outcomeField.error;
+  const observes = parseObserves(raw.observes);
+  if ('error' in observes) return observes.error;
+  const display = parseDisplay(raw.display, workflowName, parseWarnings);
   const effort = resolveEffort(
     raw.effort,
     modelReasoningEffort,
@@ -324,20 +366,22 @@ function parseWorkflowFields(
     webSearchMode,
     persistSessions,
     mutatesCheckout,
+    resource: resource.value,
     effort,
     fallbackModel: parseFallbackModel(raw.fallbackModel, filename),
     betas: parseBetas(raw.betas, filename),
     sandbox,
     worktree,
     container,
-    evidencePolicy: evidencePolicy.value,
     budget: budget.value,
     tags,
     requires,
     inputs: inputs.value,
-    returns: returns.value,
-    outcomeField: outcomeField.value,
+    returns: returns.value?.node,
+    result: returns.value?.result,
+    observes: observes.value,
     deprecated: deprecated.value,
+    display,
   };
 }
 
@@ -349,7 +393,7 @@ function buildWorkflowDefinition(
   pack: WorkflowPack | undefined
 ): WorkflowDefinition {
   return {
-    ...(pack !== undefined ? { pack } : {}),
+    ...(pack !== undefined ? { pack: { ...pack, workflow: header.name } } : {}),
     name: header.name,
     description: header.description,
     provider: fields.provider,
@@ -366,6 +410,7 @@ function buildWorkflowDefinition(
 function executionSettings(fields: WorkflowFields): Partial<WorkflowDefinition> {
   return {
     ...(fields.mutatesCheckout !== undefined ? { mutates_checkout: fields.mutatesCheckout } : {}),
+    ...(fields.resource !== undefined ? { resource: fields.resource } : {}),
     ...(fields.effort !== undefined ? { effort: fields.effort } : {}),
     ...(fields.fallbackModel !== undefined ? { fallbackModel: fields.fallbackModel } : {}),
     ...(fields.betas !== undefined ? { betas: fields.betas } : {}),
@@ -378,14 +423,15 @@ function runPolicies(fields: WorkflowFields): Partial<WorkflowDefinition> {
   return {
     ...(fields.worktree ? { worktree: fields.worktree } : {}),
     ...(fields.container ? { container: fields.container } : {}),
-    ...(fields.evidencePolicy !== undefined ? { evidence_policy: fields.evidencePolicy } : {}),
     ...(fields.budget !== undefined ? { budget: fields.budget } : {}),
     ...(fields.tags !== undefined ? { tags: fields.tags } : {}),
     ...(fields.requires !== undefined ? { requires: fields.requires } : {}),
     ...(fields.inputs !== undefined ? { inputs: fields.inputs } : {}),
     ...(fields.returns !== undefined ? { returns: fields.returns } : {}),
-    ...(fields.outcomeField !== undefined ? { outcome_field: fields.outcomeField } : {}),
+    ...(fields.result !== undefined ? { result: fields.result } : {}),
+    ...(fields.observes === true ? { observes: true } : {}),
     ...(fields.deprecated !== undefined ? { deprecated: fields.deprecated } : {}),
+    ...(fields.display !== undefined ? { display: fields.display } : {}),
   };
 }
 
@@ -411,31 +457,27 @@ function workflowContractError(
   const execInputValidation = validateInlineExecInputs(workflow, configuredEnvNames);
   parseWarnings.push(...execInputValidation.warnings);
   if (execInputValidation.errors.length > 0) return execInputValidation.errors.join(' ');
-  return validateWorkflowOutcomeDeclaration(workflow) ?? validateRunBudgetShape(workflow);
+  return validateWorkflowResultContract(workflow) ?? validateRunBudgetShape(workflow);
 }
 
-function yamlParseFailure(filename: string, err: Error): ParseResult {
-  // Extract line number from YAML parse errors if available
-  const linePattern = /line (\d+)/i;
-  const lineMatch = linePattern.exec(err.message);
-  const lineInfo = lineMatch ? ` (near line ${lineMatch[1]})` : '';
+/**
+ * The author-facing error for a workflow Bun's YAML parser rejected. Bun's YAML errors carry no
+ * source position (their `line`/`column` are the JavaScript call site), so the `yaml` package
+ * re-parses the text on this failure path only, and its structured error offset gives the
+ * line and column.
+ */
+function yamlParseFailure(filename: string, content: string, err: Error): ParseResult {
+  const location = locateYamlError(content);
   // Debug for the same reason as the validation failures above: the returned
   // parse_error is what the author sees, and discovery re-parses on every command.
-  getLog().debug(
-    {
-      filename,
-      lineInfo: lineInfo || undefined,
-    },
-    'workflow_parse_failed'
-  );
-  return {
-    workflow: null,
-    error: {
-      filename,
-      error: `YAML parse error${lineInfo}: ${err.message}`,
-      errorType: 'parse_error',
-    },
-  };
+  // The reason and source line stay out of the log: both can quote the file's text.
+  getLog().debug({ filename, line: location?.line, col: location?.col }, 'workflow_parse_failed');
+  // The two parsers can disagree. Bun decides whether a file loads, so when `yaml` accepts
+  // what Bun rejected, report Bun's error without inventing a position.
+  const error = location
+    ? `${filename}:${location.line}:${location.col}: YAML syntax error: ${location.reason}\n  ${location.sourceLine}\n  ${' '.repeat(location.col - 1)}^`
+    : `${filename}: YAML syntax error: ${err.message}`;
+  return { workflow: null, error: { filename, error, errorType: 'parse_error' } };
 }
 
 /**

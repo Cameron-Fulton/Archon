@@ -2,7 +2,7 @@ import { execFileAsync } from '@archon/git';
 import type { DagNode } from '../schemas';
 import { isExecNode } from '../schemas';
 import type { ScriptRuntime } from '../script-discovery';
-import { discoverScriptsForCwd } from '../script-discovery';
+import { discoverScriptsForCwd, resolveNamedScript } from '../script-discovery';
 import { isInlineScript } from '../executor-shared';
 import type { ResourceValidation } from './context';
 import type { ScriptValidationResult, ValidationIssue } from './types';
@@ -42,21 +42,23 @@ export async function validateScriptNode(
   validation: ResourceValidation,
   node: DagNode
 ): Promise<void> {
+  await validateToolScripts(validation, node);
   if (!isExecNode(node) || node.runtime === 'sh') return;
   const { issues } = validation;
   const script = node.script;
 
-  // Named script: validate file exists in repo or home scope.
-  // Precedence mirrors dag-executor: repo > home. Subfolders up to 1 level deep
-  // are searched by discoverScriptsForCwd, matching the workflows/commands convention.
+  // Named script: resolved as the loader and the run resolve it (repo > home, one
+  // subfolder level, only the selected name), so a missing file or a runtime its file
+  // disagrees with is an error, and a duplicate name the node does not use is not.
   if (!isInlineScript(script)) {
-    const scripts = await discoverScriptsForCwd(validation.cwd);
-    const entry = scripts.get(script);
-    const scriptExists =
-      entry !== undefined &&
-      (node.runtime === 'uv' ? entry.runtime === 'uv' : entry.runtime === 'bun');
-
-    if (!scriptExists) {
+    const resolved = resolveNamedScript(
+      await discoverScriptsForCwd(validation.sourceRoot, undefined, new Set([script])),
+      script,
+      node
+    );
+    if (!resolved.ok && resolved.reason === 'runtime_mismatch') {
+      issues.push({ level: 'error', nodeId: node.id, field: 'script', message: resolved.message });
+    } else if (!resolved.ok) {
       issues.push({
         level: 'error',
         nodeId: node.id,
@@ -113,9 +115,9 @@ export async function validateScript(
 ): Promise<ScriptValidationResult> {
   const issues: ValidationIssue[] = [];
 
-  // Look up across repo + home scopes (repo wins). discoverScriptsForCwd handles
-  // both 1-depth subfolders and the repo/home precedence.
-  const scripts = await discoverScriptsForCwd(cwd);
+  // Look up across repo + home scopes (repo wins), asking only for this name as the run
+  // does. discoverScriptsForCwd handles both 1-depth subfolders and the precedence.
+  const scripts = await discoverScriptsForCwd(cwd, undefined, new Set([scriptName]));
   const entry = scripts.get(scriptName);
 
   const foundPath = entry?.path ?? null;
@@ -147,4 +149,15 @@ export async function validateScript(
     valid: issues.filter(i => i.level === 'error').length === 0,
     issues,
   };
+}
+
+/** Each tool an agent node declares names a script that exists. */
+async function validateToolScripts(validation: ResourceValidation, node: DagNode): Promise<void> {
+  if (node.kind !== 'agent') return;
+  for (const [name, tool] of Object.entries(node.tools ?? {})) {
+    const { issues } = await validateScript(tool.script, validation.sourceRoot);
+    validation.issues.push(
+      ...issues.map(issue => ({ ...issue, nodeId: node.id, field: `tools.${name}.script` }))
+    );
+  }
 }

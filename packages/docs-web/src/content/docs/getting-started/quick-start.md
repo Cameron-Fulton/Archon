@@ -16,7 +16,7 @@ Archon runs agents you install yourself. Install at least one and sign in:
 - **Claude Code:** `curl -fsSL https://claude.ai/install.sh | bash` on macOS, Linux or WSL, or `irm https://claude.ai/install.ps1 | iex` in Windows PowerShell. Then run `claude` and sign in with your Claude subscription.
 - **Codex:** install the Codex CLI and run `codex login`.
 
-Archon finds Claude Code at the native installer's path (`~/.local/bin/claude`) on its own. Only an npm or other custom install needs a path; see [Claude Code binary path](/getting-started/ai-assistants/#binary-path-configuration-compiled-binaries-only).
+Archon finds Claude Code at the native installer's path (`~/.local/bin/claude`) or on `PATH` on its own. Only an install in neither place needs a path; see [Claude Code binary path](/getting-started/ai-assistants/#binary-path-configuration-compiled-binaries-only).
 
 ## 2. Install Archon
 
@@ -36,7 +36,7 @@ Check the install:
 
 ```bash
 archon version
-archon doctor       # lists installed providers and their diagnostics
+archon doctor       # lists installed providers and diagnoses the ones in use
 ```
 
 Docker, source installs and older x64 CPUs without AVX2 are covered in [Installation](/getting-started/installation/).
@@ -105,10 +105,10 @@ BRIEF
 )" --detach
 ```
 
-`archon-ship` takes an issue or request to a reviewed pull request. It works through the GitHub CLI, so run `gh auth login` first. `--detach` starts the run in the background and returns at once.
+`archon-ship` takes an issue or request to a reviewed pull request. It reaches GitHub through the forge plugin, so run `archon plugin add coleam00/Archon/plugins/forge-github` first; your `gh auth login` (or `GH_TOKEN`) is the credential it uses. `--detach` starts the run in the background and returns at once.
 
 ## Next steps
 
 - [Build your first workflow](/getting-started/first-workflow/)
-- [Set up the SDLC factory](/getting-started/sdlc-factory/): the bundled software factory, from issue to merge
+- [The SDLC factory](/getting-started/sdlc-factory/): the bundled software factory, from issue to merge
 - [Configuration](/getting-started/configuration/): project settings and environment variables

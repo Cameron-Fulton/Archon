@@ -22,7 +22,7 @@ import {
 } from './include-node';
 import { loopAiAuthoringSchema, type LoopNode } from './loop-node';
 import { nodeBindingsSchema } from './node-bindings';
-import type { NodeMcp } from './provider-options';
+import type { NodeMcp, NodeSkill } from './provider-options';
 import { loopRetryConfigSchema } from './retry';
 import { type WaitNode, waitOutputFormat } from './wait-node';
 import { type WorkflowNode, workflowNodeSchema } from './workflow-node';
@@ -60,7 +60,7 @@ function definedFields<K extends keyof DagNodeFields>(
 function structuralFields(data: DagNodeFields) {
   return {
     id: data.id.trim(),
-    ...definedFields(data, ['description']),
+    ...definedFields(data, ['description', 'display']),
     ...(data.depends_on !== undefined && data.depends_on.length > 0
       ? { depends_on: data.depends_on }
       : {}),
@@ -72,7 +72,13 @@ function structuralFields(data: DagNodeFields) {
 function executableFields(data: DagNodeFields) {
   return {
     ...structuralFields(data),
-    ...definedFields(data, ['idle_timeout', 'always_run', 'mutates_checkout', 'output_type']),
+    ...definedFields(data, [
+      'idle_timeout',
+      'always_run',
+      'mutates_checkout',
+      'output_type',
+      'asks',
+    ]),
   };
 }
 
@@ -91,6 +97,7 @@ function providerFields(data: DagNodeFields) {
       'skills',
       'plugins',
       'agents',
+      'tools',
       'pi',
       'effort',
       'maxBudgetUsd',
@@ -103,12 +110,16 @@ function providerFields(data: DagNodeFields) {
     ]),
     // Overwriting a key keeps its position, so these stay in list order.
     ...(data.mcp !== undefined ? { mcp: trimNodeMcp(data.mcp) } : {}),
-    ...(data.skills !== undefined ? { skills: data.skills.map(s => s.trim()) } : {}),
+    ...(data.skills !== undefined ? { skills: data.skills.map(trimNodeSkill) } : {}),
   };
 }
 
 function trimNodeMcp(mcp: NodeMcp): NodeMcp {
   return typeof mcp === 'string' ? mcp.trim() : { ...mcp, path: mcp.path.trim() };
+}
+
+function trimNodeSkill(skill: NodeSkill): NodeSkill {
+  return typeof skill === 'string' ? skill.trim() : { ...skill, name: skill.name.trim() };
 }
 
 const NODE_BUILDERS: Record<NodeMode, NodeBuilder> = {
@@ -218,7 +229,8 @@ const NODE_BUILDERS: Record<NodeMode, NodeBuilder> = {
     ({
       ...structuralFields(data),
       kind: 'workflow',
-      ...definedFields(data, ['output_type', 'output_format']),
+      // `asks` too, so the result contract refuses it on a node with no output of its own.
+      ...definedFields(data, ['output_type', 'output_format', 'asks']),
       workflow: selectedField(data.workflow, 'workflow').trim(),
       ...definedFields(data, ['input']),
       // `with:` supplies named $INPUTS to the child sub-run (#2470), validated in shape

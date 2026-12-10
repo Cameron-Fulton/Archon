@@ -11,6 +11,10 @@ const repositorySchema = z.object({
   full_name: z.string().regex(/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/),
   default_branch: z.string().min(1),
   archived: z.boolean(),
+  // Repository signals shown in the catalog. Required: a response without them fails the
+  // build rather than publishing a guessed value.
+  stargazers_count: z.number().int().nonnegative(),
+  pushed_at: z.iso.datetime(),
 });
 const searchSchema = z.object({
   total_count: z.number(),
@@ -32,6 +36,10 @@ export interface ListedPlugin {
   manifest: PluginManifest;
   commit: string;
   archived: boolean;
+  /** GitHub stars of the plugin's repository, shared by every plugin in it. */
+  stars: number;
+  /** Last push to the plugin's repository, as the ISO timestamp GitHub sent. */
+  pushedAt: string;
   latestTag: string | null;
   sourceUrl: string;
   readmeUrl: string;
@@ -57,12 +65,14 @@ export async function discoverPlugins({
     'X-GitHub-Api-Version': '2022-11-28',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
-  async function github(path: string): Promise<unknown> {
+  async function github(path: string, { emptyRepository = false } = {}): Promise<unknown> {
     const response = await request(`https://api.github.com${path}`, {
       headers,
       signal: AbortSignal.timeout(30_000),
       redirect: 'error',
     });
+    // GitHub answers 409 for a commit lookup in a repository with no commits yet.
+    if (emptyRepository && response.status === 409) return null;
     if (!response.ok) throw new Error(`GitHub ${path}: HTTP ${response.status}`);
     return response.json();
   }
@@ -90,9 +100,15 @@ export async function discoverPlugins({
       log(`[plugins] Skipping ${repo}: denylisted repository`);
       continue;
     }
-    const { sha: commit } = commitSchema.parse(
-      await github(`/repos/${repo}/commits/${encodeURIComponent(repository.default_branch)}`)
+    const head = await github(
+      `/repos/${repo}/commits/${encodeURIComponent(repository.default_branch)}`,
+      { emptyRepository: true }
     );
+    if (head === null) {
+      log(`[plugins] Skipping ${repo}: empty repository`);
+      continue;
+    }
+    const { sha: commit } = commitSchema.parse(head);
     const tree = treeSchema.parse(await github(`/repos/${repo}/git/trees/${commit}?recursive=1`));
     if (tree.truncated)
       throw new Error(`GitHub tree for ${repo} is truncated; refusing a partial index`);
@@ -133,6 +149,8 @@ export async function discoverPlugins({
         manifest,
         commit,
         archived: repository.archived,
+        stars: repository.stargazers_count,
+        pushedAt: repository.pushed_at,
         latestTag: tags[0]?.name ?? null,
         sourceUrl,
         readmeUrl: readme
@@ -142,7 +160,10 @@ export async function discoverPlugins({
       });
     }
   }
-  return plugins.sort((a, b) => a.id.localeCompare(b.id));
+  // Catalog order: the name printed on each card, then id for plugins that share a name.
+  return plugins.sort(
+    (a, b) => a.manifest.name.localeCompare(b.manifest.name) || a.id.localeCompare(b.id)
+  );
 }
 
 let index: Promise<ListedPlugin[]> | undefined;

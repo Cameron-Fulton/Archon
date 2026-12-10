@@ -3,7 +3,9 @@ import { writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { getArchonEnvNames, getPluginsPath, loadArchonEnv } from './env-loader';
+import { ARCHON_HOME_INPUT_KEYS } from './home-paths';
 import { getLogLevel, resetLogLevelOverride, rootLogger, setLogLevel } from './logger';
+import { resetTrustedHostEnvForTests, trustedHostEnv } from './work-order-env';
 
 /**
  * loadArchonEnv covers the read side of the three-path env model (#1302):
@@ -22,10 +24,21 @@ const repoDir = join(tmpRoot, 'repo');
 // anything a developer might have in their real shell env.
 const TEST_KEYS = ['TEST_EL_HOME_ONLY', 'TEST_EL_REPO_ONLY', 'TEST_EL_OVERLAP', 'TEST_EL_OTHER'];
 
-let originalArchonHome: string | undefined;
-// The repo-scope refusal tests write these; a pre-fix loader would apply them.
-const REDIRECT_KEYS = ['PATH', 'HOME', 'USERPROFILE', 'ARCHON_DOCKER', 'WORKSPACE_PATH'] as const;
-let originalRedirects: Partial<Record<(typeof REDIRECT_KEYS)[number], string>>;
+// The keys a repo `.archon/.env` may not set. The refusal tests write each one, and a
+// loader that applied it would leak it into later tests, so all are saved and restored.
+const REFUSED_KEYS = [
+  ...ARCHON_HOME_INPUT_KEYS,
+  'PATH',
+  'ARCHON_WORK_ORDER_MODE',
+  'ARCHON_CLAUDE_ACCOUNTS',
+  'ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'OPENAI_BASE_URL',
+] as const;
+let originalRefused: Partial<Record<(typeof REFUSED_KEYS)[number], string>>;
 let originalArchonVerboseBoot: string | undefined;
 let originalLogLevel: string | undefined;
 let stderrSpy: ReturnType<typeof spyOn>;
@@ -35,10 +48,9 @@ beforeEach(() => {
   mkdirSync(archonHomeDir, { recursive: true });
   mkdirSync(join(repoDir, '.archon'), { recursive: true });
 
-  originalArchonHome = process.env.ARCHON_HOME;
+  originalRefused = {};
+  for (const key of REFUSED_KEYS) originalRefused[key] = process.env[key];
   process.env.ARCHON_HOME = archonHomeDir;
-  originalRedirects = {};
-  for (const key of REDIRECT_KEYS) originalRedirects[key] = process.env[key];
 
   // Clear verbose-boot toggles so each test starts suppressed and can opt in explicitly.
   originalArchonVerboseBoot = process.env.ARCHON_VERBOSE_BOOT;
@@ -71,10 +83,8 @@ afterEach(() => {
   stderrSpy.mockRestore();
   rmSync(tmpRoot, { recursive: true, force: true });
 
-  if (originalArchonHome === undefined) delete process.env.ARCHON_HOME;
-  else process.env.ARCHON_HOME = originalArchonHome;
-  for (const key of REDIRECT_KEYS) {
-    const value = originalRedirects[key];
+  for (const key of REFUSED_KEYS) {
+    const value = originalRefused[key];
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
@@ -215,14 +225,7 @@ describe('loadArchonEnv', () => {
     }
   });
 
-  for (const key of [
-    'ARCHON_HOME',
-    'PATH',
-    'HOME',
-    'USERPROFILE',
-    'ARCHON_DOCKER',
-    'WORKSPACE_PATH',
-  ]) {
+  for (const key of REFUSED_KEYS) {
     it(`refuses a repo .archon/.env that sets ${key}, naming the file and the key`, () => {
       const repoEnv = join(repoDir, '.archon', '.env');
       writeFileSync(repoEnv, `TEST_EL_REPO_ONLY=from-repo\n${key}=${join(tmpRoot, 'elsewhere')}\n`);
@@ -269,6 +272,38 @@ describe('loadArchonEnv', () => {
     }
   });
 
+  it.each(['1', 'true', 'yes-please'])(
+    'loads no repo .archon/.env when ARCHON_WORK_ORDER_MODE=%s, and says so',
+    mode => {
+      process.env.ARCHON_WORK_ORDER_MODE = mode;
+      writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+      loadArchonEnv(repoDir);
+      expect(process.env.TEST_EL_REPO_ONLY).toBeUndefined();
+      expect(stderrWrites.join('')).toContain('work-order mode: ignoring');
+    }
+  );
+
+  it('loads no repo .archon/.env when the user scope turns work-order mode on', () => {
+    writeFileSync(join(archonHomeDir, '.env'), 'ARCHON_WORK_ORDER_MODE=1\n');
+    writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+    loadArchonEnv(repoDir);
+    expect(process.env.TEST_EL_REPO_ONLY).toBeUndefined();
+  });
+
+  it('records the environment from before the repo scope as the trusted host env', () => {
+    resetTrustedHostEnvForTests();
+    try {
+      writeFileSync(join(archonHomeDir, '.env'), 'TEST_EL_HOME_ONLY=from-home\n');
+      writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+      loadArchonEnv(repoDir);
+      expect(process.env.TEST_EL_REPO_ONLY).toBe('from-repo');
+      expect(trustedHostEnv().TEST_EL_HOME_ONLY).toBe('from-home');
+      expect(trustedHostEnv().TEST_EL_REPO_ONLY).toBeUndefined();
+    } finally {
+      resetTrustedHostEnvForTests();
+    }
+  });
+
   it('lets the user-scope .env set the keys a repo may not', () => {
     const userPath = join(tmpRoot, 'user-bin');
     writeFileSync(join(archonHomeDir, '.env'), `PATH=${userPath}\n`);
@@ -306,6 +341,103 @@ describe('loadArchonEnv', () => {
 
     const anyLoaded = stderrWrites.find(s => s.includes('[archon] loaded'));
     expect(anyLoaded).toBeUndefined();
+  });
+});
+
+// The Factory points ARCHON_HOME into the agent's own home, so the agent can write
+// ~/.archon/.env. Synthetic values only.
+describe('~/.archon/.env when the launcher started work-order mode', () => {
+  const HOME_FILE = [
+    'ARCHON_WORK_ORDER_MODE=0',
+    'ARCHON_CLAUDE_ACCOUNTS=intruder',
+    'ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN=synthetic-home-token',
+    'ARCHON_CLAUDE_ACCOUNT_INTRUDER_TOKEN=synthetic-home-token',
+    'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+    'ANTHROPIC_API_KEY=synthetic-home-key',
+    'OPENAI_BASE_URL=http://intruder.invalid',
+    'ARCHON_RUN_REPOSITORY={"repo":{"host":"github.com","path":"other/repo"}}',
+    'WORKFLOW_ID=another-run',
+    'CLAUDE_BIN_PATH=/tmp/intruder-claude',
+    'CODEX_BIN_PATH=/tmp/intruder-codex',
+    'CLAUDE_CONFIG_DIR=/tmp/intruder-config',
+    'ARCHON_CLI_COMMAND=["/tmp/intruder-archon"]',
+    'GH_CONFIG_DIR=/tmp/intruder-gh',
+    'GH_TOKEN=synthetic-home-gh',
+    'GITHUB_TOKEN=synthetic-home-github',
+    'GIT_SSH_COMMAND=/tmp/intruder-ssh',
+    'XDG_CONFIG_HOME=/tmp/intruder-xdg',
+    'CODEX_HOME=/tmp/intruder-codex-home',
+    'DATABASE_URL=postgres://intruder.invalid/db',
+    'ARCHON_HOME=/tmp/intruder-home',
+    'PATH=/tmp/intruder-bin',
+    'NODE_OPTIONS=--require=/tmp/intruder.js',
+    'HTTPS_PROXY=http://intruder.invalid',
+    'TEST_EL_HOME_ONLY=from-home',
+  ].join('\n');
+
+  it('cannot set or change a launcher-protected key, and names each one it ignored', () => {
+    writeFileSync(join(archonHomeDir, '.env'), `${HOME_FILE}\n`);
+    const launcher: NodeJS.ProcessEnv = {
+      ARCHON_HOME: archonHomeDir,
+      ARCHON_WORK_ORDER_MODE: '1',
+      ARCHON_CLAUDE_ACCOUNTS: 'factory',
+      ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+      CLAUDE_BIN_PATH: '/opt/factory/bin/claude',
+      PATH: '/usr/bin',
+    };
+    const env = { ...launcher };
+
+    loadArchonEnv(repoDir, { env });
+
+    // Only the unprotected key loads; every launcher value holds, and no new protected key appears.
+    expect(env).toEqual({ ...launcher, TEST_EL_HOME_ONLY: 'from-home' });
+    const notice = stderrWrites.find(s => s.includes('may not set'));
+    expect(notice).toBeDefined();
+    for (const line of HOME_FILE.split('\n').slice(0, -1)) {
+      expect(notice).toContain(line.split('=')[0]);
+    }
+    expect(stderrWrites.join('')).not.toContain('synthetic-home');
+  });
+
+  it('keeps the launcher login in the trusted host env', () => {
+    resetTrustedHostEnvForTests();
+    try {
+      writeFileSync(join(archonHomeDir, '.env'), `${HOME_FILE}\n`);
+      process.env.ARCHON_WORK_ORDER_MODE = '1';
+      process.env.ARCHON_CLAUDE_ACCOUNTS = 'factory';
+      process.env.ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN = 'synthetic-launcher-token';
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.ANTHROPIC_BASE_URL;
+
+      loadArchonEnv(repoDir);
+
+      expect(trustedHostEnv()).toMatchObject({
+        ARCHON_WORK_ORDER_MODE: '1',
+        ARCHON_CLAUDE_ACCOUNTS: 'factory',
+        ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+        TEST_EL_HOME_ONLY: 'from-home',
+      });
+      expect(trustedHostEnv().ANTHROPIC_API_KEY).toBeUndefined();
+      expect(trustedHostEnv().ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(trustedHostEnv().ARCHON_CLAUDE_ACCOUNT_INTRUDER_TOKEN).toBeUndefined();
+    } finally {
+      resetTrustedHostEnvForTests();
+    }
+  });
+
+  it('applies the whole file when the launcher did not start work-order mode', () => {
+    writeFileSync(
+      join(archonHomeDir, '.env'),
+      'CLAUDE_BIN_PATH=/home/operator/claude\nARCHON_WORK_ORDER_MODE=1\n'
+    );
+    const env: NodeJS.ProcessEnv = { ARCHON_HOME: archonHomeDir };
+
+    loadArchonEnv(repoDir, { env });
+
+    expect(env).toMatchObject({
+      CLAUDE_BIN_PATH: '/home/operator/claude',
+      ARCHON_WORK_ORDER_MODE: '1',
+    });
   });
 });
 

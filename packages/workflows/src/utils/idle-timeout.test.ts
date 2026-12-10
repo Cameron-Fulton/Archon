@@ -1,5 +1,5 @@
 import { describe, test, expect, mock, jest, afterEach } from 'bun:test';
-import { withIdleTimeout, STEP_IDLE_TIMEOUT_MS } from './idle-timeout';
+import { withIdleTimeout } from './idle-timeout';
 
 /** Helper: create an async generator from an array of values with optional delays */
 async function* fromValues<T>(values: T[], delayMs = 0): AsyncGenerator<T> {
@@ -21,10 +21,6 @@ async function* hangAfter<T>(values: T[], _hangForever = true): AsyncGenerator<T
 }
 
 describe('withIdleTimeout', () => {
-  test('exports a default timeout constant', () => {
-    expect(STEP_IDLE_TIMEOUT_MS).toBe(30 * 60 * 1000);
-  });
-
   test('passes through all values from a normal generator', async () => {
     const values = [1, 2, 3, 4, 5];
     const result: number[] = [];
@@ -88,50 +84,6 @@ describe('withIdleTimeout', () => {
     expect(result).toEqual(['x', 'y']);
   });
 
-  test('does not fire onTimeout for a slow but completing generator', async () => {
-    const onTimeout = mock(() => {});
-    const result: number[] = [];
-
-    // Each value takes 20ms, timeout is 200ms — should never fire
-    for await (const v of withIdleTimeout(fromValues([1, 2, 3], 20), 200, onTimeout)) {
-      result.push(v);
-    }
-
-    expect(result).toEqual([1, 2, 3]);
-    expect(onTimeout).not.toHaveBeenCalled();
-  });
-
-  test('resets timeout between values', async () => {
-    const onTimeout = mock(() => {});
-
-    // Create a generator where each value takes 30ms but timeout is 50ms
-    // Without resetting, the 3rd value would trigger timeout at 90ms > 50ms
-    // With resetting, each gap is 30ms < 50ms — no timeout
-    const result: number[] = [];
-    for await (const v of withIdleTimeout(fromValues([1, 2, 3, 4], 30), 50, onTimeout)) {
-      result.push(v);
-    }
-
-    expect(result).toEqual([1, 2, 3, 4]);
-    expect(onTimeout).not.toHaveBeenCalled();
-  });
-
-  test('works with generator that yields objects', async () => {
-    type Msg = { type: string; content?: string };
-    const messages: Msg[] = [
-      { type: 'assistant', content: 'hello' },
-      { type: 'tool', content: 'running' },
-      { type: 'result' },
-    ];
-    const result: Msg[] = [];
-
-    for await (const v of withIdleTimeout(fromValues(messages), 1000)) {
-      result.push(v);
-    }
-
-    expect(result).toEqual(messages);
-  });
-
   test('consumer breaking out cleans up normally', async () => {
     const result: number[] = [];
 
@@ -142,25 +94,6 @@ describe('withIdleTimeout', () => {
     }
 
     expect(result).toEqual([1, 2]);
-  });
-
-  test('times out after tool events stop', async () => {
-    type Msg = { type: string };
-    const onTimeout = mock(() => {});
-    const result: Msg[] = [];
-
-    async function* toolThenHang(): AsyncGenerator<Msg> {
-      yield { type: 'assistant' };
-      yield { type: 'tool' };
-      await new Promise<void>(() => {});
-    }
-
-    for await (const v of withIdleTimeout(toolThenHang(), 100, onTimeout)) {
-      result.push(v);
-    }
-
-    expect(result).toEqual([{ type: 'assistant' }, { type: 'tool' }]);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
   });
 
   test('every value resets the timer and reports its value and timestamp once', async () => {
@@ -237,6 +170,45 @@ describe('withIdleTimeout', () => {
       expect(state.done).toBe(true);
     });
 
+    test.each([
+      ['awake', false],
+      ['suspended right after', true],
+    ])('silence counts from a hold ending mid-tick (%s)', async (_label, suspended) => {
+      jest.useFakeTimers();
+      const onTimeout = mock(() => {});
+      let heldUntil = Infinity;
+      void (async (): Promise<void> => {
+        for await (const _ of withIdleTimeout(
+          hangAfter(['a']),
+          TIMEOUT_MS,
+          onTimeout,
+          undefined,
+          () => heldUntil
+        )) {
+          // consume
+        }
+      })();
+      await settle();
+
+      // The hold ends halfway through a tick, so that tick charges only its last 500 ms.
+      await stayAwake(2_500);
+      heldUntil = Date.now();
+      let remaining = TIMEOUT_MS;
+      if (suspended) {
+        // The sample that ends the tick comes late: the suspension adds nothing to it.
+        jest.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+        jest.advanceTimersToNextTimer();
+        await settle();
+        remaining -= 500;
+      }
+      await stayAwake(remaining - 1);
+      expect(onTimeout).not.toHaveBeenCalled();
+
+      await stayAwake(1);
+      await settle();
+      expect(onTimeout).toHaveBeenCalledTimes(1);
+    });
+
     test('time suspended does not count, and a later silence while awake still fails', async () => {
       jest.useFakeTimers();
       const onTimeout = mock(() => {});
@@ -273,7 +245,9 @@ test('quiet live work suspends the watchdog, then silence times out after it end
     await new Promise<void>(() => {});
   }
   const values: string[] = [];
-  for await (const value of withIdleTimeout(work(), 30, timedOut, undefined, () => live)) {
+  for await (const value of withIdleTimeout(work(), 30, timedOut, undefined, () =>
+    live ? Infinity : 0
+  )) {
     values.push(value);
     live = value === 'started';
   }

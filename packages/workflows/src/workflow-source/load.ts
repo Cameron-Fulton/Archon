@@ -7,17 +7,21 @@ import {
   WORKFLOW_SOURCE_METADATA_KEY,
   type WorkflowSourceConfig,
 } from '../schemas/workflow-run';
+import type { BaseRunDefinitions, RunDefinitions } from '../schemas/run-metadata';
+import { assertRunFilesNotRetired, type WorkflowRun } from '../schemas/workflow-run';
 import { sourceReadError, WorkflowSourceIntegrityError } from './integrity';
 import {
   digestEntries,
+  entryKey,
   foldDigest,
   readManifest,
   type DigestEntry,
   type WorkflowSourceCapture,
 } from './manifest';
-import type { InstalledPacksRoot, WorkflowSourceRoots } from './roots';
+import { PROJECT_SCOPE_DIR, type InstalledPacksRoot, type WorkflowSourceRoots } from './roots';
 import { isDirectory } from './tree';
 import { getLog } from './log';
+import { assertRecordedEntry } from './store';
 
 /**
  * Load a capture and prove its bytes are the ones that were frozen.
@@ -40,7 +44,13 @@ export async function loadWorkflowSource(
    */
   expectedDigest?: string,
   /** The source resolution config the RUN recorded, when new enough to have one. */
-  expectedConfig?: WorkflowSourceConfig
+  expectedConfig?: WorkflowSourceConfig,
+  /**
+   * The store entry's content key the run recorded, for a capture published to the shared
+   * store. The digest covers file bytes; the key also covers the tree shape and permission
+   * bits, so a capture whose layout changed is refused like one whose bytes changed.
+   */
+  expectedKey?: string
 ): Promise<WorkflowSourceCapture & { verifiedFiles: ReadonlySet<string> }> {
   const manifest = await readManifest(captureRoot);
   if (expectedDigest !== undefined && manifest.digest !== expectedDigest) {
@@ -79,6 +89,22 @@ export async function loadWorkflowSource(
       captureRoot
     );
   }
+  if (expectedKey !== undefined) {
+    let key: string;
+    try {
+      key = await entryKey(captureRoot, manifest);
+    } catch (error) {
+      throw sourceReadError(captureRoot, error);
+    }
+    if (key !== expectedKey) {
+      throw new WorkflowSourceIntegrityError(
+        `Workflow source capture at ${captureRoot} is not the stored capture this run recorded ` +
+          `(run expects entry ${expectedKey.slice(0, 12)}…, found ${key.slice(0, 12)}…). ` +
+          'Its files, directories or permissions have changed.',
+        captureRoot
+      );
+    }
+  }
   if (manifest.engine_version !== BUNDLED_VERSION) {
     // Recorded, never enforced: the verified captured bytes remain authoritative across
     // an upgrade; the version is provenance for diagnostics, not source identity.
@@ -95,6 +121,7 @@ export async function loadWorkflowSource(
       root: captureRoot,
       digest: expectedDigest ?? manifest.digest,
       config: expectedConfig ?? manifest.source_config,
+      ...(expectedKey !== undefined ? { key: expectedKey } : {}),
     },
   };
 }
@@ -111,9 +138,27 @@ export async function assertWorkflowSourceIntegrity(
   const capture = await loadWorkflowSource(
     roots.anchor.root,
     roots.anchor.digest,
-    roots.anchor.config
+    roots.anchor.config,
+    roots.anchor.key
   );
   return capture.verifiedFiles;
+}
+
+export { RunFilesRetiredError } from '../schemas/workflow-run';
+
+/**
+ * {@link resolveRunSourceCapture} for a run read from the store: a run whose files retention
+ * removed is refused first, naming retention, so neither a missing capture nor a run with no
+ * source record (which would resolve live) is reached. Resume and continuation read through
+ * this. The engine's resume and the binding readers keep `resolveRunSourceCapture`: they only
+ * see a run that a resume claim admitted, that is just ending, or whose open asks or waits
+ * keep its files, none of which retention can have retired.
+ */
+export async function resolveRecordedRunSource(
+  run: Pick<WorkflowRun, 'id' | 'metadata' | 'files_retired_at'>
+): Promise<WorkflowSourceCapture | undefined> {
+  assertRunFilesNotRetired(run);
+  return resolveRunSourceCapture(run.metadata);
 }
 
 /**
@@ -144,10 +189,15 @@ export async function resolveRunSourceCapture(
     );
   }
   if (state.kind === 'absent') return undefined;
+  // A keyed capture is read from the store entry its key names, through the run's own path
+  // (the path a container binds), which must be the run's link to that entry.
+  if (state.record.store_key !== undefined)
+    await assertRecordedEntry(state.record.root, state.record.store_key);
   const capture = await loadWorkflowSource(
     state.record.root,
     state.record.digest,
-    state.record.source_config
+    state.record.source_config,
+    state.record.store_key
   );
   if (state.record.source_config === undefined) {
     getLog().warn(
@@ -179,6 +229,63 @@ export async function resolveChildInstalledPacks(
 }
 
 /**
+ * Where a run reads its project `.archon/config.yaml`: the project scope of its capture
+ * when its definitions came from the base branch (the capture holds the config the run
+ * started with, the operator's uncommitted edits included), else `cwd`.
+ */
+export function runProjectConfigRoot(
+  metadata: Record<string, unknown> | undefined,
+  cwd: string
+): string {
+  const state = readWorkflowSourceState(metadata);
+  return state.kind === 'recorded' && state.record.definitions?.from === 'base'
+    ? join(state.record.root, PROJECT_SCOPE_DIR)
+    : cwd;
+}
+
+/**
+ * Where a run prepared with these definitions reads its project `.archon/config.yaml`: the
+ * capture at `captureRoot` when they came from the base branch, else `cwd`.
+ */
+export function preparedSourceConfigRoot(
+  prepared: { anchor: { root: string }; definitions?: RunDefinitions } | undefined,
+  cwd: string
+): string {
+  return prepared?.definitions?.from === 'base'
+    ? join(prepared.anchor.root, PROJECT_SCOPE_DIR)
+    : cwd;
+}
+
+/**
+ * What a not-yet-started `workflow:` child of a parent with base-branch definitions starts
+ * from: the project scope of the parent's verified capture, which the child lays its
+ * parent's checkout changes on (`withChildDefinitions`). Undefined for any other parent,
+ * whose child captures from the recorded origin ({@link resolveChildDiscoveryRoot}).
+ */
+export async function resolveChildBaseDefinitions(
+  metadata: Record<string, unknown> | undefined
+): Promise<
+  | {
+      projectRoot: string;
+      origin: string;
+      definitions: BaseRunDefinitions;
+      commandFolder: string | undefined;
+    }
+  | undefined
+> {
+  const state = readWorkflowSourceState(metadata);
+  if (state.kind !== 'recorded' || state.record.definitions?.from !== 'base') return undefined;
+  const capture = await resolveRunSourceCapture(metadata);
+  if (!capture) return undefined;
+  return {
+    projectRoot: join(capture.anchor.root, PROJECT_SCOPE_DIR),
+    origin: state.record.origin,
+    definitions: state.record.definitions,
+    commandFolder: capture.anchor.config.command_folder,
+  };
+}
+
+/**
  * The AUTHORING directory a run was captured from.
  *
  * Deliberately different from {@link resolveRunSourceCapture}, and the difference is the
@@ -191,6 +298,11 @@ export async function resolveChildInstalledPacks(
  * re-drives that child. Resolving it from the parent's frozen copy would re-drive the OLD
  * broken definition forever, so the fix could never take. The child's own run captures at its own start, which is where its
  * determinism begins.
+ *
+ * A parent whose definitions came from the base branch has no single live authoring
+ * directory: its origin is the operator's checkout, without the base layer. Its child
+ * starts from the parent's capture with the parent's execution checkout changes on top
+ * ({@link resolveChildBaseDefinitions}).
  *
  * Returns `undefined` only for a historical parent with no source record. Once a parent
  * records an authoring directory, an unreadable record or unavailable directory fails

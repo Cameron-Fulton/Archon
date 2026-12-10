@@ -7,7 +7,8 @@
  */
 import { describe, test, expect, mock } from 'bun:test';
 import type { WorkflowEventRow } from './workflow-events';
-import { getTerminalRecord } from '@archon/workflows/terminal-record';
+import type { WorkflowEventType } from '@archon/workflows/store';
+import { buildTerminalRecord, getTerminalRecord } from '@archon/workflows/terminal-record';
 
 mock.module('@archon/paths', () => ({
   createLogger: () => ({
@@ -39,12 +40,13 @@ const {
   listEventsForRuns,
   persistWorkflowEventIfRunning,
   readWorkflowEventsAfter,
-  listActiveWorkflowNodeIds,
+  listRunNodeActivity,
   getDagResumeSnapshot,
   listProviderEvents,
   listAttentionNotices,
 } = await import('./workflow-events');
-const { cancelWorkflowRun } = await import('./workflows');
+const { cancelWorkflowRun, completeWorkflowRun } = await import('./workflows');
+const { getWorkflowRun } = await import('./workflow-run-reads');
 const { insertTerminalWorkflowEvent, observeRunTerminalArtifacts } = await import(
   './workflow-terminal-event'
 );
@@ -203,6 +205,35 @@ describe('workflow events — real SQLite', () => {
     expect(bad).toBeDefined();
     expect(bad?.data).toEqual({});
   });
+
+  test('every event read returns created_at in ISO 8601 UTC', async () => {
+    await db.query(
+      `INSERT INTO remote_agent_workflow_runs
+         (id, workflow_name, conversation_id, user_message, status, started_at)
+       VALUES ('run-iso', 'wf', 'conv-1', 'msg', 'running', datetime('now'))`,
+      []
+    );
+    await persistWorkflowEvent({
+      workflow_run_id: 'run-iso',
+      event_type: 'node_started',
+      step_name: 'build',
+    });
+    // The column holds datetime('now') text: UTC with no zone marker.
+    await db.query(
+      `UPDATE remote_agent_workflow_events SET created_at = '2026-03-08 01:30:00'
+        WHERE workflow_run_id = 'run-iso'`,
+      []
+    );
+    const iso = '2026-03-08T01:30:00.000Z';
+
+    expect((await listWorkflowEvents('run-iso')).map(e => e.created_at)).toEqual([iso]);
+    for (const strict of [true, false]) {
+      const batch = await listEventsForRuns(['run-iso'], ['node_started'], { strict });
+      expect(batch.get('run-iso')?.map(e => e.created_at)).toEqual([iso]);
+    }
+    const feed = await readWorkflowEventsAfter('0', 10_000);
+    expect(feed.filter(e => e.workflow_run_id === 'run-iso').map(e => e.created_at)).toEqual([iso]);
+  });
 });
 
 test.each(['events', 'active nodes', 'snapshot', 'terminal record'] as const)(
@@ -243,7 +274,7 @@ test.each(['events', 'active nodes', 'snapshot', 'terminal record'] as const)(
         );
         break;
       case 'active nodes':
-        expect((await listActiveWorkflowNodeIds([runId])).get(runId)).toEqual([]);
+        expect((await listRunNodeActivity([runId])).get(runId)?.active).toEqual([]);
         break;
       case 'snapshot':
         expect((await getDagResumeSnapshot(runId)).completedNodeOutputs.get('build')).toEqual({
@@ -270,6 +301,78 @@ test.each(['events', 'active nodes', 'snapshot', 'terminal record'] as const)(
     }
   }
 );
+
+test('completion records every node event committed before it without reading provider rows', async () => {
+  const runId = 'terminal-full-history';
+  await db.query(
+    `INSERT INTO remote_agent_workflow_runs
+       (id, workflow_name, conversation_id, user_message, status)
+     VALUES ($1, 'wf', 'conv-1', 'msg', 'running')`,
+    [runId]
+  );
+  const payload = 'x'.repeat(4096);
+  const events: [WorkflowEventType, string, Record<string, unknown>][] = [
+    ['node_started', 'build', {}],
+    ['provider_event', 'build', { text: payload }],
+    ['provider_event', 'build', { tool_name: 'bash', tool_input: { command: payload } }],
+    ['node_completed', 'build', { node_output: 'built' }],
+    ['workflow_notice', 'build', { message: 'notice' }],
+    ['node_started', 'check', {}],
+    ['provider_event', 'check', { text: payload }],
+    ['node_deferred_usage', 'check', { cost_usd: 0.01 }],
+    ['node_failed', 'check', { error: 'broke' }],
+    ['node_started', 'later', {}],
+    ['node_failed', 'later', { error: 'also broke' }],
+  ];
+  const persist = ([event_type, step_name, data]: (typeof events)[number]): Promise<void> =>
+    persistWorkflowEvent({ workflow_run_id: runId, event_type, step_name, data });
+  for (const event of events) await persist(event);
+
+  // The last node event commits just before the terminal transaction begins: the record
+  // must reflect it, and inside the transaction no provider row may be read.
+  const withTransaction = db.withTransaction.bind(db);
+  const readInside: { sql: string; rows: readonly unknown[] }[] = [];
+  db.withTransaction = async (fn, options) => {
+    db.withTransaction = withTransaction;
+    await persist(['node_completed', 'boundary', { node_output: 'last' }]);
+    return withTransaction(
+      query =>
+        fn(async <U>(sql: string, params?: unknown[]) => {
+          const result = await query<U>(sql, params);
+          readInside.push({ sql, rows: result.rows });
+          return result;
+        }),
+      options
+    );
+  };
+  try {
+    await completeWorkflowRun(runId, { duration_ms: 1 });
+  } finally {
+    db.withTransaction = withTransaction;
+  }
+
+  const history = await listWorkflowEvents(runId);
+  const stored = getTerminalRecord('completed', history);
+  const run = await getWorkflowRun(runId);
+  if (!stored || !run) throw new Error('missing terminal record');
+  expect(stored.nodes).toContainEqual({ node_id: 'boundary', state: 'completed' });
+  expect(stored.first_failed_node).toBe('check');
+  expect(stored).toEqual(
+    buildTerminalRecord({
+      run,
+      events: history.filter(row => row.event_type !== 'workflow_completed'),
+      artifacts: stored.artifacts,
+    })
+  );
+
+  const eventReads = readInside.filter(read =>
+    /SELECT [^;]* FROM remote_agent_workflow_events/.test(read.sql)
+  );
+  expect(eventReads.length).toBeGreaterThan(0);
+  // runEventsSql's use of idx_workflow_events_run_type is proven in sqlite-migrations.test.
+  for (const read of eventReads)
+    expect(read.rows).not.toContainEqual(expect.objectContaining({ event_type: 'provider_event' }));
+});
 
 test.each(['provider events', 'attention notices'] as const)(
   '%s places legacy rows first and sequenced rows in durable order',
@@ -320,26 +423,39 @@ test.each(['provider events', 'attention notices'] as const)(
   }
 );
 
-test('dashboard reports the latest durable parallel-agent total rather than the latest timestamp', async () => {
-  const runId = 'order-dashboard';
-  await db.query(
-    `INSERT INTO remote_agent_workflow_runs
-       (id, workflow_name, conversation_id, user_message, status)
-     VALUES ($1, 'wf', 'conv-1', 'msg', 'running')`,
-    [runId]
-  );
-  for (const [id, timestamp, total] of [
-    ['old', '2030-01-01 00:00:00', 2],
-    ['new', '2026-01-01 00:00:00', 3],
-  ] as const) {
+test.each(['node_failed', 'node_suspended'] as const)(
+  'strict batch history rejects malformed %s data while polling remains tolerant',
+  async eventType => {
+    const runId = `malformed-${eventType}`;
+    await db.query(
+      `INSERT INTO remote_agent_workflow_runs
+         (id, workflow_name, conversation_id, user_message, status)
+       VALUES ($1, 'wf', 'conv-1', 'msg', 'paused')`,
+      [runId]
+    );
+    await persistWorkflowEvent({
+      workflow_run_id: runId,
+      event_type: 'node_completed',
+      step_name: 'valid',
+      data: { type: 'agent', tokens: { input: 10, output: 100 }, duration_ms: 1000 },
+    });
+    expect(
+      (await listEventsForRuns([runId], ['node_completed'], { strict: true })).get(runId)
+    ).toHaveLength(1);
     await db.query(
       `INSERT INTO remote_agent_workflow_events
-         (id, workflow_run_id, event_type, data, created_at)
-       VALUES ($1, $2, 'parallel_agent_started', $3, $4)`,
-      [`${runId}-${id}`, runId, JSON.stringify({ totalAgents: total }), timestamp]
+         (id, workflow_run_id, event_type, step_name, data)
+       VALUES ($1, $2, $3, 'broken', '{not json')`,
+      [runId, runId, eventType]
+    );
+    const types = ['node_completed', 'node_failed', 'node_suspended'] as const;
+    await expect(listEventsForRuns([runId], types, { strict: true })).rejects.toThrow(
+      `Event ${runId} of run ${runId} holds data that is not JSON`
+    );
+    await expect(listWorkflowEvents(runId)).rejects.toThrow();
+    expect((await listEventsForRuns([runId], types)).get(runId)?.at(-1)?.data).toEqual({});
+    expect((await readWorkflowEventsAfter('0', 1000)).find(row => row.id === runId)?.data).toEqual(
+      {}
     );
   }
-  const { listDashboardRuns } = await import('./workflow-run-lists');
-  const dashboard = await listDashboardRuns();
-  expect(dashboard.runs.find(run => run.id === runId)?.agents_total).toBe(3);
-});
+);

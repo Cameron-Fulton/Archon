@@ -43,6 +43,12 @@ mock.module('./console/skills', () => ({
   addProjectByUrl: addUrl,
   addProjectByPath: addPath,
   getMetrics: mock(),
+  getMetricViews: mock(),
+  getProjectForge: mock(),
+  answerAttentionItem: mock(),
+  endTurnRequest: mock(),
+  cancelConversation: mock(),
+  checkAgentCredential: mock(),
 }));
 const addProjectDialogComponent = (await import('./console/components/AddProjectDialog'))
   .AddProjectDialog;
@@ -104,47 +110,112 @@ function control(
   return found;
 }
 
-for (const mode of ['url', 'path'] as const) {
-  for (const edited of [null, 'release', 'dev']) {
-    test(`${mode}: displayed dev submits ${edited === 'release' ? 'an explicit choice' : 'null'} after editing ${String(edited)}`, async () => {
-      let tree = render();
-      if (mode === 'path') {
-        control(
-          tree,
-          el =>
-            el.type === 'button' && React.Children.toArray(el.props.children).includes('Local path')
-        ).onClick?.();
-        tree = render();
-      }
-      const source = mode === 'url' ? 'https://example.com/repo' : '/repo';
-      control(tree, el => el.type === 'input' && el.props.placeholder !== undefined).onChange?.({
-        target: { value: source },
-      });
+for (const [mode, edited] of [
+  ['url', null],
+  ['url', 'release'],
+  ['url', 'dev'],
+  ['path', 'release'],
+] as const) {
+  test(`${mode}: displayed dev submits ${edited === 'release' ? 'an explicit choice' : 'null'} after editing ${String(edited)}`, async () => {
+    let tree = render();
+    if (mode === 'path') {
+      control(
+        tree,
+        el =>
+          el.type === 'button' && React.Children.toArray(el.props.children).includes('Local path')
+      ).onClick?.();
       tree = render();
-      for (const effect of effects.splice(0)) {
-        const cleanup = effect();
-        if (cleanup) cleanups.push(cleanup);
-      }
-      for (const timer of timers.splice(0)) timer();
-      await Promise.resolve();
-      tree = render();
-      expect(renderToStaticMarkup(tree)).toContain('value="dev"');
-      const branch = control(tree, el => el.props['aria-label'] === 'Base branch');
-      if (edited !== null) {
-        branch.onChange?.({ target: { value: 'release' } });
-        branch.onChange?.({ target: { value: edited } });
-        tree = render();
-      }
-      control(tree, el => el.type === 'form').onSubmit?.({ preventDefault: noop });
-      await Promise.resolve();
-      expect(mode === 'url' ? addUrl : addPath).toHaveBeenCalledWith(
-        source,
-        edited === 'release' ? 'release' : null,
-        ...(mode === 'path' ? [false] : [])
-      );
+    }
+    const source = mode === 'url' ? 'https://example.com/repo' : '/repo';
+    control(tree, el => el.type === 'input' && el.props.placeholder !== undefined).onChange?.({
+      target: { value: source },
     });
-  }
+    tree = render();
+    for (const effect of effects.splice(0)) {
+      const cleanup = effect();
+      if (cleanup) cleanups.push(cleanup);
+    }
+    for (const timer of timers.splice(0)) timer();
+    await Promise.resolve();
+    tree = render();
+    expect(renderToStaticMarkup(tree)).toContain('value="dev"');
+    const branch = control(tree, el => el.props['aria-label'] === 'Base branch');
+    if (edited !== null) {
+      branch.onChange?.({ target: { value: 'release' } });
+      branch.onChange?.({ target: { value: edited } });
+      tree = render();
+    }
+    control(tree, el => el.type === 'form').onSubmit?.({ preventDefault: noop });
+    await Promise.resolve();
+    expect(mode === 'url' ? addUrl : addPath).toHaveBeenCalledWith(
+      source,
+      edited === 'release' ? 'release' : null,
+      ...(mode === 'path' ? [false] : [])
+    );
+  });
 }
+
+test('a path in no git repository submits only once folder is chosen', async () => {
+  inspect.mockResolvedValueOnce({ kind: 'folder' });
+  let tree = render();
+  control(
+    tree,
+    el => el.type === 'button' && React.Children.toArray(el.props.children).includes('Local path')
+  ).onClick?.();
+  tree = render();
+  control(tree, el => el.type === 'input' && el.props.placeholder !== undefined).onChange?.({
+    target: { value: '/tmp/notes' },
+  });
+  tree = render();
+  for (const effect of effects.splice(0)) {
+    const cleanup = effect();
+    if (cleanup) cleanups.push(cleanup);
+  }
+  for (const timer of timers.splice(0)) timer();
+  await Promise.resolve();
+  tree = render();
+  expect(renderToStaticMarkup(tree)).toContain('This path is not in a git repository');
+  expect(control(tree, el => el.props.type === 'submit').disabled).toBe(true);
+  control(tree, el => el.type === 'form').onSubmit?.({ preventDefault: noop });
+  await Promise.resolve();
+  expect(addPath).not.toHaveBeenCalled();
+
+  control(tree, el => el.props.type === 'checkbox').onChange?.({
+    target: { value: '', checked: true },
+  });
+  tree = render();
+  expect(control(tree, el => el.props.type === 'submit').disabled).toBe(false);
+  control(tree, el => el.type === 'form').onSubmit?.({ preventDefault: noop });
+  await Promise.resolve();
+  expect(addPath).toHaveBeenCalledWith('/tmp/notes', null, true);
+});
+
+test('an already registered path submits without the folder choice or a base branch', async () => {
+  inspect.mockResolvedValueOnce({ kind: 'registered' });
+  let tree = render();
+  control(
+    tree,
+    el => el.type === 'button' && React.Children.toArray(el.props.children).includes('Local path')
+  ).onClick?.();
+  tree = render();
+  control(tree, el => el.type === 'input' && el.props.placeholder !== undefined).onChange?.({
+    target: { value: '/tmp/notes' },
+  });
+  tree = render();
+  for (const effect of effects.splice(0)) {
+    const cleanup = effect();
+    if (cleanup) cleanups.push(cleanup);
+  }
+  for (const timer of timers.splice(0)) timer();
+  await Promise.resolve();
+  tree = render();
+  expect(renderToStaticMarkup(tree)).toContain('This path is already registered');
+  expect(renderToStaticMarkup(tree)).not.toContain('Base branch');
+  expect(control(tree, el => el.props.type === 'submit').disabled).toBe(false);
+  control(tree, el => el.type === 'form').onSubmit?.({ preventDefault: noop });
+  await Promise.resolve();
+  expect(addPath).toHaveBeenCalledWith('/tmp/notes', null, false);
+});
 
 test('explicit folder selection submits a git root without inspection and ignores a late result', async () => {
   let resolveInspection: ((value: BaseBranchInspection) => void) | undefined;

@@ -7,8 +7,9 @@ description: Design and write an Archon workflow: outcome-first decomposition, g
 
 Design and write an Archon workflow — for code work, business operations, or any
 governed process. The method is outcome-first; the mechanics follow from it.
-Exemplars: the bundled sdlc pack in any Archon checkout under
-`.archon/workflows/sdlc/<primitive>/` — read a pack YAML before writing your own.
+Exemplars: the bundled SDLC pack
+(https://github.com/coleam00/Archon/tree/dev/.archon/workflows/sdlc) — read a pack
+YAML before writing your own.
 Archon is not code-only: triage an inbox of tickets, reconcile accounts,
 screen applicants, keep CRM records honest — the same node types, gates, and
 discipline apply. What changes per domain is where the gates come from (below).
@@ -100,9 +101,13 @@ Work through these questions in order, with the user where marked:
 8. **Wiring** into YAML (below), then **fixtures**: every authored workflow ships
    a dry-run fixture under `<pack>/<workflow>/fixtures/*.stubs.yaml` declaring its
    expected outcome. Prove red paths red before trusting them. Fixtures prove the
-   paths that dry-run can execute. A reachable `workflow:` or `include:` +
-   `fan_out:` node fails dry-run by design, so prove that path with a small real
-   acceptance run while keeping fixtures for the surrounding wiring.
+   paths that dry-run can execute. A reachable `workflow:` child uses an authored
+   stub instead of launching a run. For `workflow:` + `fan_out:`, supply an array
+   with one result per item, in item order; a count mismatch fails. Empty items
+   complete with `[]` without a stub. Composed `include:` + `fan_out:` remains
+   unsupported even with a stub, so prove that path with a small real acceptance run. See
+   [Deterministic dry-run](https://archon.diy/reference/cli/#deterministic-dry-run)
+   for stub formats and limits.
 9. **Validate** before any real run. None of these steps spends on a model:
 
    ```bash
@@ -112,7 +117,9 @@ Work through these questions in order, with the user where marked:
    archon workflow test <name>                         # every declared fixture
    ```
 
-   `--stubs-init` writes a block-style YAML stub scaffold to fill in. Keep it outside
+   `--stubs-init` writes a block-style YAML stub scaffold to fill in. It omits
+   `workflow:` children: add their stubs manually using the expanded node ids
+   described in the reference above; `--default-stubs` cannot supply them. Keep it outside
    `fixtures/`: a dry-run stub file is not a fixture. A fixture file declares a `fixture:` block, and
    `--stubs` refuses it ("this is a fixture file; run it with 'workflow test'"). Copy
    the stub values you need into a fixture and run it with `workflow test`. A dry run
@@ -181,9 +188,7 @@ once, reads back a pushed head, merges only what was approved. Agent judgment is
 checked by outcome, through dry-run fixtures (`archon workflow test`) and real runs,
 never by a test that pins a prompt's wording, the YAML's shape or the route a run
 takes. Do not retest what the engine owns (`when:`, includes, loops, output
-validation). In an Archon checkout, `.archon/workflow-language-constitution.md` and
-`.archon/workflows/sdlc/CONSTITUTION.md` (sections 1 to 5 and 13) state these rules
-in full.
+validation).
 
 ## Start simple, then adapt to what runs teach
 

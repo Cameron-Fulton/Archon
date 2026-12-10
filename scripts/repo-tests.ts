@@ -1,7 +1,14 @@
-import { existsSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { archonCliInvocation } from '@archon/paths/cli-command';
 import { bunTestCommand, bunTestEnv } from './bun-test-command';
+import {
+  discoverPackageTestFiles,
+  selectTestSetFiles,
+  TEST_SET_DIRECTIVES,
+  testSetFlag,
+  type TestSet,
+} from './package-test-groups';
 import { junitDestination, parseTestArguments } from './package-test-requests';
 import { runReportedGroup, writeCombinedReport } from './package-test-reports';
 
@@ -23,9 +30,17 @@ import { runReportedGroup, writeCombinedReport } from './package-test-reports';
  * is what made a mistyped path look like a pass.
  *
  * `--plan <shard>` walks only the plan steps of that shard. CI runs each shard on its own
- * runner so they finish side by side, except `pack`: CI runs it only on a manual dispatch
- * that asks for it, and `bun run test --plan pack` runs it locally. A workspace shard too slow
+ * runner so they finish side by side; `pack` runs only when the change touches the pack
+ * (`PACK_INPUTS` in `should-run-test-suite.ts`). A workspace shard too slow
  * for one runner runs in parts across runners; `ARCHON_TEST_PART` in `package-tests.ts`.
+ *
+ * `--windows` runs only the test files that carry `WINDOWS_TEST_DIRECTIVE`
+ * (`package-test-groups.ts`), across every workspace package and root test directory. It is
+ * the Windows set CI runs for a push to `dev`; each file still runs with its own package's
+ * isolation groups.
+ *
+ * `--scheduled` runs only the files that carry `SCHEDULED_TEST_DIRECTIVE`, the same way. The
+ * plan leaves those files out, and CI runs them in its daily scheduled run on `dev`.
  */
 
 /**
@@ -61,12 +76,38 @@ const TEST_SHARDS: readonly TestShard[] = [
 ];
 
 /**
- * The command one plan step runs. Each workspace runs its own `test` script, which owns that
- * package's group splitting and concurrency.
+ * A root-owned run: `bun test` with the pack's preload, which gives the pack scripts these
+ * tests import and start the `archon:script` module. Only these runs get it; it asks the
+ * CLI `rootTestEnv` names, which no other `bun test` under the repository root has.
  */
-export function planStepCommand(step: RootTestStep): string[] {
+export function rootTestCommand(selectors: readonly string[]): string[] {
+  const [bun, test, ...rest] = bunTestCommand(selectors);
+  return [
+    bun as string,
+    test as string,
+    '--preload',
+    './.archon/scripts/__tests__/archon-script-preload.ts',
+    ...rest,
+  ];
+}
+
+/**
+ * The command one plan step runs. Each workspace runs its own `test` script, which owns that
+ * package's group splitting and concurrency, and its scheduled-only files. A root step whose
+ * directories hold scheduled-only files names every other file by its `./` path instead.
+ */
+export function planStepCommand(step: RootTestStep, root = REPO_ROOT): string[] {
   if (step.kind === 'workspace') return ['bun', '--filter', step.package, 'test'];
-  if (step.kind === 'root') return bunTestCommand(step.selectors);
+  if (step.kind === 'root') {
+    const files = rootStepFiles(step, root);
+    const scheduled = new Set(selectTestSetFiles(root, files, 'scheduled'));
+    if (scheduled.size === 0) return rootTestCommand(step.selectors);
+    const kept = files.filter(file => !scheduled.has(file));
+    // `bun test` with no path would run every test under the repository root.
+    if (kept.length === 0)
+      throw new Error(`Every test under ${step.selectors.join(' ')} is scheduled-only`);
+    return rootTestCommand(kept.map(file => `./${file}`));
+  }
   // A negated filter alone already leaves out the root package, so no `'*'` goes beside it.
   const solo = ROOT_TEST_PLAN.flatMap((other: RootTestStep): string[] =>
     other.kind === 'workspace' ? ['--filter', `!${other.package}`] : []
@@ -165,6 +206,14 @@ async function run(command: string[], cwd: string): Promise<number> {
 async function runPlan(shard?: TestShard): Promise<number> {
   for (const step of ROOT_TEST_PLAN) {
     if (shard !== undefined && step.shard !== shard) continue;
+    if (step.kind === 'root') {
+      const skipped = selectTestSetFiles(REPO_ROOT, rootStepFiles(step), 'scheduled').length;
+      if (skipped > 0) {
+        console.log(
+          `${step.selectors.join(' ')}: skipped ${String(skipped)} scheduled-only test file${skipped === 1 ? '' : 's'} (\`bun run test --scheduled\` runs the scheduled set)`
+        );
+      }
+    }
     const code = await run(planStepCommand(step), REPO_ROOT);
     if (code !== 0) return code;
   }
@@ -246,7 +295,7 @@ async function runRequested(requested: string[]): Promise<number> {
   for (const { owner, args } of runs) {
     const runOwner = (ownerArgs: string[]) =>
       run(
-        owner.cwd === REPO_ROOT ? bunTestCommand(ownerArgs) : ['bun', 'run', 'test', ...ownerArgs],
+        owner.cwd === REPO_ROOT ? rootTestCommand(ownerArgs) : ['bun', 'run', 'test', ...ownerArgs],
         owner.cwd
       );
     if (destination === undefined) {
@@ -262,7 +311,124 @@ async function runRequested(requested: string[]): Promise<number> {
   return code;
 }
 
+/** The test files a root step's selectors collect, as sorted repository-relative paths. */
+export function rootStepFiles(step: { selectors: readonly string[] }, root = REPO_ROOT): string[] {
+  return step.selectors
+    .flatMap(selector =>
+      [
+        ...new Bun.Glob('**/*.{test,spec}.{ts,tsx}').scanSync({
+          cwd: resolve(root, selector),
+          onlyFiles: true,
+        }),
+      ]
+        .filter(file => !normalizePath(file).split('/').includes('node_modules'))
+        .map(file => normalizePath(relative(root, resolve(root, selector, file))))
+    )
+    .sort();
+}
+
+/**
+ * Every test file that carries the set's directive, as a repository-relative path: the
+ * workspace packages' discovered tests and the root-owned directories' tests.
+ */
+export function testSetFiles(set: TestSet, root = REPO_ROOT): string[] {
+  const packageFiles = [...new Bun.Glob('packages/*/package.json').scanSync({ cwd: root })]
+    .map(manifest => normalizePath(dirname(manifest)))
+    .flatMap(packageDirectory =>
+      discoverPackageTestFiles(join(root, packageDirectory)).map(
+        file => `${packageDirectory}/${file}`
+      )
+    );
+  const rootFiles = ROOT_TEST_PLAN.flatMap((step: RootTestStep): string[] =>
+    step.kind === 'root' ? rootStepFiles(step, root) : []
+  );
+  return selectTestSetFiles(root, [...packageFiles, ...rootFiles], set).sort();
+}
+
+/** The shared package test script: the one that reads `--windows` and `--scheduled`. */
+export const PACKAGE_TEST_RUNNER = 'bun run ../../scripts/package-tests.ts';
+
+function assertSharedPackageRunner(packageDirectory: string, label: string, set: TestSet): void {
+  const manifest: unknown = JSON.parse(
+    readFileSync(join(packageDirectory, 'package.json'), 'utf8')
+  );
+  const scripts =
+    typeof manifest === 'object' && manifest !== null && 'scripts' in manifest
+      ? manifest.scripts
+      : undefined;
+  const script =
+    typeof scripts === 'object' && scripts !== null && 'test' in scripts ? scripts.test : undefined;
+  if (typeof script !== 'string' || script.trim() !== PACKAGE_TEST_RUNNER) {
+    throw new Error(
+      `${label} has tests in the ${set} set, but its test script is not "${PACKAGE_TEST_RUNNER}", the only runner that selects them`
+    );
+  }
+}
+
+/**
+ * The runs of a marked set. Each package with a marked file runs its own `--<set>` form,
+ * which keeps its isolation groups. Root files run one plan step at a time, in that step's own
+ * process as the plan runs them, so `./scripts/` and `./.archon/scripts/` never share mocks.
+ * Every file is named by its exact `./` path, never as a substring filter that could pick up
+ * an unmarked file.
+ *
+ * Only the shared package runner reads `--<set>`. A package with marked files and any other
+ * test script is refused: Bun would read the flag as nothing and run every file it has.
+ */
+export function testSetRuns(
+  files: readonly string[],
+  set: TestSet,
+  root = REPO_ROOT
+): RequestedRun[] {
+  const runs = new Map<string, RequestedRun>();
+  for (const file of files) {
+    const packageMatch = /^packages\/([^/]+)\//.exec(file);
+    if (packageMatch !== null) {
+      const label = `packages/${packageMatch[1]}`;
+      if (runs.has(label)) continue;
+      assertSharedPackageRunner(join(root, label), label, set);
+      runs.set(label, { owner: { label, cwd: join(root, label) }, args: [`--${set}`] });
+      continue;
+    }
+    const step = ROOT_OWNED_DIRECTORIES.find(directory => file.startsWith(`${directory}/`));
+    if (step === undefined) throw new Error(`${file} belongs to no test owner`);
+    const run = runs.get(step) ?? { owner: { label: step, cwd: root }, args: [] };
+    run.args.push(`./${file}`);
+    runs.set(step, run);
+  }
+  return [...runs.values()];
+}
+
+async function runTestSet(set: TestSet): Promise<number> {
+  const files = testSetFiles(set);
+  if (files.length === 0) {
+    // A green run that tested nothing would read as "the set passed".
+    console.error(
+      `No test file carries ${TEST_SET_DIRECTIVES[set]}, so there is no ${set} set to run.`
+    );
+    return 1;
+  }
+  console.log(`The ${set} set: ${String(files.length)} files\n${files.join('\n')}`);
+  let firstFailure = 0;
+  let runs: RequestedRun[];
+  try {
+    runs = testSetRuns(files, set);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+  for (const { owner, args } of runs) {
+    const command =
+      owner.cwd === REPO_ROOT ? rootTestCommand(args) : ['bun', 'run', 'test', ...args];
+    const code = await run(command, owner.cwd);
+    if (firstFailure === 0) firstFailure = code;
+  }
+  return firstFailure;
+}
+
 async function main(requested: string[]): Promise<number> {
+  const set = testSetFlag(requested);
+  if (set !== undefined) return await runTestSet(set);
   let shard: TestShard | undefined;
   try {
     shard = planShard(requested);

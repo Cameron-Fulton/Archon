@@ -20,10 +20,6 @@ interface StreamCardProps {
 // (presence / authorship); the agent's voice reads as teal (execution).
 // Tool/system/artifact/error stay semantic — they signal kind-of-event, not
 // who-is-speaking.
-//
-// border-color is set inline (not via Tailwind class) because the console's
-// wildcard `border-color: var(--border)` rule outweighs utility-class color
-// in the cascade and would otherwise repaint everything charcoal.
 interface KindStyle {
   label: string;
   pill: string;
@@ -101,12 +97,12 @@ export function StreamCard({
         <time
           dateTime={timestamp}
           title={wallClock}
-          className="font-mono text-[10px] tabular-nums text-text-tertiary"
+          className="font-mono text-console-10 tabular-nums text-text-tertiary"
         >
           {displayed}
         </time>
         <span
-          className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.14em] ${style.pill}`}
+          className={`rounded px-1.5 py-0.5 text-console-9 font-semibold uppercase tracking-console-label ${style.pill}`}
         >
           {label ?? style.label}
         </span>

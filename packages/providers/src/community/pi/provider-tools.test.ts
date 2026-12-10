@@ -39,14 +39,14 @@ describe('PiProvider tools', () => {
 
     const [callArgs] = mockCreateAgentSession.mock.calls[0] as [Record<string, unknown>];
     // Pi 0.68+: customTools holds the actual Tool objects; noTools: "builtin"
-    // suppresses Pi's default built-in set so the customTools list is authoritative.
+    // suppresses Pi's default built-in set so customTools is authoritative for the built-in payload.
     expect(Array.isArray(callArgs.customTools)).toBe(true);
     expect(callArgs.noTools).toBe('builtin');
     const tools = callArgs.customTools as Array<{ __piTool: string }>;
     expect(tools.map(t => t.__piTool).sort()).toEqual(['grep', 'read']);
   });
 
-  test('nodeConfig.allowed_tools: [] disables all Pi tools (LLM-only)', async () => {
+  test('nodeConfig.allowed_tools: [] suppresses Pi built-in tools', async () => {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
 
@@ -58,7 +58,7 @@ describe('PiProvider tools', () => {
     );
 
     const [callArgs] = mockCreateAgentSession.mock.calls[0] as [Record<string, unknown>];
-    // Empty customTools + noTools: "builtin" == "no tools at all".
+    // Suppresses built-ins; the mocked session does not prove extension-tool isolation.
     expect(callArgs.customTools).toEqual([]);
     expect(callArgs.noTools).toBe('builtin');
   });
@@ -154,49 +154,66 @@ describe('PiProvider tools', () => {
     expect(merged.env.DATABASE_URL).toBe('postgres://managed');
   });
 
-  test('requestOptions.env threads through to bash tool when allowed_tools includes bash', async () => {
+  /** Runs a turn with `env` and returns the spawn hook its env-aware bash tool got. */
+  async function bashSpawnHook(
+    env: Record<string, string>,
+    nodeConfig?: { allowed_tools: string[] }
+  ): Promise<
+    (command: { command: string; cwd: string; env: Record<string, string> }) => {
+      env: Record<string, string | undefined>;
+    }
+  > {
     process.env.GEMINI_API_KEY = 'sk-test';
     resetScript(scriptedAgentEnd());
-
     await consume(
       new PiProvider().sendQuery('hi', '/tmp', undefined, {
         model: 'google/gemini-2.5-pro',
-        nodeConfig: { allowed_tools: ['read', 'bash'] },
-        env: { STRIPE_KEY: 'sk_test_abc' },
+        nodeConfig,
+        env,
       })
     );
-
     const bashCall = mockCreateBashTool.mock.calls.find(call => call[1] !== undefined);
-    expect(bashCall).toBeDefined();
-    const bashOptions = bashCall![1] as { spawnHook: (c: unknown) => unknown };
-    const merged = bashOptions.spawnHook({
-      command: 'echo',
-      cwd: '/tmp',
-      env: { PATH: '/usr/bin' },
-    }) as { env: Record<string, string> };
-    expect(merged.env.STRIPE_KEY).toBe('sk_test_abc');
-    expect(merged.env.PATH).toBe('/usr/bin');
+    if (!bashCall) throw new Error('no env-aware bash tool was built');
+    return (bashCall[1] as { spawnHook: never }).spawnHook;
+  }
+
+  test('requestOptions.env threads through to bash tool when allowed_tools includes bash', async () => {
+    const hook = await bashSpawnHook(
+      { STRIPE_KEY: 'sk_test_abc' },
+      { allowed_tools: ['read', 'bash'] }
+    );
+    const merged = hook({ command: 'echo', cwd: '/tmp', env: { PATH: '/usr/bin' } });
+    expect(merged.env).toEqual({ PATH: '/usr/bin', STRIPE_KEY: 'sk_test_abc' });
   });
 
-  test('a caller PATH goes first and keeps Pi bin dir entries after it', async () => {
-    process.env.GEMINI_API_KEY = 'sk-test';
-    resetScript(scriptedAgentEnd());
-
-    await consume(
-      new PiProvider().sendQuery('hi', '/tmp', undefined, {
-        model: 'google/gemini-2.5-pro',
-        env: { PATH: ['/archon/gh-shim', '/usr/bin'].join(delimiter) },
-      })
-    );
-
-    const bashCall = mockCreateBashTool.mock.calls.find(call => call[1] !== undefined);
-    const bashOptions = bashCall![1] as { spawnHook: (c: unknown) => unknown };
-    const merged = bashOptions.spawnHook({
-      command: 'echo',
-      cwd: '/tmp',
-      env: { PATH: ['/pi/agent/bin', '/usr/bin'].join(delimiter) },
-    }) as { env: Record<string, string> };
-    expect(merged.env.PATH).toBe(['/archon/gh-shim', '/usr/bin', '/pi/agent/bin'].join(delimiter));
+  type PathCase = {
+    name: string;
+    caller: string;
+    pi: Record<string, string>;
+    merged: Record<string, string>;
+  };
+  test.each<PathCase>([
+    {
+      name: 'goes first and keeps Pi bin dir entries after it',
+      caller: ['/archon/gh-shim', '/usr/bin'].join(delimiter),
+      pi: { PATH: ['/pi/agent/bin', '/usr/bin'].join(delimiter) },
+      merged: { PATH: ['/archon/gh-shim', '/usr/bin', '/pi/agent/bin'].join(delimiter) },
+    },
+    {
+      name: 'keeps the empty entries of the Pi baseline',
+      caller: '/archon/gh-shim',
+      pi: { PATH: ['/bin', '', '/usr/bin'].join(delimiter) },
+      merged: { PATH: ['/archon/gh-shim', '/bin', '', '/usr/bin'].join(delimiter) },
+    },
+    {
+      name: 'merges into a Pi env that spells the key Path',
+      caller: '/archon/gh-shim',
+      pi: { Path: '/pi/agent/bin' },
+      merged: { Path: ['/archon/gh-shim', '/pi/agent/bin'].join(delimiter) },
+    },
+  ])('a caller PATH $name', async ({ caller, pi, merged }) => {
+    const hook = await bashSpawnHook({ PATH: caller });
+    expect(hook({ command: 'echo', cwd: '/tmp', env: pi }).env).toEqual(merged);
   });
 
   test('empty requestOptions.env does NOT construct a spawnHook', async () => {
@@ -263,4 +280,31 @@ describe('PiProvider tools', () => {
       | undefined;
     expect(typeof powershellOptions?.spawnHook).toBe('function');
   });
+
+  test.each(['read', 'structured_output'])(
+    'a declared tool named %s is refused before a session starts',
+    async name => {
+      process.env.GEMINI_API_KEY = 'sk-test';
+      resetScript(scriptedAgentEnd());
+      mockCreateAgentSession.mockClear();
+
+      const { failure } = await consume(
+        new PiProvider().sendQuery('hi', '/tmp', undefined, {
+          model: 'google/gemini-2.5-pro',
+          outputFormat: { type: 'json_schema', schema: { type: 'object' } },
+          nativeTools: [
+            {
+              name,
+              description: 'A declared tool',
+              inputSchema: { jsonSchema: { type: 'object' } },
+              handler: async () => 'ran',
+            },
+          ],
+        })
+      );
+
+      expect(failure?.class).toBe('misconfigured');
+      expect(mockCreateAgentSession).not.toHaveBeenCalled();
+    }
+  );
 });

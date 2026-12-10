@@ -7,6 +7,7 @@ import { removeTempTree } from '@archon/paths/test-utils';
 import { providerRegistry } from '@archon/providers';
 import { registerBuiltinProviders } from '@archon/providers/in-process';
 import { InProcessWorkflowEngine } from '@archon/workflows/in-process-engine';
+import { withCapturedSource } from '@archon/workflows/run-source';
 import { discoverWorkflowsWithConfig } from '@archon/workflows/workflow-discovery';
 import { loadConfig } from '../../config/config-loader';
 import { setPlatformPolicies } from '../../platforms/registry';
@@ -15,10 +16,7 @@ import { createWorkflowDeps } from '../../workflows/store-adapter';
 import { createSqlWorkflowOperations } from '../../workflows/sql-host';
 import type { IPlatformAdapter } from '../../types';
 import { dispatchBackgroundWorkflow } from './background';
-
-import { stubVerificationImageRelease } from '../../test/stub-verification-image-release';
-
-stubVerificationImageRelease();
+import { captureFreshSource } from './source';
 
 const WORKFLOW = `name: bg-pause
 description: pauses twice in a background run
@@ -102,17 +100,25 @@ test('a background dispatch pauses at a gate and an attention wait and continues
   if (!workflow) throw new Error('fixture workflow did not load');
   const platform = webPlatform();
 
-  await dispatchBackgroundWorkflow(
-    {
+  await withCapturedSource(async owner => {
+    const captured = await captureFreshSource(owner, project, workflow, {
       platform,
       conversationId: parent,
-      cwd: project,
-      originalMessage: 'go',
-      conversationDbId: parent,
-      availableWorkflows: [workflow],
-    },
-    workflow
-  );
+    });
+    if (!captured) throw new Error('fixture workflow was not captured');
+    await dispatchBackgroundWorkflow(
+      {
+        platform,
+        conversationId: parent,
+        cwd: project,
+        originalMessage: 'go',
+        conversationDbId: parent,
+        availableWorkflows: [captured.workflow],
+      },
+      captured,
+      owner
+    );
+  });
 
   const { rows } = await getDatabase().query<{ id: string }>(
     "SELECT id FROM remote_agent_workflow_runs WHERE workflow_name = 'bg-pause'"
@@ -132,7 +138,6 @@ test('a background dispatch pauses at a gate and an attention wait and continues
       cwd: project,
       userMessage: 'go',
     });
-    if (!admission.accepted) throw new Error('resume was not accepted');
     await admission.settled;
   };
 

@@ -1,6 +1,6 @@
 ---
 title: AI Assistants
-description: Install, authenticate and configure Claude Code, Codex, Pi, OpenCode and GitHub Copilot for Archon.
+description: Install, authenticate and configure Claude Code, Codex and Pi for Archon.
 category: getting-started
 area: clients
 audience: [user]
@@ -23,23 +23,23 @@ archon provider add claude codex pi   # any subset
 
 `archon setup` asks which to add and then sets up their authentication. An added provider must match the CLI version, so add it again after you upgrade Archon. Adding a provider connects Archon to the agent; it does not install the agent's own CLI. Your native configuration and login (`~/.claude`, `~/.codex`, Pi's `auth.json`) keep working. Source checkouts and Docker images run Claude, Codex and Pi from source with no add step. See [Installation → Providers](/getting-started/installation/#providers).
 
-## Deprecated providers
+## Removed providers
 
-OpenCode and GitHub Copilot are deprecated: no Archon maintainer owns them. Both stay bundled and keep working, and no removal is scheduled, but fixes are not guaranteed. For a version you control, build and own it as a provider plugin: see [Publish a plugin](/guides/publishing-plugins/#provider-plugins) and [Adding a Community Provider](/contributing/adding-a-community-provider/).
+The bundled OpenCode and GitHub Copilot providers were removed. A config, workflow or tier that names `opencode` or `copilot` fails with an error that says so. To keep using one, install a community provider plugin that registers that id (`archon plugin add owner/repo`), or build one: see [Adding a Community Provider](/contributing/adding-a-community-provider/).
 
-In chat, Claude, Codex and Pi launch and manage runs through native `invoke_workflow`, `register_project` and `manage_run` tools. Copilot and OpenCode have no native tools, so after you select a project with `/setproject <name>` they run `archon workflow run <workflow> "<message>" --detach` in its directory and return the run ID. Those runs are headless: they use CLI identity and send no progress or results back to the chat.
+## Chat tools
 
-Archon shows the deprecation notice only to someone who uses one of them, at most once per command or process. `archon doctor` reports it when one is your default assistant, `archon ai default` prints it when you select one, and the first run in a process that uses one prints it on stderr. The server writes it to its log.
+In chat, Claude, Codex and Pi launch and manage runs through native `invoke_workflow`, `register_project` and `manage_run` tools, and read and answer the attention queue through the `attention` tool. `attention` lists the runs paused for a person, in the chat's project or across every project, and answers an item. An answer is recorded at once and cannot be taken back, so say which item you mean; any number of items can be answered in one reply. It lists only the items you may answer: the runs you started, or every run for an admin or the operator.
 
 ## Structured output guarantees
 
-When a node sets `output_format`, the parsed output is validated against the schema before downstream nodes see it. A node that produces no schema-valid output fails. How hard the provider works to produce valid output depends on its tier, which `GET /api/providers` reports as `capabilities.structuredOutput`:
+When a node sets `output_format`, the parsed output is validated against the schema before downstream nodes see it. A node that produces no schema-valid output fails. A correction never uses up a loop iteration, its usage counts in the node's usage, and an answer cut off by a timeout or an abort is not asked again. How hard the provider works to produce valid output depends on its tier, which `GET /api/providers` reports as `capabilities.structuredOutput`. Whether Archon asks again after a miss is a separate fact, reported as `capabilities.structuredOutputCorrection`:
 
 | Provider | Tier | How it works | On a validation miss |
 |---|---|---|---|
-| Claude, Codex, OpenCode | enforced | The SDK constrains decoding to the schema. | The node fails. A refusal or `max_tokens` truncation can still bypass the constraint, which is why the output is validated anyway. |
-| Pi | best-effort | The schema, which must have `type: object` at its root, becomes the parameters of a `structured_output` tool the prompt asks the model to call. Pi validates each call and returns errors to the model in the same session; after 3 invalid calls the turn ends without output. A model that answers in text instead has JSON extracted from the reply, never from its thinking. The tool call cannot be forced, so the tier stays best-effort. | The executor asks again with the schema errors, up to 3 times, then fails the node. |
-| Copilot | best-effort | The schema is appended to the prompt. JSON is extracted from the reply and repaired (trailing commas, single quotes, truncated tails). | The executor asks again with the schema errors, up to 3 times, then fails the node. |
+| Claude | enforced | The SDK constrains decoding to the schema. A refusal or `max_tokens` truncation can still bypass the constraint, which is why the output is validated anyway. | The Claude SDK retries an invalid answer itself; if it gives up, the node fails. |
+| Codex | enforced | The turn's output schema constrains decoding. The output is validated anyway, for the same reason. | The executor asks the same Codex thread to correct it with the schema errors, up to 3 times, then fails the node. The correction sends only the errors, and the agent's work in the thread is kept. |
+| Pi | best-effort | The schema, which must have `type: object` at its root, becomes the parameters of a `structured_output` tool the prompt asks the model to call. Pi validates each call and returns errors to the model in the same session; after 3 invalid calls the turn ends without output. A model that answers in text instead has JSON extracted from the reply, never from its thinking. The tool call cannot be forced, so the tier stays best-effort. | The executor asks again in a fresh session with the original prompt and the schema errors, up to 3 times, then fails the node. |
 
 See [Workflow language → `output_format`](/reference/workflow-language/#output_format-for-structured-json) for field access.
 
@@ -68,6 +68,7 @@ A compiled Archon finds Claude Code in this order:
 1. `CLAUDE_BIN_PATH` in the environment.
 2. `assistants.claude.claudeBinaryPath` in `~/.archon/config.yaml` or a repository `.archon/config.yaml`.
 3. The native installer's path: `~/.local/bin/claude`, or `%USERPROFILE%\.local\bin\claude.exe` on Windows.
+4. `claude` (`claude.exe` on Windows) on `PATH`, which covers Homebrew and npm global installs.
 
 If none resolves, the first Claude query fails with install instructions. Run `which claude` (or `where claude` on Windows) to find the path. Archon accepts the native binary, an npm `cli.js` (`$(npm root -g)/@anthropic-ai/claude-code/cli.js`), or an npm platform-package directory such as `@anthropic-ai/claude-code-win32-x64`, which it expands to the `claude` executable inside. The Docker image sets `CLAUDE_BIN_PATH` when the container starts.
 
@@ -83,7 +84,7 @@ Claude Code authenticates from its environment, or from its own login when the e
 - **OAuth token.** Run `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...` in `~/.archon/.env`.
 - **API key.** Create a key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys) and set `CLAUDE_API_KEY=sk-ant-...`. Archon hands it to Claude Code as `ANTHROPIC_API_KEY` only when neither `CLAUDE_CODE_OAUTH_TOKEN` nor `ANTHROPIC_API_KEY` is set, so an OAuth token wins over `CLAUDE_API_KEY`.
 
-`CLAUDE_USE_GLOBAL_AUTH=true` tells the server's startup check that you rely on `claude /login`. Claude Code never reads it. The CLI sets it when no Claude token or key is set, and so does the server unless `TOKEN_ENCRYPTION_KEY` is set. With `store: database`, a credential a user connects in Archon takes precedence over these install-wide settings for that user's runs (see [Per-user credentials](#per-user-credentials-and-ai-settings)).
+With `store: database`, a credential a user connects in Archon takes precedence over these install-wide settings for that user's runs (see [Per-user credentials](#per-user-credentials-and-ai-settings)).
 
 ### Claude config keys
 
@@ -138,16 +139,16 @@ By default Codex uses the login in your Codex home (`~/.codex`, or `CODEX_HOME`)
   ARCHON_CODEX_ACCOUNT_ID=6a6a7ba6-...
   ```
 
-  At each start, the container's `setup-auth` step writes them to `~/.codex/auth.json`. Outside Docker nothing reads them at run time: the server's startup check passes, but every Codex run fails with `auth`. Use a host login or `CODEX_API_KEY` there instead. The `ARCHON_` prefix keeps the values from overriding a Codex login, because Codex reads `CODEX_ACCESS_TOKEN` itself. If your `.env` still has the old `CODEX_*` names, run `archon setup` to rename them or rename all four yourself. Until the next release Archon still reads the old names, with a deprecation warning, but only when `CODEX_ID_TOKEN` is set and no `ARCHON_CODEX_*` variable is.
+  At each start, the container's `setup-auth` step writes them to `~/.codex/auth.json`. They are not a credential Codex reads, so the server logs `agent_credential_not_checked` for Codex at startup and starts anyway; the Codex login written from them is what Codex uses. Outside Docker nothing turns them into a login, so a host needs its own `codex login` or `CODEX_API_KEY`. The `ARCHON_` prefix keeps the values from overriding a Codex login, because Codex reads `CODEX_ACCESS_TOKEN` itself. Archon reads only the `ARCHON_CODEX_*` names: if your `.env` still has the old unprefixed `CODEX_ID_TOKEN`, `CODEX_ACCESS_TOKEN`, `CODEX_REFRESH_TOKEN` and `CODEX_ACCOUNT_ID` setup lines, rename them to the `ARCHON_CODEX_*` names.
 - **Connected credential.** With `store: database`, an `openai` credential connected in Archon (`archon ai key set openai` or `archon ai login openai`) takes precedence over the native login, in workflows and in chat. An API key reaches Codex as `CODEX_API_KEY`; a ChatGPT subscription logs the Codex process in, in memory. A subscription token that expires during a run fails the turn with `auth`, and resuming the run picks up the refreshed token.
 
-Native credential checks request a sign-in refresh through app-server. If Codex reports no account, Archon rechecks once in a fresh process under the same deadline: another process may have saved a working login while the first retained a rejected refresh token. The fresh process must still pass the refresh check; missing or rejected logins continue to block the run. See [credential preflight troubleshooting](/reference/troubleshooting/#codex-credential-preflight-fails-while-other-codex-work-succeeds).
+Native credential checks read the account through app-server with `refreshToken: false`. A normal read proves native account resolvability, not a server-side refresh; a revoked login may surface as typed `auth` on the turn. A no-account result that requires OpenAI authentication then asks Codex whether it stores a login (`getAuthStatus`, without the token). With no stored login the check is `not_connected` after that one read, with no refresh: log in through Codex or connect a credential. With a stored login it tries a forced refresh (`refreshToken: true`). If that still yields no account, one fresh-process plain read (`refreshToken: false`) may recover a login another process just saved. All stages share the same deadline; three no-account results for a stored login are `unusable` and block the run until you run `codex login` again. A provider that needs no OpenAI login stops at the first plain read with `not_checked` only when that read returns no account; a resolved native account is `usable`. Errors and malformed responses remain inconclusive, not proof of a bad login. See [credential preflight troubleshooting](/reference/troubleshooting/#codex-credential-preflight-fails-while-other-codex-work-succeeds).
 
 ### How Archon runs Codex
 
 Each Codex turn runs on its own `codex app-server` process. Your Codex config, hooks and `AGENTS.md` guidance load as they do for `codex` itself. In direct chat your plugins and MCP servers load too. A workflow node loads only the MCP servers its `mcp:` file declares and the plugins its `plugins:` list names, with ChatGPT apps off (see [Plugins](/reference/workflow-language/#plugins)). Failed turns carry a typed failure class from Codex's own error code; the classes are listed under [Error classification](/reference/workflow-language/#error-classification).
 
-Codex chats get Archon's `invoke_workflow` and `register_project` tools, plus `manage_run` in project-scoped chats, through Codex's experimental dynamic-tool API. The tool catalog is fixed when a thread starts. If a chat predates Archon's record of that catalog, or the tools have changed since, Archon asks you to start a new chat before it runs a model turn.
+Codex chats get Archon's `invoke_workflow`, `register_project` and `attention` tools, plus `manage_run` in project-scoped chats, through Codex's experimental dynamic-tool API. The tool catalog is fixed when a thread starts. If a chat predates Archon's record of that catalog, or the tools have changed since, Archon asks you to start a new chat before it runs a model turn.
 
 In workflow nodes Archon turns Codex's automatic skill catalog off, so a prompt invokes an installed skill from `.agents/skills/` explicitly with `$skill-name`. Direct chat keeps native discovery. See [Per-Node Skills](/guides/skills/#codex-compatibility).
 
@@ -156,7 +157,7 @@ In workflow nodes Archon turns Codex's automatic skill catalog off, so a prompt 
 ```yaml
 assistants:
   codex:
-    model: gpt-5.6-sol
+    model: gpt-6.1-sol
     modelReasoningEffort: medium  # minimal, low, medium, high, xhigh, max, ultra or persistent
     webSearchMode: live           # disabled, cached or live
     additionalDirectories:
@@ -180,7 +181,7 @@ Pi (`@earendil-works/pi-coding-agent`) is a coding-agent harness the Archon core
 
 Add Pi with `archon provider add pi`. The provider embeds the Pi SDK, so you need the Pi CLI only to log in with `pi /login` or to refresh the model catalog. Source installs include the provider already. Install the CLI with `npm install -g @earendil-works/pi-coding-agent`.
 
-`archon setup` can configure Pi: pick **Pi**, choose a backend and paste its key. Setup writes the key to `~/.archon/.env` and the model to `~/.archon/config.yaml`.
+`archon setup` can configure Pi: pick **Pi**, choose a backend, then either use the login Pi already has from `pi /login` or paste a key. If `~/.archon/config.yaml` already sets a different Pi model, setup asks whether to keep it before the login-or-key question, and that question then names the backend of the model you keep. If `~/.archon/config.yaml` does not load, for example because another block in it is invalid, setup stops before it asks about the backend. It prints the error, which names the file and the setting, and changes neither `config.yaml` nor the `.env` file; provider plugins it already installed in that run stay installed. Fix the file and run setup again. Setup saves the model to `~/.archon/config.yaml` the way `archon ai default` does, keeping your comments and other settings; when Pi is the default assistant, setup writes the same file as `archon ai default pi <model>`. When the file cannot take the change in place without altering another setting, setup warns and leaves the file unchanged. Cancelling the model question stops setup before it writes anything. A pasted key goes in the `.env` file `--scope` selects (`~/.archon/.env` by default), and setup asks before replacing a different value already saved for that key. Because Archon uses a backend key from the environment over Pi's login, picking the login while such a key is still set makes setup say where it is: it offers to remove the key from the `.env` file it writes, and asks before going on when the key is in your shell, the other scope's `.env`, or `config.yaml`. Setup can't see codebase env vars set in the Web UI or per-user keys, and those win over Pi's login too.
 
 ### Authenticate Pi
 
@@ -224,10 +225,10 @@ assistants:
       plan: { interactive: true, extensionFlags: { plan: true } }
     env:                                # set in process.env for extensions; shell env wins
       PLANNOTATOR_REMOTE: "1"
-    maxConcurrent: 2                    # cap on concurrent Pi prompts in this process
+    maxConcurrent: 2                    # install-wide cap on concurrent Pi attempts; read from ~/.archon/config.yaml
 ```
 
-`env` and `maxConcurrent` apply to the whole process, so a per-run `--config` layer refuses them. Use codebase env vars, not `assistants.pi.env`, for secrets that vary per project.
+`env` applies to the whole process, and `maxConcurrent` is an install-wide cap enforced by [provider admission](/reference/configuration/#provider-concurrency-caps); repository `.archon/config.yaml` and per-run `--config` layers refuse both. Set them in `~/.archon/config.yaml`. Use codebase env vars, not `assistants.pi.env`, for secrets that vary per project.
 
 Model references can nest slashes, as in `openrouter/qwen/qwen3-coder`. Archon reads Pi's model catalog from `~/.pi/agent/models-store.json`, or `$PI_CODING_AGENT_DIR/models-store.json` when that variable is set. If a model is newer than your catalog, run `pi update --models` and retry. Archon never refreshes the catalog itself and never substitutes another model when a lookup fails.
 
@@ -239,9 +240,19 @@ Every session starts from `~/.pi/agent/settings.json`, with `<repo>/.pi/settings
 
 Pi keeps its native context-file discovery: `~/.pi/agent/AGENTS.md`, plus `AGENTS.md` or `CLAUDE.md` in the project and its parent directories. `AGENTS.override.md` replaces the ordinary file in the same directory.
 
+### Retries
+
+Pi retries a failed model request inside its own agent loop, under the `retry` block of Pi's own settings; Archon adds no switch of its own. Each attempt shows in the run log as a `pi.auto_retry` warning. A turn that still fails reaches the node with the class justified by the HTTP status at the start of its error text, or as `unknown` when the text starts some other way, and that class decides whether the node's own `retry:` tries again. [Pi retries inside its own runtime](/reference/workflow-language/#pi-retries-inside-its-own-runtime) says which failures Pi retries and how its attempts multiply with the node's, and [the usage-limit wait](/reference/configuration/#workflow-attention-and-continuation-settings) says when a rate-limited run pauses instead of failing.
+
+A local model server that reloads its weights after a restart can outlast Pi's default retry budget; raise `retry.maxRetries` or `retry.baseDelayMs` in Pi's settings for it.
+
 ### Extensions
 
 Pi extensions are packages installed with `pi install npm:<package>`, or your own local files, that hook into the agent's lifecycle. They can add tools, intercept tool calls or block for human review. Archon loads them by default.
+
+`allowed_tools: []` does not restrict user Pi extension tools, and `denied_tools` cannot block them. These fields filter only Pi's `read`, `bash`, `edit`, `write`, `grep`, `find`, and `ls` coding tools, before Archon adds separately supplied tools. Native tools such as `manage_run` when supplied, and `structured_output` when requested, also remain outside the filter. See [workflow tool restrictions](/reference/workflow-language/#allowed_tools-and-denied_tools-for-tool-restrictions) for selection and precedence.
+
+Extensions remain user-owned. To disable an unwanted extension, remove or exclude it through Pi's [settings resources](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#resources) or [package management](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md#install-and-manage-packages), normally in `~/.pi/agent/settings.json` or the project's `.pi/settings.json`. For auto-discovered local files, move or remove them from Pi's [extension locations](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md#extension-locations). Resource lists combine across user and project settings: `extensions: []` is not a universal off switch, and `defaultTools: []` does not control extension discovery.
 
 :::warning[Repo-controlled `.pi/` directories]
 Extension discovery includes `<cwd>/.pi/extensions/*.ts` and `<cwd>/.pi/settings.json` in the run's working directory. When you run a workflow against a repository you did not write, anything in its `.pi/` runs with the Archon server's OS permissions. Audit that directory first, or set `enableExtensions: false` globally or on the node.
@@ -286,58 +297,6 @@ An exception that escapes a detached extension callback, such as a timer or a wa
 
 See the [Pi documentation](https://pi.dev) for extensions, the model registry and settings.
 
-## OpenCode
-
-:::caution[Deprecated]
-No Archon maintainer owns OpenCode. It keeps working. See [Deprecated providers](#deprecated-providers).
-:::
-
-Archon runs OpenCode through `@opencode-ai/sdk` as an embedded server that it starts, protects with a random password and stops after its last request. Connecting to an external OpenCode server is not supported.
-
-`@archon/providers` brings the SDK, but not the `opencode` executable. Install the [OpenCode CLI](https://opencode.ai/docs/#install) on the Archon process's `PATH`. In Docker, install it on `appuser`'s `PATH` in a derived image (see [Customizing the image](/deployment/docker/#customizing-the-image)). `archon doctor` checks both without starting the server.
-
-OpenCode handles its own authentication; Archon passes no keys. Run `opencode` and use `/connect`, or store credentials in `~/.config/opencode/opencode.json` with `{env:VAR}` or `{file:PATH}` substitution. Connected credentials persist in `~/.local/share/opencode/auth.json`.
-
-All nodes share one embedded server, so codebase env vars do not reach OpenCode, and Archon warns when a node would have received any.
-
-```yaml
-assistants:
-  opencode:
-    model: anthropic/claude-3-5-sonnet   # required format: <provider>/<model>; list them with `opencode models`
-```
-
-## GitHub Copilot
-
-:::caution[Deprecated]
-No Archon maintainer owns GitHub Copilot. It keeps working. See [Deprecated providers](#deprecated-providers).
-:::
-
-Archon drives the Copilot CLI through `@github/copilot-sdk`. You need an active Copilot subscription.
-
-A source install gets the CLI with `bun install`. For a compiled Archon, install it with `npm install -g @github/copilot`. Archon finds it through `COPILOT_BIN_PATH`, then `assistants.copilot.copilotCliPath`, then `~/.archon/vendor/copilot/copilot` (`copilot.exe` on Windows), then common install locations.
-
-Copilot picks its credential in this order:
-
-1. `COPILOT_GITHUB_TOKEN` in the environment.
-2. With `useLoggedInUser: false`, a generic `GH_TOKEN` or `GITHUB_TOKEN`.
-3. The login from `copilot login`, the default.
-
-Archon ignores `GH_TOKEN` and `GITHUB_TOKEN` unless you opt in, because a classic GitHub token has no Copilot entitlement and fails with a misleading SDK error.
-
-```yaml
-assistants:
-  copilot:
-    model: gpt-5-mini              # for example gpt-5, gpt-5-mini, claude-sonnet-4.5; unset passes auto
-    modelReasoningEffort: medium   # any Archon effort, clamped to the SDK's low..max
-    copilotCliPath: /absolute/path/to/copilot
-    configDir: /absolute/path/to/copilot-config   # default: the SDK's own, usually ~/.copilot
-    enableConfigDiscovery: false   # default false; true loads the repo's .copilot/ MCP servers and skills
-    useLoggedInUser: true          # default true; false allows GH_TOKEN or GITHUB_TOKEN
-    logLevel: error                # none, error, warning, info, debug or all
-```
-
-Copilot has no session-fork API. When Archon asks for a fork on retry, it starts a fresh session and posts a warning.
-
 ## Per-user credentials and AI Settings
 
 Everything above configures install-wide credentials that every run shares. On a shared Archon server, each user can instead connect their own API key or subscription, so their runs and chats use their account. A solo install does not need this.
@@ -350,7 +309,7 @@ Credentials are stored per vendor (`anthropic`, `openai`, `github-copilot`, `ope
 
 An `anthropic` subscription runs only on Claude Code. Because one credential is stored per vendor, connecting an Anthropic API key replaces the subscription. To give Pi an Anthropic key while Claude Code uses the subscription, set `ANTHROPIC_API_KEY` in the install or codebase env.
 
-In the console, open **Settings**. The **Agents** section has one card per agent with its credentials and a ready or needs-credential state. The Pi card lists its backends behind **Add backend…** and shows Bedrock and Vertex as status-only rows. OpenCode's backends are install-wide, not per user.
+In the console, open **Settings**. The **Agents** section has one card per agent with its credentials and a ready or not-checked state. Not checked means Archon sees no credential for the agent, but it may be signed in through its own login (`claude /login`, `codex login`); **Check** runs that login check and shows the result. The Pi card lists its backends behind **Add backend…** and shows Bedrock and Vertex as status-only rows.
 
 From the CLI ([`archon ai`](/reference/cli/#ai)):
 
@@ -367,7 +326,7 @@ A run checks the credentials its AI nodes need before it creates isolation, and 
 - With `store: database`, a connected credential that cannot be read or is rejected blocks the run. Archon never falls back to another account.
 - With `store: files`, or with no connected credential, runs use the provider's native or environment account, and a missing login blocks launch. A host run checks that login before isolation; a container run checks it inside the container.
 - Claude checks account information in the target directory with each node's setting sources, without a model request. An `apiKeyHelper` must exit successfully with a non-empty credential, unless an environment credential authenticates instead.
-- Providers that cannot check without a model session, including Copilot, OpenCode and Claude cloud backends, report "not checked" and may proceed.
+- Providers that cannot check without a model session, such as Claude cloud backends, report "not checked" and may proceed.
 - A check that cannot decide (the vendor or the provider's runtime gave no answer, or the 60 s check timed out) does not block the run. The run starts and records a `credential_check_inconclusive` event with the evidence, shown in the Web UI. A bad credential then fails the first AI node as `auth`, without retry. A connected credential is refreshed again when execution starts, and blocks the run then if it still cannot be used.
 
 A key that resolves is only usable; only a model request proves the vendor accepts it.
@@ -376,7 +335,7 @@ A key that resolves is only usable; only a model request proves the vendor accep
 
 The `small`, `medium` and `large` tiers map to a provider and model. Only `claude` and `codex` have built-in tier defaults; every other provider must configure each tier it uses. Set tiers and `@alias` references in the console's **Model Tiers** and **Model Aliases** sections, with `archon ai tier set` and `archon ai alias set`, or in the `tiers:` and `aliases:` blocks described in [Configuration](/reference/configuration/). These need no encryption key.
 
-When you are signed in to the web UI, those sections and **Defaults** have a **This install / Just me** toggle. Just-me settings are stored in Archon's database and win over the install config for runs and chats you start. The CLI equivalent is `--scope user`:
+When you are signed in to the web UI, those sections and **Defaults** have a **This install / Just me** toggle. Just-me settings are stored in Archon's database and apply only to runs and chats you start. Your tiers and aliases win over the install config. Your default covers chat and, when it is `claude` or `codex`, the tiers nobody has set, unless the run's `--config` sets an assistant; other providers have no built-in tiers. It never supplies a workflow node's provider directly: when the node, its workflow and the run's `--config` give none, the node uses the install or repo default. The CLI equivalent is `--scope user`:
 
 ```bash
 archon ai tier set large claude opus --scope user
@@ -384,6 +343,8 @@ archon ai default pi openrouter/minimax/minimax-m2 --scope user   # pin your cha
 ```
 
 Chat picks its provider from your personal default, then the conversation's recorded assistant, then the install default. Its model is your personal pin when the pin's provider matches, then the configured `large` tier (yours, then repo, then global), then `assistants.<provider>.model` when no `large` tier is configured, then the built-in default. If chat asks for `large` and only another tier is configured, Archon uses the nearest one and says which. Workflow nodes ignore the chat pin; `model: large` always means the tier.
+
+When your just-me settings cannot be read, or a stored one is not valid, Archon refuses the run, dry run, validation or chat message that needs them and names the command that fixes them. It does not continue on the install config. See [`ai`](/reference/cli/#ai).
 
 For a single run, `archon workflow run --model <name>=<spec>` or the console's **Start a new run** card rebinds named tiers or aliases without touching shared config. See [`workflow run`](/reference/cli/#workflow-run-name-message).
 

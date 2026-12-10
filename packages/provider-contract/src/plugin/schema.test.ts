@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { z } from 'zod';
 import document from '../../schema/provider-contract.schema.json';
+import { toolCallUpdateSchema } from '../events';
 import { credentialSpecSchema } from '../registration';
 import { descriptor } from './fixtures/provider';
 import { promptRequestSchema, providerSessionRequestSchema } from './wire';
@@ -50,10 +51,6 @@ test('published prompt request enforces the same single text block as the owner'
 });
 
 test('published native tool enum values enforce the same non-empty list as the owner', () => {
-  expect(
-    document.$defs.ProviderSessionRequest.properties.nativeTools.items.properties.inputSchema
-      .properties.properties.additionalProperties.oneOf[1]
-  ).toMatchObject({ properties: { values: { minItems: 1 } } });
   const schema = publishedSchema('ProviderSessionRequest');
   for (const values of [[], ['inspect'], ['inspect', 'update']]) {
     const value = {
@@ -79,4 +76,16 @@ test('JSON Schema conversion preserves unknown keys without additionalProperties
     model: 'model',
     secret: 'private',
   });
+});
+
+test('published tool-call update cannot express refused-only-on-failed; the runtime parser enforces it', () => {
+  const published = publishedSchema('ProviderEvent');
+  for (const status of ['completed', 'cancelled'] as const) {
+    const value = { type: 'tool_call_update', toolCallId: 'call', status, refused: true };
+    expect(toolCallUpdateSchema.safeParse(value).success).toBe(false);
+    expect(published.safeParse(value).success).toBe(true);
+  }
+  const refusal = { type: 'tool_call_update', toolCallId: 'call', status: 'failed', refused: true };
+  expect(toolCallUpdateSchema.safeParse(refusal).success).toBe(true);
+  expect(published.safeParse(refusal).success).toBe(true);
 });

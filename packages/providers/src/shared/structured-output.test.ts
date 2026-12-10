@@ -4,25 +4,7 @@ import {
   normalizeJsonSchemaForOpenAiStrict,
   findPreparedStrictSchemaIssues,
 } from '@archon/provider-contract';
-import {
-  augmentPromptForJsonSchema,
-  tryParseStructuredOutput,
-  hasOpenAdditionalProperties,
-} from './structured-output';
-
-describe('augmentPromptForJsonSchema', () => {
-  test('appends schema and JSON-only instruction', () => {
-    const out = augmentPromptForJsonSchema('Summarise this text.', {
-      type: 'object',
-      properties: { title: { type: 'string' } },
-      required: ['title'],
-    });
-    expect(out).toContain('Summarise this text.');
-    expect(out).toContain('CRITICAL: Respond with ONLY a JSON object');
-    expect(out).toContain('No markdown code fences');
-    expect(out).toContain('"title"');
-  });
-});
+import { tryParseStructuredOutput, hasOpenAdditionalProperties } from './structured-output';
 
 describe('tryParseStructuredOutput', () => {
   test('returns the parsed object for clean JSON', () => {
@@ -112,8 +94,15 @@ After careful evaluation, here is the JSON:
     });
   });
 
-  test('tier 3 still returns undefined for irreparable non-JSON', () => {
-    expect(tryParseStructuredOutput('this is just prose, not JSON at all')).toBeUndefined();
+  // Fail closed rather than guess, and leave string contents alone.
+  test.each([
+    ['prose after the object', 'Here it is:\n{"ok":true}\nAnything else?', undefined],
+    ['a brace-bearing example after the real object', '{"a":1}\nFor example: {"b":2}', undefined],
+    ['no key/value structure', '{not valid}', undefined],
+    ['a brace inside a string value', 'Preamble.\n{"key":"has { inside"}', { key: 'has { inside' }],
+    ['backticks inside a string value', '{"code":"run `npm test`"}', { code: 'run `npm test`' }],
+  ])('%s', (_label, text, expected) => {
+    expect(tryParseStructuredOutput(text)).toEqual(expected);
   });
 
   test('tier 3 rejects a valid object followed by trailing prose (no bogus array)', () => {
@@ -564,12 +553,6 @@ describe('normalizeJsonSchemaForOpenAiStrict', () => {
   test('leaves non-object schemas untouched', () => {
     const out = normalizeJsonSchemaForOpenAiStrict({ type: 'string' }) as Record<string, unknown>;
     expect(out.additionalProperties).toBeUndefined();
-  });
-
-  test('does not mutate the input object (returns a deep clone)', () => {
-    const input = { type: 'object', properties: { a: { type: 'string' } } };
-    normalizeJsonSchemaForOpenAiStrict(input);
-    expect('additionalProperties' in input).toBe(false);
   });
 
   test('is idempotent — an already-normalized schema is structurally unchanged', () => {

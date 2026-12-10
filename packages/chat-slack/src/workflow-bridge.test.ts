@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
+import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from 'bun:test';
 import type { BlockButtonAction, ButtonAction } from '@slack/bolt';
 import type { ChatContext, ChatRunActionResponse, RunActionResult } from '@archon/chat-contract';
 import { SlackAdapter } from './adapter';
@@ -67,6 +67,21 @@ async function click(action_id: string, value?: string): Promise<void> {
 function rendered(): string {
   return JSON.stringify(slack.updates);
 }
+/**
+ * Delivers node events under fake timers, then fires the 500 ms status-edit debounce they
+ * scheduled at once. Real timers return before the edit runs.
+ */
+async function nodeEvents(...events: Parameters<SlackPlugin['onRunEvent']>[0][]): Promise<number> {
+  jest.useFakeTimers();
+  try {
+    for (const event of events) await plugin.onRunEvent(event);
+    const editsBeforeDebounce = slack.updates.length;
+    jest.advanceTimersByTime(500);
+    return editsBeforeDebounce;
+  } finally {
+    jest.useRealTimers();
+  }
+}
 
 test('started runs react to their trigger and post a threaded status with cancel', async () => {
   await started();
@@ -90,25 +105,26 @@ test('host-owned conversations render after restart without an in-memory trigger
 });
 test('node bursts debounce status edits and preserve node arrival order', async () => {
   await started();
-  for (const state of ['running', 'completed'] as const)
-    await plugin.onRunEvent({
-      type: 'node_state',
+  const editsBeforeDebounce = await nodeEvents(
+    ...(['running', 'completed'] as const).map(state => ({
+      type: 'node_state' as const,
       runId: 'run',
       nodeId: 'plan',
       nodeName: 'plan',
       state,
       durationMs: 4000,
-    });
-  await plugin.onRunEvent({
-    type: 'node_state',
-    runId: 'run',
-    nodeId: 'apply',
-    nodeName: 'apply',
-    state: 'failed',
-    error: 'boom',
-  });
-  expect(slack.updates).toHaveLength(0);
-  await new Promise(resolve => setTimeout(resolve, 550));
+    })),
+    {
+      type: 'node_state',
+      runId: 'run',
+      nodeId: 'apply',
+      nodeName: 'apply',
+      state: 'failed',
+      error: 'boom',
+    }
+  );
+  expect(editsBeforeDebounce).toBe(0);
+  await new Promise(resolve => setTimeout(resolve, 0));
   expect(slack.updates).toHaveLength(1);
   expect(rendered()).toContain('4s');
   expect(rendered()).toContain('boom');
@@ -133,6 +149,41 @@ test('approval renders host-supplied decisions and exact gate identity', async (
   expect(rendered()).toContain('workflow resumed');
   expect(rendered()).toContain('Ship?');
 });
+test('a long prompt is cut so the settled card keeps the refusal reason within Slack limits', async () => {
+  await started();
+  const prompt = 'x'.repeat(2830);
+  await plugin.onRunEvent({
+    type: 'approval_pending',
+    runId: 'run',
+    nodeId: 'review',
+    pauseId: 'pause',
+    message: prompt,
+    decisions: [{ id: 'ship', label: 'Ship it' }],
+  });
+  const reason =
+    "Item 'issue-6824' is held by run 3f2b1c9e-7a4d-4c1e-9b2a-5d6e7f8a9b0c of workflow 'archon-fix-github-issue'.";
+  runAction.mockResolvedValueOnce({
+    status: 'done',
+    result: {
+      kind: 'approved',
+      type: 'approval_gate',
+      resumed: false,
+      refusal: { kind: 'item_held', message: reason },
+    },
+  });
+  await click(
+    'respond:0',
+    JSON.stringify({ runId: 'run', nodeId: 'review', pauseId: 'pause', decision: 'ship' })
+  );
+  const settled = slack.updates.at(-1);
+  expect(JSON.stringify(settled)).toContain(reason);
+  const sections = (settled && 'blocks' in settled ? (settled.blocks ?? []) : []).flatMap(block =>
+    block.type === 'section' && 'text' in block && block.text ? [block.text.text] : []
+  );
+  expect(sections.length).toBeGreaterThan(0);
+  for (const text of sections) expect(text.length).toBeLessThanOrEqual(3000);
+});
+
 test('legacy action IDs with colon-containing node IDs remain usable', async () => {
   await started();
   await click('approve:run:parent:review');
@@ -283,26 +334,44 @@ test('action RPC failure gives a generic note', async () => {
   expect(JSON.stringify(slack.posts)).toContain('Could not cancel');
   expect(JSON.stringify(slack.posts)).not.toContain('private details');
 });
-test('paused approvals retain their authored outcome during a pending node edit', async () => {
+test('a named outcome is shown without an outcome reaction', async () => {
   await started();
   await plugin.onRunEvent({
-    type: 'node_state',
+    type: 'terminal',
     runId: 'run',
-    nodeId: 'review',
-    nodeName: 'review',
-    state: 'running',
+    status: 'completed',
+    completedOutcome: 'built',
   });
-  await plugin.onRunEvent({
-    type: 'approval_pending',
-    runId: 'run',
-    nodeId: 'review',
-    message: 'Choose',
-    decisions: [{ id: 'ship' }],
-    authoredOutcome: 'succeeded',
-  });
-  await new Promise(resolve => setTimeout(resolve, 550));
-  expect(JSON.stringify(slack.updates.at(-1))).toContain('Workflow paused');
-  expect(JSON.stringify(slack.updates.at(-1))).toContain('succeeded');
+  expect(rendered()).toContain('built');
+  expect(slack.added.map(reaction => reaction.name)).toEqual([
+    'arrows_counterclockwise',
+    'white_check_mark',
+  ]);
+});
+
+test.each([
+  [
+    'a named outcome unavailable is shown as its value',
+    { completedOutcome: 'unavailable' },
+    '`unavailable`',
+  ],
+  [
+    'a legacy unavailable outcome is a read failure',
+    { authoredOutcome: 'unavailable' },
+    'failed to read persisted run',
+  ],
+] as const)('%s', async (_, fields, expected) => {
+  await started();
+  await plugin.onRunEvent({ type: 'terminal', runId: 'run', status: 'completed', ...fields });
+  expect(rendered()).toContain(expected);
+  if ('completedOutcome' in fields) expect(rendered()).not.toContain('failed to read');
+});
+
+test('a run with no declared outcome shows no outcome', async () => {
+  await started();
+  await plugin.onRunEvent({ type: 'terminal', runId: 'run', status: 'completed' });
+  expect(rendered()).not.toContain('Authored outcome');
+  expect(rendered()).not.toContain('authored outcome');
 });
 
 test('prior-success replay preserves completed duration and suspended nodes stay running', async () => {
@@ -340,8 +409,18 @@ test('gate notes retain resume and rejection distinctions', () => {
     { kind: 'approved', type: 'interactive_loop', resumed: true },
     { kind: 'approved', type: 'approval_gate', resumed: false },
     { kind: 'approved', type: 'approval_gate', resumed: false, waitingForCapacity: true },
-    { kind: 'answered', resumed: false, waitingForCapacity: true },
+    {
+      kind: 'answered',
+      resumed: false,
+      waitingForCapacity: true,
+      refusal: { kind: 'resource_busy', message: 'busy' },
+    },
     { kind: 'resumed', resumed: false },
+    {
+      kind: 'resumed',
+      resumed: false,
+      refusal: { kind: 'item_held', message: "Item 'issue-7' is held by run holder." },
+    },
     {
       kind: 'rejected',
       cancelled: false,
@@ -392,6 +471,7 @@ test('gate notes retain resume and rejection distinctions', () => {
     expect.stringContaining('waiting for capacity'),
     expect.stringContaining('waiting for capacity'),
     expect.stringContaining('resume was not accepted'),
+    "not resumed: Item 'issue-7' is held by run holder.",
     expect.stringContaining('waiting for capacity'),
     'cancelled — max reject attempts reached',
     'cancelled — warning: Container reclaim failed.',
@@ -433,7 +513,7 @@ for (const status of ['completed', 'failed', 'cancelled', 'paused'] as const) {
       await barrier;
       return original(args);
     });
-    await plugin.onRunEvent({
+    await nodeEvents({
       type: 'node_state',
       runId: 'run',
       nodeId: 'work',
@@ -483,7 +563,7 @@ test('stop drains a timer-triggered Slack edit before stopping the client', asyn
     await barrier;
     return original(args);
   });
-  await plugin.onRunEvent({
+  await nodeEvents({
     type: 'node_state',
     runId: 'run',
     nodeId: 'work',
@@ -527,7 +607,7 @@ test('approval delivery recovery survives paused edits and clears after resume',
         return result;
       });
     });
-    await plugin.onRunEvent({
+    await nodeEvents({
       type: 'node_state',
       runId: 'run',
       nodeId: 'work',

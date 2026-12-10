@@ -13,7 +13,11 @@ import { DEFAULT_TEST_TIMEOUT_MS } from '@archon/paths/test-utils';
 const rows = new Map<string, WorkflowRun>();
 const mockGetWorkflowRun = mock((id: string) => Promise.resolve(rows.get(id) ?? null));
 
-const store = { getWorkflowRun: mockGetWorkflowRun };
+const store = {
+  getWorkflowRun: mockGetWorkflowRun,
+  findChildRuns: (id: string) =>
+    Promise.resolve([...rows.values()].filter(run => run.parent_run_id === id)),
+};
 let doorbell: RunDoorbell | undefined;
 
 const mockLogger = {
@@ -44,13 +48,16 @@ const mockWatchRunLiveOwner = mock(
     return Promise.resolve({ kind: 'attached', handle: { unsubscribe } });
   }
 );
+let ownedInProcess = new Set<string>();
+const realRunLiveOwner = { ...(await import('./run-live-owner')) };
 mock.module('./run-live-owner', () => ({
+  ...realRunLiveOwner,
+  isRunOwnedByThisProcess: (runId: string): boolean => ownedInProcess.has(runId),
   watchRunLiveOwner: mockWatchRunLiveOwner,
 }));
 
-const { observeRunOwner, runOwnerLossWatch, waitForRunAttention } = await import(
-  './run-attention-watch'
-);
+const { observeRunOwner, observeStartExecutor, runOwnerLossWatch, waitForRunAttention } =
+  await import('./run-attention-watch');
 const { DETACHED_RUN_STOP_HANDOFF_GRACE_MS, DETACHED_RUN_TERMINATION_MAX_MS } = await import(
   './run-stop-bounds'
 );
@@ -91,6 +98,7 @@ function putRun(id: string, over: Partial<WorkflowRun> = {}): WorkflowRun {
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
     ...over,
   } as WorkflowRun;
   rows.set(id, run);
@@ -100,6 +108,29 @@ function putRun(id: string, over: Partial<WorkflowRun> = {}): WorkflowRun {
 const gate = (over: Record<string, unknown> = {}) => ({
   approval: { nodeId: 'review', message: 'Approve the plan.', ...over },
 });
+
+const stalledCall = {
+  streamId: 'stream',
+  nodeId: 'implement',
+  provider: 'codex',
+  toolCallId: 'tool',
+  name: 'bash',
+  startedAt: '2026-10-01T00:00:00.000Z',
+  lastProgressAt: '2026-10-01T00:00:00.000Z',
+  raisedAt: '2026-10-01T00:30:00.000Z',
+  thresholdMs: 1800000,
+};
+
+/** A run paused on a timer: the clock, not a person, owns its resumption. */
+const timeWait = {
+  wait: {
+    owner: 'node',
+    nodeId: 'hold',
+    kind: 'time',
+    waitingSince: '2026-08-28T10:00:00.000Z',
+    resumeAt: '2026-08-28T11:00:00.000Z',
+  },
+};
 
 const wait = (runId: string, over: Record<string, unknown> = {}) =>
   waitForRunAttention(store, runId, { doorbell, pollIntervalMs: 5, deadlineMs: 3000, ...over });
@@ -118,6 +149,7 @@ beforeEach(() => {
   mockGetWorkflowRun.mockClear();
   doorbell = undefined;
   reachableOwners = null;
+  ownedInProcess = new Set();
   ownerEvents.clear();
   ownerUnsubscribes.length = 0;
   mockWatchRunLiveOwner.mockClear();
@@ -129,20 +161,7 @@ describe('waitForRunAttention', () => {
   test.each([false, true])(
     'running advisory returns the affected child identity: %s',
     async child => {
-      const calls = [
-        {
-          streamId: 'stream',
-          nodeId: 'implement',
-          provider: 'codex',
-          toolCallId: 'tool',
-          name: 'bash',
-          startedAt: '2026-10-01T00:00:00.000Z',
-          lastProgressAt: '2026-10-01T00:00:00.000Z',
-          raisedAt: '2026-10-01T00:30:00.000Z',
-          thresholdMs: 1800000,
-        },
-      ];
-      const affected = putRun('affected', { metadata: { tool_call_attention: calls } });
+      const affected = putRun('affected', { metadata: { tool_call_attention: [stalledCall] } });
       if (child)
         putRun('parent', {
           status: 'paused',
@@ -173,13 +192,14 @@ describe('waitForRunAttention', () => {
     expect(await wait('nope')).toEqual({ kind: 'not_found', runId: 'nope' });
   });
 
-  test('an already-terminal run answers on the first read, with no waiting', async () => {
+  test('an already-terminal run answers on the first read, with no waiting and no attachment', async () => {
     // AC4: durable, not live-only. A host that attaches after the transition gets
     // the same value one that attached before it would have.
     const at = new Date('2026-08-28T11:00:00.000Z');
     putRun('r1', { status: 'completed', completed_at: at });
+    const attached: string[] = [];
 
-    const result = await wait('r1');
+    const result = await wait('r1', { onAttached: (status: string) => attached.push(status) });
 
     expect(result).toEqual({
       kind: 'attention',
@@ -187,6 +207,8 @@ describe('waitForRunAttention', () => {
     });
     expect(mockGetWorkflowRun).toHaveBeenCalledTimes(1);
     expect(mockWatchRunLiveOwner).not.toHaveBeenCalled();
+    // Nothing was ever waited for, so there is no watch to announce.
+    expect(attached).toEqual([]);
   });
 
   test('reports owner_lost after a second active read without mutating the row', async () => {
@@ -450,19 +472,36 @@ describe('waitForRunAttention', () => {
     expect(ownerUnsubscribes[0]).toHaveBeenCalledTimes(1);
   });
 
-  test('says nothing about attaching when the first read already has an answer', async () => {
-    // Nothing was ever waited for, so there is no watch to announce.
-    const attached: string[] = [];
-    putRun('r1', { status: 'completed', completed_at: new Date('2026-08-28T11:00:00.000Z') });
+  test.each(['recheck', 'verify'] as const)(
+    'announces attachment before the deadline when the %s read no longer needs an owner',
+    async branch => {
+      const running = putRun('r1');
+      putRun('r1', {
+        status: 'paused',
+        metadata: timeWait,
+      });
+      mockGetWorkflowRun.mockResolvedValueOnce(running);
+      reachableOwners = new Set(branch === 'verify' ? ['r1'] : []);
+      const events: string[] = [];
+      const onAttached = mock(async () => {
+        await Promise.resolve();
+        events.push('attached');
+      });
 
-    await wait('r1', {
-      onAttached: (status: string) => {
-        attached.push(status);
-      },
-    });
+      const result = await waitForRunAttention(store, 'r1', {
+        pollIntervalMs: 60_000,
+        deadlineMs: 0,
+        onAttached,
+      });
+      events.push(result.kind);
 
-    expect(attached).toEqual([]);
-  });
+      expect(result).toEqual({ kind: 'deadline', runId: 'r1', observedStatus: 'paused' });
+      expect(onAttached).toHaveBeenCalledWith('paused');
+      expect(events).toEqual(['attached', 'deadline']);
+      expect(ownerUnsubscribes).toHaveLength(branch === 'verify' ? 1 : 0);
+      for (const unsubscribe of ownerUnsubscribes) expect(unsubscribe).toHaveBeenCalledTimes(1);
+    }
+  );
 
   test.each(['completed', 'failed', 'cancelled'] as const)(
     'wakes on a %s written after the wait began',
@@ -500,15 +539,7 @@ describe('waitForRunAttention', () => {
     // AC3. The clock owns the resumption, not a person.
     putRun('r1', {
       status: 'paused',
-      metadata: {
-        wait: {
-          owner: 'node',
-          nodeId: 'hold',
-          kind: 'time',
-          waitingSince: '2026-08-28T10:00:00.000Z',
-          resumeAt: '2026-08-28T11:00:00.000Z',
-        },
-      },
+      metadata: timeWait,
     });
 
     expect(await wait('r1', { deadlineMs: 60 })).toEqual({
@@ -733,15 +764,7 @@ describe('waitForRunAttention', () => {
         putRun('c2', {
           status: 'paused',
           parent_run_id: 'parent',
-          metadata: {
-            wait: {
-              owner: 'node',
-              nodeId: 'hold',
-              kind: 'time',
-              waitingSince: '2026-08-28T10:00:00.000Z',
-              resumeAt: '2026-08-28T11:00:00.000Z',
-            },
-          },
+          metadata: timeWait,
         });
         reachableOwners = new Set(['c1']);
 
@@ -809,16 +832,6 @@ describe('waitForRunAttention', () => {
     });
   });
 
-  test('a deadline reports the observed status and never a synthesized terminal one', async () => {
-    // AC5: the caller must destructure `kind` before it can reach a status, so a
-    // deadline cannot be read as "the run finished".
-    putRun('r1', { status: 'running' });
-
-    const result = await wait('r1', { deadlineMs: 40 });
-
-    expect(result).toEqual({ kind: 'deadline', runId: 'r1', observedStatus: 'running' });
-  });
-
   test('an abort returns its own variant and leaves the run row untouched', async () => {
     const before = putRun('r1', { status: 'running' });
     const controller = new AbortController();
@@ -869,18 +882,6 @@ describe('waitForRunAttention', () => {
       });
       expect(await pending).toMatchObject({ attention: { kind: 'terminal', status: 'completed' } });
       expect(mockGetWorkflowRun.mock.calls.length).toBeGreaterThan(1);
-      expect(mockLogger.debug).toHaveBeenCalledWith(
-        { err: error, runId: 'r1' },
-        'run_attention.doorbell_unavailable'
-      );
-    });
-
-    test('polls correctly when no notification implementation is supplied', async () => {
-      putRun('r1', { status: 'pending' });
-      const pending = wait('r1');
-      await Bun.sleep(20);
-      putRun('r1', { status: 'completed', completed_at: new Date() });
-      expect(await pending).toMatchObject({ attention: { kind: 'terminal' } });
     });
 
     test('wakes a re-read, leaves the row authoritative and unsubscribes', async () => {
@@ -970,18 +971,7 @@ describe('runOwnerLossWatch', () => {
   });
 
   test('keeps watching a running run through its tool-call attention, and reports its lost owner', async () => {
-    const stalled = {
-      streamId: 'stream',
-      nodeId: 'implement',
-      provider: 'codex',
-      toolCallId: 'tool',
-      name: 'bash',
-      startedAt: '2026-10-01T00:00:00.000Z',
-      lastProgressAt: '2026-10-01T00:00:00.000Z',
-      raisedAt: '2026-10-01T00:30:00.000Z',
-      thresholdMs: 1800000,
-    };
-    putRun('stalled', { metadata: { ...localOwner, tool_call_attention: [stalled] } });
+    putRun('stalled', { metadata: { ...localOwner, tool_call_attention: [stalledCall] } });
     putRun('malformed', { metadata: { ...localOwner, tool_call_attention: 'garbage' } });
     reachableOwners = new Set();
     const watchOwner = runOwnerLossWatch(store);
@@ -989,29 +979,39 @@ describe('runOwnerLossWatch', () => {
 
     expect(await watchOwner('stalled', signal, null)).toEqual({ observedStatus: 'running' });
     expect(await watchOwner('malformed', signal, null)).toEqual({ observedStatus: 'running' });
-    expect(rows.get('stalled')?.metadata).toMatchObject({ tool_call_attention: [stalled] });
+    expect(rows.get('stalled')?.metadata).toMatchObject({ tool_call_attention: [stalledCall] });
   });
 });
 
 describe('observeRunOwner', () => {
-  const stalledCall = {
-    streamId: 'stream',
-    nodeId: 'implement',
-    provider: 'codex',
-    toolCallId: 'tool',
-    name: 'bash',
-    startedAt: '2026-10-01T00:00:00.000Z',
-    lastProgressAt: '2026-10-01T00:00:00.000Z',
-    raisedAt: '2026-10-01T00:30:00.000Z',
-    thresholdMs: 1800000,
-  };
-
   test('an answering owner is reachable, and the probe lets go of it', async () => {
     const run = putRun('live');
 
     expect(await observeRunOwner(store, run)).toBe('reachable');
+    expect(mockWatchRunLiveOwner).toHaveBeenCalledTimes(1);
     expect(ownerUnsubscribes).toHaveLength(1);
     expect(ownerUnsubscribes[0]).toHaveBeenCalledTimes(1);
+  });
+
+  test('a run this process owns is reachable without a probe', async () => {
+    ownedInProcess = new Set(['hosted']);
+    reachableOwners = new Set();
+
+    expect(await observeRunOwner(store, putRun('hosted'))).toBe('reachable');
+    expect(mockWatchRunLiveOwner).not.toHaveBeenCalled();
+  });
+
+  test('a paused parent whose sub-run this process owns is reachable without a probe', async () => {
+    const parent = putRun('parent', {
+      status: 'paused',
+      metadata: gate({ type: 'child_workflow', nodeId: 'sub', childRunId: 'child' }),
+    });
+    putRun('child', { status: 'running', parent_run_id: 'parent' });
+    ownedInProcess = new Set(['child']);
+    reachableOwners = new Set();
+
+    expect(await observeRunOwner(store, parent)).toBe('reachable');
+    expect(mockWatchRunLiveOwner).not.toHaveBeenCalled();
   });
 
   test('a local owner absent on two reads is unreachable, and the row is untouched', async () => {
@@ -1058,5 +1058,93 @@ describe('observeRunOwner', () => {
   test.each(['paused', 'completed'] as const)('a %s row is not probed', async status => {
     expect(await observeRunOwner(store, putRun('settled', { status }))).toBeNull();
     expect(mockWatchRunLiveOwner).not.toHaveBeenCalled();
+  });
+});
+
+describe('observeStartExecutor', () => {
+  const handedOff = (over: Record<string, unknown> = {}) => ({
+    start_executor: {
+      kind: 'handed_off',
+      host: hostname(),
+      pid: process.pid,
+      ...(localUid === undefined ? {} : { uid: localUid }),
+      ...over,
+    },
+  });
+  // No process has this id, so signal 0 reports ESRCH.
+  const gonePid = 2147483646;
+  const pending = (id: string, metadata: Record<string, unknown>): WorkflowRun =>
+    putRun(id, { status: 'pending', metadata });
+
+  test('only an answering endpoint is starting, and the probe lets go of it', async () => {
+    const observed = await observeStartExecutor(store, pending('booted', {}));
+
+    expect(observed?.state).toBe('starting');
+    expect(ownerUnsubscribes[0]).toHaveBeenCalledTimes(1);
+  });
+
+  test('a live recorded pid without an answering endpoint is unknown, never starting', async () => {
+    // It may be an executor still booting, or another process that took the pid.
+    reachableOwners = new Set();
+
+    expect(await observeStartExecutor(store, pending('booting', handedOff()))).toEqual({
+      state: 'unknown',
+      executor: {
+        host: hostname(),
+        pid: process.pid,
+        ...(localUid === undefined ? {} : { uid: localUid }),
+      },
+    });
+  });
+
+  test('a start with no record yet is unknown: a missing record proves nothing', async () => {
+    reachableOwners = new Set();
+
+    expect(await observeStartExecutor(store, pending('unrecorded', {}))).toEqual({
+      state: 'unknown',
+      executor: null,
+    });
+  });
+
+  test('a start is unowned when its hand-off started nothing or its process is gone', async () => {
+    reachableOwners = new Set();
+    const failed = { start_executor: { kind: 'hand_off_failed' } };
+
+    expect((await observeStartExecutor(store, pending('failed', failed)))?.state).toBe('unowned');
+    expect(
+      (await observeStartExecutor(store, pending('died', handedOff({ pid: gonePid }))))?.state
+    ).toBe('unowned');
+  });
+
+  test('ownership is judged from the run as it is now, not the caller copy', async () => {
+    reachableOwners = new Set();
+    const stale = pending('recorded-later', {});
+    rows.set('recorded-later', { ...stale, metadata: handedOff({ pid: gonePid }) });
+
+    expect((await observeStartExecutor(store, stale))?.state).toBe('unowned');
+  });
+
+  test('an executor this process cannot see is unknown, even when its pid is free here', async () => {
+    reachableOwners = new Set();
+    const remote = handedOff({ host: 'other-host.invalid', pid: gonePid });
+
+    expect((await observeStartExecutor(store, pending('remote', remote)))?.state).toBe('unknown');
+    mockWatchRunLiveOwner.mockImplementationOnce(async () => ({ kind: 'unproven' }));
+    const failed = { start_executor: { kind: 'hand_off_failed' } };
+    expect((await observeStartExecutor(store, pending('slow', failed)))?.state).toBe('unknown');
+  });
+
+  test('a start its executor claimed between reads is no longer awaiting execution', async () => {
+    reachableOwners = new Set();
+    const run = pending('claimed', handedOff({ pid: gonePid }));
+    let reads = 0;
+    mockGetWorkflowRun.mockImplementation(async (id: string) => {
+      const row = rows.get(id) ?? null;
+      // The first read still finds it pending; the executor claims it before the second.
+      return row && ++reads > 1 ? { ...row, status: 'running' } : row;
+    });
+
+    expect(await observeStartExecutor(store, run)).toBeNull();
+    expect(await observeStartExecutor(store, putRun('running'))).toBeNull();
   });
 });

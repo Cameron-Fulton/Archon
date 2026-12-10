@@ -1,6 +1,7 @@
 import type { Codebase } from '../types';
 import { resolve, relative, isAbsolute, sep } from 'node:path';
-import { canonicalizeProjectPath } from '@archon/paths';
+import { isPathInside, projectKeyForCodebase } from '@archon/paths';
+import { canonicalPath } from '@archon/paths/canonical-path';
 import {
   findRepoRoot,
   CanonicalRepoPathUnavailableError,
@@ -8,6 +9,7 @@ import {
   getGitCheckoutIdentity,
   type GitCheckoutIdentity,
 } from '@archon/git';
+import { ProjectRegistrationError } from './registration-remote';
 
 export interface CodebaseCheckoutResolverDeps {
   findCodebaseByDefaultCwd: (cwd: string) => Promise<Codebase | null>;
@@ -34,12 +36,45 @@ export async function findCodebaseForCheckoutPath(
   cwd: string,
   deps: CheckoutLookupDeps
 ): Promise<Codebase | null> {
-  cwd = await canonicalizeProjectPath(cwd);
+  cwd = await canonicalPath(cwd);
   const exact = await deps.findCodebaseByDefaultCwd(cwd);
   if (exact) return exact;
   const primary = await findPrimaryCheckoutCodebase(cwd, deps);
   if (primary !== undefined) return primary;
   return findCodebaseByCommonGitDir(cwd, deps);
+}
+
+/**
+ * The project a repository root registers as: the codebase the checkout resolves to,
+ * else the one row an older version registered at a subdirectory of this same checkout.
+ * Registration returns that row instead of adding a second project for one repository.
+ */
+export async function findRegisteredCheckout(
+  root: string,
+  deps: CheckoutLookupDeps
+): Promise<Codebase | null> {
+  const found = await findCodebaseForCheckoutPath(root, deps);
+  if (found) return found;
+  root = await canonicalPath(root);
+  const inside: Codebase[] = [];
+  for (const codebase of await deps.listCodebaseClaims()) {
+    if (
+      codebase.kind !== 'repo' ||
+      !isAbsolute(codebase.default_cwd) ||
+      !isPathInside(root, codebase.default_cwd)
+    )
+      continue;
+    // A row whose path is gone cannot be shown to be in this checkout.
+    const owner = await findRepoRoot(codebase.default_cwd).catch(() => null);
+    if (owner && (await canonicalPath(owner)) === root) inside.push(codebase);
+  }
+  if (inside.length > 1) {
+    const paths = inside.map(codebase => codebase.default_cwd).join(', ');
+    throw new ProjectRegistrationError(
+      `Repository ${root} is registered as several projects at its subdirectories: ${paths}. Remove all but one.`
+    );
+  }
+  return inside[0] ?? null;
 }
 
 /**
@@ -55,13 +90,30 @@ async function findPrimaryCheckoutCodebase(
     if (canonicalCwd === cwd) return null;
     // The primary path comes from `git worktree list` (forward slashes on
     // Windows); `default_cwd` is stored in canonical form.
-    const primary = await deps.findCodebaseByDefaultCwd(
-      await canonicalizeProjectPath(canonicalCwd)
-    );
+    const primary = await deps.findCodebaseByDefaultCwd(await canonicalPath(canonicalCwd));
     return primary?.kind === 'repo' ? primary : null;
   } catch (error) {
     if (!(error instanceof CanonicalRepoPathUnavailableError)) throw error;
     return undefined;
+  }
+}
+
+/**
+ * A checkout that shares its Git common directory with more than one registered codebase, so
+ * which project it is in cannot be said. Typed so a bulk reader can isolate this one checkout
+ * without matching the message.
+ */
+export class CheckoutCodebaseAmbiguousError extends Error {
+  constructor(
+    readonly cwd: string,
+    readonly commonGitDir: string,
+    paths: string
+  ) {
+    super(
+      `Checkout ${cwd} matches multiple registered codebases through Git directory ` +
+        `${commonGitDir}: ${paths}. Register this exact checkout or remove the ambiguity.`
+    );
+    this.name = 'CheckoutCodebaseAmbiguousError';
   }
 }
 
@@ -79,10 +131,7 @@ async function findCodebaseByCommonGitDir(
 
   if (matches.length > 1) {
     const paths = matches.map(codebase => codebase.default_cwd).join(', ');
-    throw new Error(
-      `Checkout ${cwd} matches multiple registered codebases through Git directory ` +
-        `${checkoutIdentity.commonGitDir}: ${paths}. Register this exact checkout or remove the ambiguity.`
-    );
+    throw new CheckoutCodebaseAmbiguousError(cwd, checkoutIdentity.commonGitDir, paths);
   }
   return matches[0] ?? null;
 }
@@ -109,12 +158,12 @@ export async function resolveCodebaseForPath(
     findCodebaseByPathPrefix: (cwd: string) => Promise<Codebase | null>;
   }
 ): Promise<{ codebase: Codebase | null; repoRoot: string | null }> {
-  cwd = await canonicalizeProjectPath(cwd);
+  cwd = await canonicalPath(cwd);
   const exact = await deps.findCodebaseByDefaultCwd(cwd);
   if (exact?.kind === 'folder') return { codebase: exact, repoRoot: null };
   // Repository roots always come from Git: runs record this string as their working
   // path, and on Windows it differs from the canonical `default_cwd` (separators,
-  // 8.3 short names), so returning `cwd` would hide runs from `--resume`.
+  // 8.3 short names), so returning `cwd` would mismatch the runs recorded there.
   const repoRoot = await findRepoRoot(cwd);
   if (exact) return { codebase: exact, repoRoot };
   const parent = await deps.findCodebaseByPathPrefix(cwd);
@@ -133,7 +182,30 @@ export async function resolveCodebaseForPath(
     }
   }
   return {
-    codebase: repoRoot ? await findCodebaseForCheckoutPath(repoRoot, deps) : parent,
+    // The same owner registration answers with, an older version's subdirectory row
+    // included, so a run's plan and its launch agree on the project.
+    codebase: repoRoot ? await findRegisteredCheckout(repoRoot, deps) : parent,
     repoRoot,
   };
+}
+
+/** The project registered at `cwd`, or null when none is registered there yet. */
+export async function registeredProjectForPath(
+  cwd: string,
+  deps: Parameters<typeof resolveCodebaseForPath>[1]
+): Promise<Codebase | null> {
+  return (await resolveCodebaseForPath(cwd, deps)).codebase;
+}
+
+/**
+ * The key of the project registered at `cwd`, or null when none is registered there yet.
+ * Resource-start preparation resolves `cwd` the same way and registers an unknown checkout
+ * as a new project, so null is never a project that already exists.
+ */
+export async function registeredProjectKeyForPath(
+  cwd: string,
+  deps: Parameters<typeof resolveCodebaseForPath>[1]
+): Promise<string | null> {
+  const { codebase } = await resolveCodebaseForPath(cwd, deps);
+  return codebase ? projectKeyForCodebase(codebase, codebase.default_cwd) : null;
 }

@@ -25,8 +25,7 @@ inputs:
 # `delivered:false` is a valid completion: an assessment that finds the locked
 # version already current is a successful run that shipped nothing, and lifecycle
 # status and work outcome are separate facts.
-returns: outcome
-outcome_field: delivered
+returns: { node: outcome, outcome: delivered }
 
 nodes:
   # Refuses the run before any agent spends when the selected forge source cannot

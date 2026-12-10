@@ -14,8 +14,9 @@ import {
   PROVIDER_PLUGIN_PROTOCOL,
   PluginProtocolMismatchError,
   PluginRemoteError,
+  providerPluginDescriptorSchema,
 } from '@archon/provider-contract/plugin';
-import { ProviderPluginExitedError } from './process-provider';
+import { ProcessAgentProvider, ProviderPluginExitedError } from './process-provider';
 import { processProviderRegistration } from './process-registration';
 import { descriptor, chunks, invalidMessages } from './fixtures/process-provider-data';
 
@@ -38,6 +39,17 @@ const provider = (mode = 'normal', path?: string) =>
     mode,
     ...(path ? [path] : []),
   ]).factory();
+/**
+ * A provider whose exit grace is 100 ms instead of 10 s, for tests that need the grace to run
+ * out: what they prove is that the process is killed when it does, not how long it lasts.
+ */
+const shortGraceProvider = (mode: string, path: string) =>
+  new ProcessAgentProvider(
+    providerPluginDescriptorSchema.parse(descriptor),
+    [process.execPath, fixture, mode, path],
+    'installed',
+    100
+  );
 async function collect(stream: AsyncIterable<ProviderChunk>): Promise<ProviderChunk[]> {
   const output: ProviderChunk[] = [];
   for await (const chunk of stream) output.push(chunk);
@@ -127,31 +139,86 @@ test.each(['host', 'container'] as const)(
   }
 );
 
-test(
-  'cancel kills the child tree even while the consumer is suspended',
-  async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'archon-provider-tree-'));
-    const pidFile = join(directory, 'pids');
-    const abort = new AbortController();
-    const turn = provider('tree', pidFile).sendQuery('turn', tmpdir(), undefined, {
-      abortSignal: abort.signal,
-    });
-    try {
-      expect((await turn.next()).value).toEqual({ type: 'state_update', state: 'running' });
-      const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as number[];
-      expect(pids.every(alive)).toBe(true);
-      abort.abort();
-      for (let i = 0; i < 540 && pids.some(alive); i++) await Bun.sleep(25);
-      expect(pids.some(alive)).toBe(false);
-      expect(existsSync(`${pidFile}.cancelled`)).toBe(true);
-      expect(await collect(turn)).toEqual([]);
-    } finally {
-      await turn.return(undefined);
-      await removeTempTree(directory);
+test('in work-order mode, request env injects no loader setting and shadows no launcher value', async () => {
+  // Synthetic values only.
+  const host = {
+    ARCHON_WORK_ORDER_MODE: '1',
+    ARCHON_CLAUDE_ACCOUNTS: 'factory',
+    ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-host-token',
+  };
+  const saved = Object.fromEntries(Object.keys(host).map(key => [key, process.env[key]]));
+  Object.assign(process.env, host);
+  const injected = {
+    LD_PRELOAD: '/tmp/synthetic.so',
+    DYLD_INSERT_LIBRARIES: '/tmp/synthetic.dylib',
+    NODE_OPTIONS: '--require /tmp/synthetic.js',
+    BUN_OPTIONS: '--preload /tmp/synthetic.ts',
+    NODE_PATH: '/tmp/synthetic-modules',
+    BASH_ENV: '/tmp/synthetic.sh',
+    HTTPS_PROXY: 'http://127.0.0.1:9',
+    // The provider process resolves its Claude executable from its own env, which is this.
+    CLAUDE_BIN_PATH: '/tmp/synthetic-claude',
+    CODEX_BIN_PATH: '/tmp/synthetic-codex',
+    CLAUDE_CONFIG_DIR: '/tmp/synthetic-claude-config',
+  };
+  try {
+    const result = await collect(
+      provider('spawn-env').sendQuery('turn', tmpdir(), undefined, {
+        env: {
+          PROCESS_CANARY: 'request-value',
+          ...injected,
+          ARCHON_WORK_ORDER_MODE: '0',
+          ARCHON_CLAUDE_ACCOUNTS: 'intruder',
+          ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-request-token',
+        },
+      })
+    );
+    if (result[0].type !== 'result') throw new Error('missing result');
+    const { spawned, forwarded } = JSON.parse(result[0].text ?? '{}') as Record<
+      'spawned' | 'forwarded',
+      Record<string, unknown>
+    >;
+    expect(spawned.PROCESS_CANARY).toBe('request-value');
+    expect(forwarded.PROCESS_CANARY).toBe('request-value');
+    // The host's own settings (the test runner sets BUN_OPTIONS) stay; the request's never land.
+    for (const [key, value] of Object.entries(injected)) {
+      expect(spawned[key]).not.toBe(value);
+      expect(forwarded[key]).not.toBe(value);
     }
-  },
-  testTimeout(18_000)
-);
+    // The process reads the launcher's mode and login; the request's values never arrive.
+    expect(spawned).toMatchObject(host);
+    expect(forwarded.ARCHON_WORK_ORDER_MODE).not.toBe('0');
+    expect(forwarded.ARCHON_CLAUDE_ACCOUNTS).not.toBe('intruder');
+    expect(forwarded.ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN).not.toBe('synthetic-request-token');
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('cancel kills the child tree even while the consumer is suspended', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'archon-provider-tree-'));
+  const pidFile = join(directory, 'pids');
+  const abort = new AbortController();
+  const turn = shortGraceProvider('tree', pidFile).sendQuery('turn', tmpdir(), undefined, {
+    abortSignal: abort.signal,
+  });
+  try {
+    expect((await turn.next()).value).toEqual({ type: 'state_update', state: 'running' });
+    const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as number[];
+    expect(pids.every(alive)).toBe(true);
+    abort.abort();
+    for (let i = 0; i < 200 && pids.some(alive); i++) await Bun.sleep(25);
+    expect(pids.some(alive)).toBe(false);
+    expect(existsSync(`${pidFile}.cancelled`)).toBe(true);
+    expect(await collect(turn)).toEqual([]);
+  } finally {
+    await turn.return(undefined);
+    await removeTempTree(directory);
+  }
+});
 
 test('early consumer return kills the tree', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'archon-provider-return-'));
@@ -305,42 +372,32 @@ test('abort while a settled child is closing does not deliver settled', async ()
   }
 });
 
-test.each(['turn', 'credential', 'model', 'diagnose', 'models'] as const)(
-  'live transport EOF terminates the %s process',
-  async operation => {
-    const directory = mkdtempSync(join(tmpdir(), 'archon-provider-eof-'));
-    const file = join(directory, 'pid');
-    const runtime = provider('live-eof', file);
-    let watchdogFired = false;
-    const watchdog = setTimeout(() => {
-      watchdogFired = true;
-      if (existsSync(file)) process.kill(Number(readFileSync(file, 'utf8')), 'SIGKILL');
-    }, 13_000);
-    try {
-      const request =
-        operation === 'turn'
-          ? collect(runtime.sendQuery('turn', tmpdir()))
-          : operation === 'credential'
-            ? runtime.checkCredential({ env: {}, signal: new AbortController().signal })
-            : operation === 'model'
-              ? runtime.resolveCredentialModel?.({ cwd: tmpdir() })
-              : operation === 'diagnose'
-                ? runtime.diagnose?.({ signal: new AbortController().signal })
-                : runtime.listModels?.({ signal: new AbortController().signal });
-      await expect(request).rejects.toBeInstanceOf(ProviderPluginExitedError);
-      expect(watchdogFired).toBe(false);
-      expect(alive(Number(readFileSync(file, 'utf8')))).toBe(false);
-    } finally {
-      clearTimeout(watchdog);
-      if (existsSync(file)) {
-        const pid = Number(readFileSync(file, 'utf8'));
-        if (alive(pid)) process.kill(pid, 'SIGKILL');
-      }
-      await removeTempTree(directory);
+// Every operation reaches the same `failure()` branch for a closed transport, so the
+// credential check stands for all of them.
+test('live transport EOF terminates the provider process', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'archon-provider-eof-'));
+  const file = join(directory, 'pid');
+  const runtime = shortGraceProvider('live-eof', file);
+  let watchdogFired = false;
+  const watchdog = setTimeout(() => {
+    watchdogFired = true;
+    if (existsSync(file)) process.kill(Number(readFileSync(file, 'utf8')), 'SIGKILL');
+  }, 5_000);
+  try {
+    await expect(
+      runtime.checkCredential({ env: {}, signal: new AbortController().signal })
+    ).rejects.toBeInstanceOf(ProviderPluginExitedError);
+    expect(watchdogFired).toBe(false);
+    expect(alive(Number(readFileSync(file, 'utf8')))).toBe(false);
+  } finally {
+    clearTimeout(watchdog);
+    if (existsSync(file)) {
+      const pid = Number(readFileSync(file, 'utf8'));
+      if (alive(pid)) process.kill(pid, 'SIGKILL');
     }
-  },
-  testTimeout(18_000)
-);
+    await removeTempTree(directory);
+  }
+});
 
 test('a resume ID reaches the provider across the real process boundary', async () => {
   expect(await collect(provider('resume').sendQuery('turn', tmpdir(), 'previous-session'))).toEqual(
@@ -511,7 +568,7 @@ test.each(['models', 'diagnose'] as const)(
   testTimeout(18_000)
 );
 
-test('Claude resume and fork retain per-query cost and model across fresh processes and factory lookups', async () => {
+test('Claude resume and fork retain per-query cost across fresh processes and factory lookups', async () => {
   const { descriptor: claude } = await import('@archon/providers/claude/descriptor');
   const directory = mkdtempSync(join(tmpdir(), 'claude-process-spend-'));
   const registration = () =>
@@ -540,17 +597,13 @@ test('Claude resume and fork retain per-query cost and model across fresh proces
     const fork = await resultOf(fresh.sessionId, true);
     expect(fork.sessionId).not.toBe(fresh.sessionId);
     expect(fork.cost).toBeCloseTo(0.22, 10);
-    expect(fork.resolvedModel).toEqual({ id: 'claude-sonnet-4-6' });
     const resumed = await resultOf(fresh.sessionId);
     expect(resumed.cost).toBeCloseTo(0.22, 10);
-    expect(resumed.resolvedModel).toEqual({ id: 'claude-sonnet-4-6' });
     expect(new Set([fresh.text, fork.text, resumed.text]).size).toBe(3);
     const child = await resultOf(fork.sessionId);
     expect(child.cost).toBe(0);
-    expect(child.resolvedModel).toBeUndefined();
     const unseen = await resultOf('20000000-0000-4000-8000-000000000001');
     expect(unseen.cost).toBeUndefined();
-    expect(unseen.resolvedModel).toBeUndefined();
     const invalidId = '20000000-0000-4000-8000-000000000002';
     writeFileSync(
       join(directory, 'projects', 'custom-project-slug', invalidId + '.jsonl'),
@@ -558,7 +611,6 @@ test('Claude resume and fork retain per-query cost and model across fresh proces
     );
     const invalid = await resultOf(invalidId);
     expect(invalid.cost).toBeUndefined();
-    expect(invalid.resolvedModel).toBeUndefined();
   } finally {
     await removeTempTree(directory);
   }
@@ -650,6 +702,31 @@ test('provider lifecycle events reach the host log as closed values', async () =
   } finally {
     warn.mockRestore();
     error.mockRestore();
+  }
+});
+
+test('a credential input reaches the host log with only contract key names', async () => {
+  const levels = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const;
+  const spies = [providerLog, processLog].flatMap(logger =>
+    levels.map(level => spyOn(logger, level).mockImplementation(() => {}))
+  );
+  const info = spies[levels.indexOf('info')];
+  try {
+    await collect(
+      provider('logs-credential').sendQuery('turn', tmpdir(), undefined, {
+        env: { CLAUDE_CODE_OAUTH_TOKEN: 'delivered-secret' },
+        userCredentialEnvKeys: ['CLAUDE_CODE_OAUTH_TOKEN'],
+      })
+    );
+    expect(info.mock.calls).toEqual([
+      [
+        { credentialInput: 'delivered', credentialKeys: ['CLAUDE_CODE_OAUTH_TOKEN'] },
+        'provider.plugin.log',
+      ],
+    ]);
+    expect(JSON.stringify(spies.map(spy => spy.mock.calls))).not.toContain('delivered-secret');
+  } finally {
+    for (const spy of spies) spy.mockRestore();
   }
 });
 

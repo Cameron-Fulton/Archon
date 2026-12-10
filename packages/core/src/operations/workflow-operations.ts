@@ -10,6 +10,7 @@ import type { RecordSurface } from '@archon/workflows/schemas/record-surface';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
 import type { IWorkflowStore } from '@archon/workflows/store';
 import type { SignalWorkflowWaitRequest } from '../schemas/workflow-run';
+import type { RunFilesReport } from '../services/cleanup/run-files';
 import type { RunActor, RunAction } from './run-authorization';
 import { createOperationContext, type WorkflowOperationsDeps } from './workflow/context';
 import type { GateAnswerOrigin } from './workflow/answer-admission';
@@ -32,6 +33,7 @@ import {
   type AbandonConversationRunsResult,
 } from './workflow/abandon';
 import { cancelWorkflow, type CancelWorkflowResult } from './workflow/cancel';
+import { pauseWorkflow, type PauseWorkflowResult } from './workflow/pause';
 import type { AbandonOwnerOutcome, AbandonWorkflowResult } from './workflow/teardown';
 import {
   deleteWorkflowRun,
@@ -42,7 +44,7 @@ import {
   type WorkflowStatusData,
 } from './workflow/run-actions';
 
-export type { RunActionStore, WorkflowOperationsDeps } from './workflow/context';
+export type { WorkflowOperationsDeps } from './workflow/context';
 export {
   assertAnswerAdmissible,
   ChildRunRedirectError,
@@ -53,10 +55,11 @@ export {
 } from './workflow/answer-admission';
 export {
   assertAnswerable,
+  AttentionAnswerInvalidError,
   attentionAnswerFor,
-  attentionSugarRequest,
   type AttentionAnswerOperationResult,
   type AttentionAnswerRequest,
+  RecommendationRefusedError,
 } from './workflow/answer';
 export {
   assertLabelable,
@@ -69,7 +72,7 @@ export {
   isRejectableUnreadableGate,
   type RejectionOperationResult,
 } from './workflow/reject';
-export { assertRespondable, assertResponseAccepted } from './workflow/respond';
+export { assertResponseAccepted } from './workflow/respond';
 export {
   describeAbandonOwner,
   type AbandonOwnerOutcome,
@@ -81,12 +84,10 @@ export {
   describeReleasedWorktrees,
   type AbandonConversationRunsResult,
 } from './workflow/abandon';
-export {
-  CancelRefusedError,
-  type CancelRefusal,
-  type CancelWorkflowResult,
-} from './workflow/cancel';
-export { ResumeRefusedError, type WorkflowStatusData } from './workflow/run-actions';
+export { CancelRefusedError, isCancellableRun, type CancelWorkflowResult } from './workflow/cancel';
+export { PauseRefusedError, type PauseWorkflowResult } from './workflow/pause';
+export { restartCommandFor, type WorkflowStatusData } from './workflow/run-actions';
+export { ResumeRefusedError, resumeRefusalOf, type ResumeRefusal } from './workflow/resume-refusal';
 
 export interface WorkflowOperations {
   assertRunActionAllowed: (run: WorkflowRun, actor: RunActor, action: RunAction) => Promise<void>;
@@ -97,14 +98,24 @@ export interface WorkflowOperations {
     request: SignalWorkflowWaitRequest,
     actor: RunActor
   ) => Promise<{ signaled: boolean }>;
-  deleteWorkflowRun: (runId: string, actor: RunActor) => Promise<void>;
-  getWorkflowStatus: (options?: { codebaseId?: string }) => Promise<WorkflowStatusData>;
+  /** Deletes the row, then removes the run's files; the report names any it left. */
+  deleteWorkflowRun: (runId: string, actor: RunActor) => Promise<RunFilesReport>;
+  /** Active runs; `every` drops the dashboard bound for a read whose answer must be complete. */
+  getWorkflowStatus: (options?: {
+    codebaseId?: string;
+    every?: boolean;
+  }) => Promise<WorkflowStatusData>;
   resumeWorkflow: (runId: string, actor: RunActor) => Promise<WorkflowRun>;
   abandonWorkflow: (
     runId: string,
     actor: RunActor
   ) => Promise<AbandonWorkflowResult & { owner: AbandonOwnerOutcome }>;
   cancelWorkflow: (runId: string, actor: RunActor) => Promise<CancelWorkflowResult>;
+  pauseWorkflow: (
+    runId: string,
+    actor: RunActor,
+    via: RecordSurface
+  ) => Promise<PauseWorkflowResult>;
   abandonResumableRunsForConversation: (
     conversationId: string,
     actor: RunActor
@@ -158,6 +169,7 @@ export function createWorkflowOperations(deps: WorkflowOperationsDeps): Workflow
     resumeWorkflow: (runId, actor) => resumeWorkflow(ctx, runId, actor),
     abandonWorkflow: (runId, actor) => abandonWorkflow(ctx, runId, actor),
     cancelWorkflow: (runId, actor) => cancelWorkflow(ctx, runId, actor),
+    pauseWorkflow: (runId, actor, via) => pauseWorkflow(ctx, runId, actor, via),
     abandonResumableRunsForConversation: (conversationId, actor) =>
       abandonResumableRunsForConversation(ctx, conversationId, actor),
     approveWorkflow: (runId, comment, actor, origin) =>

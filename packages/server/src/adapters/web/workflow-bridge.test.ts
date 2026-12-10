@@ -142,18 +142,47 @@ test('persisted typed node rows retain public execution metadata through dashboa
     const frame = mapWorkflowEventRow({
       id: 'event-1',
       workflow_run_id: 'run-1',
-      event_type: 'node_suspended',
+      event_type: 'node_started',
       step_index: null,
       step_name: 'review',
       created_at: '2026-09-22T10:00:25Z',
-      data: { ...data, suspend_point: 'child_workflow' },
+      data,
     });
     expect(frame).toBe(
-      '{"type":"dag_node","runId":"run-1","nodeId":"review","name":"review","status":"running","execution":{"runId":"run-1","path":"review","node":{"id":"review","kind":"workflow"},"invocation":{"id":"inv-1","startedAt":"2026-09-22T10:00:00Z","loopPath":[]},"attempt":{"id":"attempt-1","startedAt":"2026-09-22T10:00:00Z"},"binding":{"sessionPreview":"12345678","sessionOrigin":"resumed"},"timing":{"startedAt":"2026-09-22T10:00:00Z","durationMs":25},"spend":{"tokens":{"source":"unavailable","reason":"not_applicable"},"costUsd":{"source":"unavailable","reason":"not_applicable"},"stopReason":{"source":"unavailable","reason":"not_applicable"},"numTurns":{"source":"unavailable","reason":"not_applicable"}},"accounting":"node","lifecycle":{"status":"suspended","point":"child_workflow"}},"timestamp":1000}'
+      '{"type":"dag_node","runId":"run-1","nodeId":"review","name":"review","status":"running","execution":{"runId":"run-1","path":"review","node":{"id":"review","kind":"workflow"},"invocation":{"id":"inv-1","startedAt":"2026-09-22T10:00:00Z","loopPath":[]},"attempt":{"id":"attempt-1","startedAt":"2026-09-22T10:00:00Z"},"binding":{"sessionPreview":"12345678","sessionOrigin":"resumed"},"timing":{"startedAt":"2026-09-22T10:00:00Z","durationMs":25},"spend":{"tokens":{"source":"unavailable","reason":"not_applicable"},"costUsd":{"source":"unavailable","reason":"not_applicable"},"stopReason":{"source":"unavailable","reason":"not_applicable"},"numTurns":{"source":"unavailable","reason":"not_applicable"}},"accounting":"node","lifecycle":{"status":"started"}},"timestamp":1000}'
     );
   } finally {
     clock.mockRestore();
   }
+});
+
+test('an included node frame names where it was written, live and on dashboard replay', () => {
+  const composed = { nodeId: 'review', workflow: 'review-block', includes: ['rounds', 'review'] };
+  const execution: NodeExecutionMetadata = {
+    ...completedExecution,
+    path: 'rounds__review__review',
+    node: { id: 'rounds__review__review', kind: 'workflow', composed },
+  };
+  const live = mapWorkflowEvent({
+    type: 'node_skipped_prior_success',
+    runId: 'run-1',
+    nodeId: 'rounds__review__review',
+    nodeName: 'rounds__review__review',
+    composed,
+  });
+  expect(JSON.parse(live ?? '{}')).toMatchObject({ name: 'rounds__review__review', composed });
+
+  const { runId: _runId, path: _path, lifecycle: _lifecycle, ...data } = execution;
+  const replay = mapWorkflowEventRow({
+    id: 'event-1',
+    workflow_run_id: 'run-1',
+    event_type: 'node_completed',
+    step_index: null,
+    step_name: 'rounds__review__review',
+    created_at: '2026-09-22T10:00:25Z',
+    data,
+  });
+  expect(JSON.parse(replay ?? '{}')).toMatchObject({ composed });
 });
 
 test.each(['conv-1', null])(
@@ -244,6 +273,7 @@ describe('provider events on the live stream', () => {
       type: 'tool_call_update',
       toolCallId: 'call-1',
       status: 'failed',
+      refused: true,
       output: 'boom',
       exitCode: 1,
     },
@@ -261,13 +291,14 @@ describe('provider events on the live stream', () => {
         type: 'tool_call_update',
         toolCallId: 'call-1',
         status: 'failed',
+        refused: true,
         output: 'boom',
         exitCode: 1,
       },
     });
   });
 
-  test("reach only the run's own stream, never the dashboard or a parent conversation", () => {
+  test("reach only the run's own stream, never a parent conversation", () => {
     const emitted: Array<[string, string]> = [];
     const transport = {
       emitWorkflowEvent: (conversationId: string, event: string) => {
@@ -282,6 +313,9 @@ describe('provider events on the live stream', () => {
     try {
       emitter.emit(providerEvent);
       emitter.emit({ type: 'workflow_cancelled', runId: 'run-1', nodeId: 'n', reason: 'x' });
+      // A run with no conversation has no stream here: its frames reach the dashboard
+      // only from its stored rows, through DashboardEventPoller.
+      emitter.emit({ type: 'workflow_cancelled', runId: 'run-2', nodeId: 'n', reason: 'x' });
     } finally {
       unbridge();
       bridge.stop();
@@ -291,13 +325,14 @@ describe('provider events on the live stream', () => {
     expect(emitted.filter(([, type]) => type === 'workflow_provider_event')).toEqual([
       ['worker-conv', 'workflow_provider_event'],
     ]);
-    // Lifecycle frames still fan out everywhere.
+    // Lifecycle frames reach the run's conversation and its parent; the bridge never
+    // writes the dashboard stream, which the poller alone feeds from stored rows.
     expect(
       emitted
         .filter(([, type]) => type === 'workflow_status')
         .map(([c]) => c)
         .sort()
-    ).toEqual(['__dashboard__', 'parent-conv', 'worker-conv']);
+    ).toEqual(['parent-conv', 'worker-conv']);
   });
 });
 

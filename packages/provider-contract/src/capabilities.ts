@@ -16,6 +16,13 @@ export const providerCapabilitiesSchema = z.object({
    * while leaving the source unchanged. Omission means unsupported.
    */
   sessionFork: z.boolean().optional(),
+  /**
+   * Whether the provider can deliver an engine-written user message (`turnMessages`)
+   * into the live session while a turn runs, without interrupting it. The agent reads
+   * the message at its next step, so it cannot reach a tool call that never returns.
+   * Omission means unsupported.
+   */
+  turnMessages: z.boolean().optional(),
   mcp: z.boolean(),
   hooks: z.boolean(),
   skills: z.boolean(),
@@ -49,15 +56,26 @@ export const providerCapabilitiesSchema = z.object({
   renamedTools: z.record(z.string(), z.string()).readonly().optional(),
   /**
    * Structured-output guarantee tier for `output_format`:
-   *  - `'enforced'`    — SDK/backend grammar-constrains decoding (Claude, Codex,
-   *    OpenCode). The request path is native; Archon still validates post-parse
+   *  - `'enforced'`    — SDK/backend grammar-constrains decoding (Claude, Codex).
+   *    The request path is native; Archon still validates post-parse
    *    as a net for the refusal / `max_tokens`-truncation edges.
-   *  - `'best-effort'` — prompt-augmentation + repair + post-parse validate (Pi,
-   *    Copilot). No backend grammar; on a validation miss the executor re-asks up
-   *    to 3× (prompt + schema errors), then fails the node.
+   *  - `'best-effort'` — prompt-augmentation + repair + post-parse validate (Pi).
+   *    No backend grammar.
    *  - `false`         — the provider cannot produce structured output at all.
+   * Whether a miss is corrected is a separate fact: `structuredOutputCorrection`.
    */
   structuredOutput: z.union([z.literal('enforced'), z.literal('best-effort'), z.literal(false)]),
+  /**
+   * Whether Archon asks again, up to 3×, when a node's structured output is missing or
+   * fails its schema, and in which session. Omitted: Archon does not ask again; either
+   * the provider corrects itself (Claude's SDK retries internally) or the first miss
+   * fails the node.
+   *  - `'fresh-session'` — the correction runs in a throwaway session with the original
+   *    prompt plus the errors; the invalid turn never enters the node's thread (Pi).
+   *  - `'same-session'`  — the correction continues the session the failed answer ended
+   *    in with only the errors, so the agent's work in that session is kept (Codex).
+   */
+  structuredOutputCorrection: z.enum(['fresh-session', 'same-session']).optional(),
   /**
    * Whether the provider enforces OpenAI Structured Outputs strict-mode's
    * required-coverage rule: every key declared in `properties` MUST also

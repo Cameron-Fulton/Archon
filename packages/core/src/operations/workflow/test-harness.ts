@@ -9,7 +9,7 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { getRunArtifactsDirForRoot, getRunScratchDir } from '@archon/paths/archon-paths';
 import type { WorkflowRun } from '@archon/workflows/schemas/workflow-run';
-import type { DashboardWorkflowRun } from '../../schemas/workflow-run';
+import type { ListedWorkflowRun } from '../../schemas/workflow-run';
 import type { IWorkflowStore } from '@archon/workflows/store';
 import type { WorkflowOperationsDeps } from '../workflow-operations';
 import type { IIsolationStore } from '@archon/isolation';
@@ -82,7 +82,10 @@ export const mockLogger = {
   trace: mock(() => undefined),
 };
 export const mockCaptureApprovalResolved = mock(() => undefined);
+// The rest stays real: run scratch release loads `@archon/git`, which reads its paths here.
+const realPaths = await import('@archon/paths');
 mock.module('@archon/paths', () => ({
+  ...realPaths,
   captureApprovalResolved: mockCaptureApprovalResolved,
   createLogger: mock(() => mockLogger),
 }));
@@ -91,6 +94,8 @@ export const {
   createWorkflowOperations,
   AbandonOwnerNotStoppedError,
   CancelRefusedError,
+  PauseRefusedError,
+  ResumeRefusedError,
   describeAbandonOwner,
   assertAnswerable,
   assertApprovable,
@@ -99,7 +104,7 @@ export const {
   expectedGateForOccurrence,
   StaleGateAnswerError,
 } = await import('../workflow-operations');
-export const { isRunOwnedByThisProcess, isRunOwnerAnswering } = await import(
+export const { isRunOwnedByThisProcess, probeRunOwner } = await import(
   '../../services/run-live-owner'
 );
 export const isolationStore: IIsolationStore = {
@@ -116,11 +121,11 @@ export const isolationStore: IIsolationStore = {
   updateStatus: () => {
     throw new Error('Unexpected isolation update');
   },
-  withWorktreeRegistration: async () => {
-    throw new Error('Unexpected worktree removal');
+  readCheckoutHolder: () => {
+    throw new Error('Unexpected holder read');
   },
-  markWorktreeDestroyed: () => {
-    throw new Error('Unexpected isolation update');
+  withCheckoutRemoval: async () => {
+    throw new Error('Unexpected worktree removal');
   },
   updateMetadata: () => {
     throw new Error('unused');
@@ -136,10 +141,14 @@ export const store: WorkflowOperationsDeps['store'] = {
   persistWorkflowEvent: mockPersistWorkflowEvent,
   signalWorkflowWait: mock(async () => ({ signaled: true })),
   deleteWorkflowRun: mock(async () => undefined),
+  getCodebase: async () => null,
   getWorkflowRun: mockGetWorkflowRun,
   listWorkflowRuns: mockListWorkflowRuns,
   findWorkflowRunsByIdPrefix: async () => [],
   cancelWorkflowRun: mockCancelWorkflowRun,
+  requestOperatorPause: async () => {
+    throw new Error('Unexpected requestOperatorPause');
+  },
   cancelResumableRunsForConversation: mockCancelResumableRunsForConversation,
   findChildRuns: mockFindChildRuns,
   getRunAncestry: mockGetRunAncestry,
@@ -153,6 +162,17 @@ export const store: WorkflowOperationsDeps['store'] = {
   },
   deleteWorkflowNodeSessions: mockDeleteWorkflowNodeSessions,
 };
+export const operationsDeps: WorkflowOperationsDeps = {
+  getUserRole: async () => undefined,
+  store,
+  hostStore: { isolation: isolationStore },
+  requestDetachedRunStop: mockRequestDetachedRunStop,
+  isRunOwnedByThisProcess,
+  probeRunOwner,
+  reclaimRunWorktree: async () => ({ warnings: [] }),
+  reclaimContainerEnv: mockReclaimContainerEnv,
+  releaseRunResources: mockReleaseRunResources,
+};
 export const {
   approveWorkflow,
   rejectWorkflow,
@@ -163,18 +183,7 @@ export const {
   cancelWorkflow,
   abandonResumableRunsForConversation,
   resetWorkflowNodeSessions,
-} = createWorkflowOperations({
-  getUserRole: async () => undefined,
-  store,
-  hostStore: { isolation: isolationStore },
-  requestDetachedRunStop: mockRequestDetachedRunStop,
-  isRunOwnedByThisProcess,
-  isRunOwnerAnswering,
-  reclaimRunWorktree: async () => ({ warnings: [] }),
-  reclaimContainerEnv: mockReclaimContainerEnv,
-  releaseRunResources: mockReleaseRunResources,
-});
-
+} = createWorkflowOperations(operationsDeps);
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
@@ -189,6 +198,7 @@ export function makePausedRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun
     codebase_id: 'cb-1',
     status: 'paused',
     outcome: null,
+    completed_outcome: null,
     user_message: 'test',
     metadata: {
       approval: {
@@ -197,6 +207,7 @@ export function makePausedRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun
         type: 'approval',
       },
     },
+    active_phase_started_at: null,
     started_at: new Date(),
     completed_at: null,
     last_activity_at: null,
@@ -206,6 +217,8 @@ export function makePausedRun(overrides: Partial<WorkflowRun> = {}): WorkflowRun
     adopted_from_run_id: null,
     output_root: null,
     checkout_baseline: null,
+    files_retired_at: null,
+    item_id: null,
     ...overrides,
   };
 }
@@ -232,22 +245,18 @@ export function makeRunWithScratch(
   return { run, checkout };
 }
 
-export function makeDashboardRun(
-  overrides: Partial<DashboardWorkflowRun> = {}
-): DashboardWorkflowRun {
+export function makeDashboardRun(overrides: Partial<ListedWorkflowRun> = {}): ListedWorkflowRun {
   return {
     ...makePausedRun(),
     codebase_name: 'Archon',
+    item_key: null,
+    item_title: null,
+    start_origin: null,
     platform_type: 'cli',
     worker_platform_id: null,
     parent_platform_id: null,
     active_nodes: [],
-    current_step_name: null,
-    total_steps: null,
-    current_step_status: null,
-    agents_completed: null,
-    agents_failed: null,
-    agents_total: null,
+    queued_nodes: [],
     ...overrides,
   };
 }

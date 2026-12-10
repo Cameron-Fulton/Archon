@@ -24,7 +24,7 @@ Workflows are YAML files discovered from `.archon/workflows/` (recursively) plus
 - **Used by**: Router prompt — this is the primary signal the AI uses to select a workflow. Include `Use when:` and `NOT for:` sections.
 
 ### `provider` (optional)
-- **Type**: any registered provider id — `'claude'` | `'codex'` | `'pi'` | `'copilot'` | `'opencode'`
+- **Type**: any registered provider id — `'claude'` | `'codex'` | `'pi'`, or a provider plugin's id
   (validated at load against the registry, so the list follows what is registered)
 - **Default**: falls back to `.archon/config.yaml` assistants default (Claude)
 
@@ -36,10 +36,9 @@ Workflows are YAML files discovered from `.archon/workflows/` (recursively) plus
 
 ### `effort` (optional)
 - **Type**: `'minimal'` | `'low'` | `'medium'` | `'high'` | `'xhigh'` | `'max'`
-- **Applies to**: every provider with a reasoning control (Claude, Codex, Pi, Copilot).
+- **Applies to**: every provider with a reasoning control (Claude, Codex, Pi).
   Pi takes all six; the others clamp a rung their SDK lacks to the nearest one
-  they have (`max` → `xhigh` on Codex/Copilot; `minimal` → `low` on
-  Claude/Copilot). OpenCode has none.
+  they have (`max` → `xhigh` on Codex; `minimal` → `low` on Claude).
 - **Also valid per-node**, where it overrides the workflow-level value.
 
 ### `modelReasoningEffort` (was Codex-only) — DEPRECATED
@@ -296,9 +295,9 @@ Four rules enforced at `loader.ts:370-439`:
 
 | File | Mode | Key Features |
 |------|------|-------------|
-| `sdlc/ship/archon-ship-block.yaml` | `nodes:` | `include:` composition, `when:` routing on structured output, `trigger_rule: none_failed_min_one_success` |
-| `sdlc/review/archon-review-block.yaml` | `nodes:` | Parallel `command:` fan-out with `context: fresh`, conditional lenses, `script:` publish |
-| `sdlc/deliver/archon-deliver-block.yaml` | `nodes:` | Composed delivery tail, bounded correction loop, `script:` gates |
+| `sdlc/ship/archon-ship.yaml` | `nodes:` | `include:` composition, `when:` routing on structured output, `trigger_rule: none_failed_min_one_success` |
+| `sdlc/review/archon-review.yaml` | `nodes:` | Parallel `command:` fan-out with `context: fresh`, conditional lenses, `script:` publish |
+| `sdlc/deliver/archon-deliver.yaml` | `nodes:` | Composed delivery tail, bounded correction loop, `script:` gates |
 
 ---
 

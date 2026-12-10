@@ -1,7 +1,28 @@
 import { describe, expect, test } from 'bun:test';
-import { addResultUsage, mergeTokenUsage, type TokenUsage } from './result';
+import { addResultUsage, mergeTokenUsage, reportedCostUsd, type TokenUsage } from './result';
 
 describe('mergeTokenUsage', () => {
+  test('preserves request boundaries and marks a mixed breakdown incomplete', () => {
+    const call = { provider: 'foundry', model: 'gpt-6.1-sol', input: 200000, output: 10 };
+    const complete = mergeTokenUsage([
+      { input: 200000, output: 10, calls: [call] },
+      { input: 200000, output: 10, calls: [call] },
+    ]);
+    expect(complete?.input).toBe(400000);
+    expect(complete?.calls).toEqual([call, call]);
+    expect(complete?.callsPartial).toBeUndefined();
+    const mixed = mergeTokenUsage([complete!, { input: 20, output: 1 }]);
+    expect(mixed?.callsPartial).toBe(true);
+    expect(mergeTokenUsage([mixed!])?.callsPartial).toBe(true);
+  });
+  test('keeps callsPartial when no contribution has calls', () => {
+    const merged = mergeTokenUsage([
+      { input: 5, output: 1, callsPartial: true },
+      { input: 7, output: 2 },
+    ]);
+    expect(merged).toEqual({ input: 12, output: 3, callsPartial: true });
+    expect(mergeTokenUsage([{ input: 5, output: 1 }])).toEqual({ input: 5, output: 1 });
+  });
   test('returns undefined for no contributions', () => {
     expect(mergeTokenUsage([])).toBeUndefined();
   });
@@ -79,15 +100,6 @@ describe('mergeTokenUsage', () => {
     });
   });
 
-  test('does not flag a single complete contribution', () => {
-    expect(mergeTokenUsage([{ input: 10, output: 1, cacheRead: 5, cacheWrite: 1 }])).toEqual({
-      input: 10,
-      output: 1,
-      cacheRead: 5,
-      cacheWrite: 1,
-    });
-  });
-
   test('ignores total and cost rather than half-aggregating them', () => {
     const merged = mergeTokenUsage([
       { input: 10, output: 1, total: 11, cost: 0.5 },
@@ -135,7 +147,33 @@ describe('addResultUsage', () => {
     expect(addResultUsage({ tokens: prior }, { tokens })).toEqual({ tokens: prior });
   });
 
-  test('a non-finite cost contributes nothing', () => {
-    expect(addResultUsage({ cost: 0.1 }, { cost: Number.NaN })).toEqual({ cost: 0.1 });
+  test.each([-0.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'a cost of %p contributes nothing',
+    cost => {
+      expect(addResultUsage({}, { cost })).toEqual({});
+      expect(addResultUsage({ cost: 1 }, { cost })).toEqual({ cost: 1 });
+    }
+  );
+
+  test('a zero cost counts as zero', () => {
+    expect(addResultUsage({}, { cost: 0 })).toEqual({ cost: 0 });
+  });
+});
+
+describe('reportedCostUsd', () => {
+  test.each([0, 1.25])('counts %p', cost => {
+    expect(reportedCostUsd(cost)).toBe(cost);
+  });
+
+  test.each([
+    -0.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    '1',
+    undefined,
+    null,
+  ])('rejects %p', value => {
+    expect(reportedCostUsd(value)).toBeUndefined();
   });
 });

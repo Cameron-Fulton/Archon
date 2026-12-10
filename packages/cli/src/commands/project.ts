@@ -1,23 +1,44 @@
+import { resolve } from 'node:path';
 import { projectKeyForCodebase } from '@archon/paths';
+import { maskRemoteCredentials } from '@archon/paths/git-remote';
 import { loadConfig } from '@archon/core/config/config-loader';
 import { toSafeProjectConfig } from '@archon/core/config';
-import type { IWorkflowHostStore } from '@archon/core/workflows/host-store';
-import { matchProjectClaim } from '../utils/project-selector';
+import type { Codebase } from '@archon/core/schemas/codebase';
+import type { IWorkflowHostStore, WorkflowHost } from '@archon/core/workflows/host-store';
+import {
+  ambiguousProjectNameMessage,
+  resolveProjectReference,
+} from '@archon/core/services/project-reference';
 import { writeJsonLine, writeStderr, writeStdout } from '../utils/stdout';
 
-const USAGE = 'Usage: archon project list|config <id|name> [--json]';
+const USAGE =
+  'Usage: archon project list|add [path] [--folder] [--base-branch <name>]|config <id|name> [--json]';
 
-/** `archon project <args>`: `list`, or `config <id|name>`. */
-export async function projectCommand(args: string[], json?: boolean): Promise<number> {
-  const [subcommand, selector] = args;
+export interface ProjectCommandOptions {
+  json?: boolean;
+  /** The invocation directory (`--cwd`, else the process cwd); `add` resolves its path against it. */
+  cwd: string;
+  folder?: boolean;
+  baseBranch?: string;
+}
+
+/** `archon project <args>`: `list`, `add [path]`, or `config <id|name>`. */
+export async function projectCommand(args: string[], opts: ProjectCommandOptions): Promise<number> {
+  const { json } = opts;
+  const [subcommand, operand] = args;
   const valid =
     (subcommand === 'list' && args.length === 1) ||
-    (subcommand === 'config' && args.length === 2 && selector);
+    (subcommand === 'add' && args.length <= 2) ||
+    (subcommand === 'config' && args.length === 2 && operand);
   if (!valid) return await refuse(USAGE, json);
+  if (opts.baseBranch !== undefined && !opts.baseBranch.trim())
+    return await refuse('Error: --base-branch requires a nonempty branch name.', json);
   const { createCliWorkflowHost } = await import('../utils/workflow-host');
   const host = await createCliWorkflowHost();
   if (subcommand === 'list') return projectListCommand(host.records.codebases, { json });
-  return projectConfigCommand(host.records.codebases, selector, { json });
+  if (subcommand === 'add')
+    return projectAddCommand(host, { ...opts, path: resolve(opts.cwd, operand ?? '.') });
+  return projectConfigCommand(host.records.codebases, operand, { json });
 }
 
 async function refuse(message: string, json?: boolean): Promise<1> {
@@ -35,10 +56,7 @@ export async function projectListCommand(
   codebases: Pick<IWorkflowHostStore['codebases'], 'listCodebases'>,
   opts: { json?: boolean }
 ): Promise<number> {
-  const projects = (await codebases.listCodebases()).map(codebase => ({
-    ...codebase,
-    key: projectKeyForCodebase(codebase, codebase.default_cwd),
-  }));
+  const projects = (await codebases.listCodebases()).map(withKey);
   if (opts.json) {
     await writeJsonLine({ projects });
     return 0;
@@ -56,6 +74,68 @@ export async function projectListCommand(
   return 0;
 }
 
+/** A project row as `project list` and `project add` print it. */
+function withKey(codebase: Codebase): Codebase & { key: string } {
+  return {
+    ...codebase,
+    repository_url: codebase.repository_url && maskRemoteCredentials(codebase.repository_url),
+    key: projectKeyForCodebase(codebase, codebase.default_cwd),
+  };
+}
+
+/**
+ * `archon project add [path]`: register a project before its first run, by the
+ * one registration rule the API and chat use. A repository subdirectory registers
+ * the repository root; a directory that is not a git checkout needs `--folder`.
+ * A repeat changes nothing and exits 0.
+ */
+export async function projectAddCommand(
+  host: WorkflowHost,
+  opts: { path: string; json?: boolean; folder?: boolean; baseBranch?: string }
+): Promise<number> {
+  const { registerLocalProject } = await import('@archon/core/handlers/register-local-project');
+  const codebases = host.records.codebases;
+  let codebase: Codebase | null;
+  let registered: boolean;
+  try {
+    const registration = await registerLocalProject(codebases, {
+      path: opts.path,
+      folder: opts.folder,
+      baseBranch: opts.baseBranch,
+    });
+    if (registration.status === 'not_a_repository') {
+      // The absolute path keeps the recovery command on the same target from any directory.
+      const quoted = `'${opts.path.replaceAll("'", `'\\''`)}'`;
+      return await refuse(
+        'Error: Not in a git repository.\n' +
+          `Register this directory as a folder project: run archon project add ${quoted} --folder.`,
+        opts.json
+      );
+    }
+    codebase = await codebases.getCodebase(registration.result.codebaseId);
+    registered = !registration.result.alreadyExisted;
+  } catch (error) {
+    return await refuse(`Error: ${(error as Error).message}`, opts.json);
+  }
+  if (!codebase)
+    return await refuse('Error: The registered project could not be read back.', opts.json);
+  const project = withKey(codebase);
+  if (opts.json) {
+    await writeJsonLine({ project, registered });
+    return 0;
+  }
+  console.log(
+    registered
+      ? `Registered project ${project.name}.`
+      : `Project ${project.name} is already registered; nothing changed.`
+  );
+  console.log(`ID:   ${project.id}`);
+  console.log(`Kind: ${project.kind}`);
+  console.log(`Key:  ${project.key}`);
+  console.log(`Path: ${project.default_cwd}`);
+  return 0;
+}
+
 /**
  * `archon project config <id|name>`: one registered project's merged config, its
  * own `.archon/config.yaml` included: the view `GET /api/codebases/{id}/config`
@@ -68,13 +148,20 @@ export async function projectConfigCommand(
   selector: string,
   opts: { json?: boolean }
 ): Promise<number> {
-  let id: string | undefined;
+  let claims: Awaited<ReturnType<typeof codebases.listCodebaseClaims>>;
   try {
-    id = matchProjectClaim(await codebases.listCodebaseClaims(), selector)?.id;
+    claims = await codebases.listCodebaseClaims();
   } catch (error) {
     return await refuse(`Error: ${(error as Error).message}`, opts.json);
   }
-  const codebase = id ? await codebases.getCodebase(id) : null;
+  const reference = resolveProjectReference(claims, selector);
+  if (reference.kind === 'ambiguous')
+    return await refuse(
+      `Error: ${ambiguousProjectNameMessage(selector, reference.candidates)}`,
+      opts.json
+    );
+  const codebase =
+    reference.kind === 'found' ? await codebases.getCodebase(reference.project.id) : null;
   if (!codebase) {
     return await refuse(
       `Error: Project '${selector}' is not registered. Use archon project list to find one.`,

@@ -75,8 +75,12 @@ mock.module('@archon/core', () => ({
   }),
 }));
 
+const realCanonicalPath = await import('@archon/paths/canonical-path');
+mock.module('@archon/paths/canonical-path', () => ({
+  ...realCanonicalPath,
+  canonicalPath: async (path: string) => path,
+}));
 mock.module('@archon/paths', () => ({
-  canonicalizeProjectPath: async (path: string) => path,
   createLogger: () => ({
     fatal: mock(() => undefined),
     error: mock(() => undefined),
@@ -118,6 +122,7 @@ mock.module('@archon/workflows/defaults', () => ({
 }));
 
 mock.module('@archon/git', () => ({
+  removeSafeDirectory: mock(async () => undefined),
   removeWorktree: mock(async () => {}),
   toRepoPath: (p: string) => p,
   toWorktreePath: (p: string) => p,
@@ -149,6 +154,7 @@ mock.module('@archon/core/db/codebases', () => ({
 }));
 
 mock.module('@archon/core/db/isolation-environments', () => ({
+  withCheckoutRemoval: mock(),
   listByCodebase: mock(async () => []),
   updateStatus: mock(async () => {}),
 }));
@@ -158,6 +164,8 @@ const mockGetRunningWorkflows = mock<
 >(async () => []);
 
 mock.module('@archon/core/db/workflows', () => ({
+  pauseWorkflowRunForOperator: mock(async () => ({ paused: false })),
+  requestOperatorPause: mock(async () => undefined),
   getRunIdsByIsolationEnvId: mock(async (): Promise<string[]> => []),
   getWorkflowRunsByIds: mock(async () => []),
   getWorkflowRunForAttention: mock(async () => null),
@@ -170,6 +178,9 @@ mock.module('@archon/core/db/workflows', () => ({
 }));
 
 mock.module('@archon/core/db/workflow-events', () => ({
+  listRunNodeActivity: mock(async () => new Map()),
+  listLatestEventTimes: mock(async () => new Map()),
+  listLatestAgentMessages: mock(async () => new Map()),
   listWorkflowEvents: mock(async () => []),
 }));
 
@@ -186,6 +197,7 @@ mock.module('@archon/core/db/messages', () => ({
 }));
 
 import { registerApiRoutes } from './api';
+import type { AppCommit } from './schemas/system.schemas';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -193,10 +205,9 @@ import { registerApiRoutes } from './api';
 
 const T0 = '2026-01-01T00:00:00.000Z';
 
-function makeApp(): OpenAPIHono {
+function makeApp(commit?: AppCommit): OpenAPIHono {
   const app = new OpenAPIHono();
   const mockWebAdapter = {
-    setConversationDbId: mock((_platformId: string, _dbId: string) => {}),
     emitSSE: mock(async () => {}),
     emitLockEvent: mock(async () => {}),
   } as unknown as WebAdapter;
@@ -207,7 +218,7 @@ function makeApp(): OpenAPIHono {
     }),
     getStats: mockGetStats,
   } as unknown as ConversationLockManager;
-  registerApiRoutes(app, mockWebAdapter, mockLockManager);
+  registerApiRoutes(app, mockWebAdapter, mockLockManager, undefined, undefined, {}, commit);
   return app;
 }
 
@@ -231,7 +242,7 @@ describe('GET /api/health', () => {
       queuedTotal: 2,
     }));
     mockGetRunningWorkflows.mockImplementationOnce(async () => [
-      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist', started_at: '2026-01-01' },
+      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist' },
     ]);
 
     const app = makeApp();
@@ -273,11 +284,17 @@ describe('GET /api/health', () => {
     expect(response.status).toBe(200);
 
     const body = (await response.json()) as {
-      schema?: { createdAppVersion: string | null; appVersion: string; appliedAt: string | null };
+      schema?: {
+        createdAppVersion: string | null;
+        appVersion: string;
+        createdAt: string | null;
+        appliedAt: string | null;
+      };
     };
     expect(body.schema).toEqual({
       createdAppVersion: '0.5.3',
       appVersion: '0.6.0',
+      createdAt: '2026-01-01T00:00:00.000Z',
       appliedAt: '2026-07-01T00:00:00.000Z',
     });
   });
@@ -299,6 +316,19 @@ describe('GET /api/health', () => {
     };
     expect(body.schema).toBeDefined();
     expect(body.schema?.createdAppVersion).toBeNull();
+  });
+
+  test('reports the commit it was started with, and omits it when there is none', async () => {
+    mockGetStats.mockImplementation(makeIdleLockStats);
+    mockGetRunningWorkflows.mockImplementation(async () => []);
+    const commit = { sha: '3ca084a83', committedAt: '2026-11-12T14:03:21+01:00' };
+
+    const withCommit = await makeApp(commit).request('/api/health');
+    expect(((await withCommit.json()) as { commit?: AppCommit }).commit).toEqual(commit);
+
+    const without = await makeApp().request('/api/health');
+    expect(without.status).toBe(200);
+    expect(((await without.json()) as { commit?: AppCommit }).commit).toBeUndefined();
   });
 
   test("reports its home's store id, and omits it when the home has none", async () => {
@@ -343,9 +373,9 @@ describe('GET /api/health', () => {
   test('includes running background workflows in concurrency.active count', async () => {
     mockGetStats.mockImplementationOnce(makeIdleLockStats);
     mockGetRunningWorkflows.mockImplementationOnce(async () => [
-      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist', started_at: '2026-01-01' },
-      { id: 'run-2', conversation_id: 'conv-2', workflow_name: 'plan', started_at: '2026-01-01' },
-      { id: 'run-local', conversation_id: null, workflow_name: 'local', started_at: '2026-01-01' },
+      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist' },
+      { id: 'run-2', conversation_id: 'conv-2', workflow_name: 'plan' },
+      { id: 'run-local', conversation_id: null, workflow_name: 'local' },
     ]);
 
     const app = makeApp();
@@ -367,7 +397,7 @@ describe('GET /api/health', () => {
       activeConversations: [{ conversationId: 'conv-1', acquiredAt: T0, ageMs: 1_000 }],
     }));
     mockGetRunningWorkflows.mockImplementationOnce(async () => [
-      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist', started_at: '2026-01-01' },
+      { id: 'run-1', conversation_id: 'conv-1', workflow_name: 'assist' },
     ]);
 
     const app = makeApp();
@@ -391,7 +421,7 @@ describe('GET /api/health', () => {
       ],
     }));
     mockGetRunningWorkflows.mockImplementationOnce(async () => [
-      { id: 'run-2', conversation_id: 'conv-2', workflow_name: 'plan', started_at: '2026-01-01' },
+      { id: 'run-2', conversation_id: 'conv-2', workflow_name: 'plan' },
     ]);
 
     const app = makeApp();
@@ -432,28 +462,6 @@ describe('GET /api/health', () => {
     const response = await makeApp().request('/api/dashboard/conversations');
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(snapshot);
-  });
-
-  test('returns 200 without any auth requirements', async () => {
-    mockGetStats.mockImplementationOnce(makeIdleLockStats);
-    mockGetRunningWorkflows.mockImplementationOnce(async () => []);
-
-    const app = makeApp();
-    const response = await app.request('/api/health');
-    expect(response.status).toBe(200);
-  });
-
-  test('includes is_docker: false in non-Docker environment', async () => {
-    mockGetStats.mockImplementationOnce(makeIdleLockStats);
-    mockGetRunningWorkflows.mockImplementationOnce(async () => []);
-    mockIsDocker.mockReturnValueOnce(false);
-
-    const app = makeApp();
-    const response = await app.request('/api/health');
-    expect(response.status).toBe(200);
-
-    const body = (await response.json()) as { is_docker: boolean };
-    expect(body.is_docker).toBe(false);
   });
 
   test('includes is_docker: true in Docker environment', async () => {

@@ -1,12 +1,14 @@
 import type { createProviderLimitDeadlineResolver } from '../executor-shared';
+import { nodeInvocationKey } from '../node-record-reader';
 import type { ContainerPauseBoundary } from './pause';
 import type { InteractionAdmission } from '../interaction-admission';
 import { newNodeInvocation, startNodeExecution } from '../node-execution';
 import { observeCheckout } from '../checkout-observation';
-import { buildAiNodeEnvironment } from '../exec-environment';
+import { buildAiNodeEnvironment, hostCliEnvironment } from '../exec-environment';
 import type { NodeExecutionResult } from '../node-record-serialization';
-import type { NodeExecutionRecord, NodeInvocation } from '../schemas/node-execution';
+import type { FanOutFrame, NodeExecutionRecord, NodeInvocation } from '../schemas/node-execution';
 import type { CheckoutObservation } from '../schemas/checkout-observation';
+import type { ReturnsCheckout } from '../run-result';
 import type { createRunToolCallAttention } from '../tool-call-attention';
 import type { WorkflowSourceRoots } from '../workflow-source';
 import type { WorkflowPack } from '../schemas/pack-settings';
@@ -23,9 +25,14 @@ import type {
   WorkflowNodeSession,
   WorkflowRun,
 } from '../schemas';
-import { isNodeContextResume, type NodeContext } from '../schemas';
 import type { DagResumeSnapshot, PersistedNodeOutput, PriorFailedNode } from '../store';
+import type { ReplayPlan } from './replay-plan';
 import type { RunBudgetLedger } from '../run-budget';
+import {
+  isExportedSessionKey,
+  type NamedSessionRecord,
+  type ResumeLineage,
+} from './resume-lineage';
 import type { ModelAliasPreset, ResolvedAiProfile, TierName } from '../model-validation';
 import type { ExecutionContext, ProviderCapabilities, TokenUsage } from '@archon/provider-contract';
 import type { LoopBodyScope } from './loop-scope';
@@ -62,6 +69,10 @@ export interface LayerNodeResult {
   nodeId: string;
   output: NodeExecutionResult;
   sessionProvider?: string;
+  /** The model the node resolved to, when it resolved one; recorded with its session. */
+  sessionModel?: string;
+  /** For a named resume: what its session records on its cursor (`namedStart`). */
+  sessionRecord?: NamedSessionRecord;
 }
 
 /**
@@ -73,6 +84,11 @@ export interface LayerNodeResult {
  */
 export interface PersistScope {
   key: string;
+  /**
+   * The run's workflow, captured when the scope opens. A loop_group body context names
+   * its group in `workflowName`, so rows are read and written under this name instead.
+   */
+  workflowName: string;
   sessionsAtStart: Promise<readonly WorkflowNodeSession[]>;
 }
 
@@ -100,6 +116,14 @@ export interface RunInputs {
   aiProfile?: ResolvedAiProfile;
   workflowPreset?: ModelAliasPreset;
   artifactsDir: string;
+  /**
+   * The run holds its registered worktree alone, so a `mutates_checkout: false` node
+   * whose only change is new untracked files has them moved out instead of failing
+   * (#6750). Computed once per run pass by `executeWorkflow` and read by the top-level
+   * walk only: a loop_group body or composed fan-out instance can run beside other nodes
+   * that write the same checkout, so neither context carries it.
+   */
+  guardedScratchCleanup?: boolean;
   /**
    * `$STATE_DIR` — the per-PROJECT cross-run state directory (#2200), shared by
    * every workflow in the project and pre-created by the executor. A run-level
@@ -143,6 +167,12 @@ export interface RunDerived {
   workflowLevelOptions: WorkflowLevelOptions;
   /** Cross-run session persistence for this run, or undefined to skip. */
   persistScope: PersistScope | undefined;
+  /**
+   * The run's item scope (`item:<item_id>`) that `context: same` nodes continue from and
+   * write to, or undefined when the run has no item or no node could use it. Forwarded
+   * unchanged into loop_group bodies and composed fan-out instances.
+   */
+  itemScope: PersistScope | undefined;
   /** Workflow-level default for per-node `persist_session` (opt-in). */
   workflowPersistSessions: boolean;
   /**
@@ -155,6 +185,13 @@ export interface RunDerived {
    * (which also run with `persistScope: undefined`).
    */
   scopeArtifactsDir: string | undefined;
+  /**
+   * The top-level `returns:` node, and the checkout sampled when it completed in this pass:
+   * what its result was given at (#5769). Undefined when the workflow declares no
+   * `returns:`. Shared by reference, so nested contexts inherit it; only the top-level
+   * DAG (empty `stepNamePrefix`) samples into it.
+   */
+  returnsCheckout?: ReturnsCheckout;
 }
 
 /**
@@ -204,12 +241,6 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   /** Prior body outputs available to a loop-group iteration's `when:` conditions. */
   loopPrevOutputs?: ReadonlyMap<string, NodeOutput>;
   /**
-   * Awaited after a complete layer has been aggregated and before lifecycle status is
-   * observed. The top-level DAG uses this to durably capture authored run state at
-   * the first point it exists; loop_group bodies have no run-level hook.
-   */
-  afterLayer?: () => Promise<void>;
-  /**
    * Finish an already-claimed deterministic subgraph when a sibling pauses the parent.
    * Composed fan-out bodies set this after their durable start claim: load-time
    * validation proves they cannot create the pause themselves, and finishing the outer
@@ -217,6 +248,11 @@ export interface RunLayersContext extends RunInputs, RunDerived {
    * deletion still stop between layers, and unclaimed instances still cannot start.
    */
   claimedWorkPausePolicy?: ClaimedWorkPausePolicy;
+  /**
+   * What this pass does with each node of `layers`: reuse, replay a failure, run, or decide
+   * live. Run-start preflight checks the same plan, so a node it did not check never dispatches.
+   */
+  replayPlan: ReplayPlan;
   /** Resume cache: node ids that completed in a prior run (top-level only; undefined for body). */
   priorCompletedNodes?: Map<string, PersistedNodeOutput>;
   /**
@@ -225,12 +261,19 @@ export interface RunLayersContext extends RunInputs, RunDerived {
    */
   replayedFailures?: ReadonlyMap<string, PriorFailedNode>;
   nodeSessionHandles?: Map<string, SequentialSessionCursor>;
-  namedResumeSourceIds?: ReadonlySet<string>;
+  /** Nodes whose completed session a later named resume may fork; see `collectForkableSessionNodes`. */
+  forkableSessionNodeIds?: ReadonlySet<string>;
+  /**
+   * Inside a loop_group body: per source outside the body, the lineage the group was
+   * reached with, which a body owner's first turn continues. Undefined at top level.
+   */
+  resumeEntryLineages?: ReadonlyMap<string, ResumeLineage>;
   bodySessionCursors?: Map<string, SessionCursor>;
   bodySessionCursorAncestry?: Map<string, Map<string, SessionCursor>>;
   /** Sequential-session threading cursor (mutated by runLayers). Provider-tagged so the
    *  session is only threaded into nodes that resolve to the SAME provider (#1992). */
   lastSequentialSession: SequentialSessionCursor | undefined;
+  getReportedBoundaryErrors: () => Promise<Set<string>>;
   /**
    * Provider/model conflicts already reported to the user this run, keyed
    * `declared|resolved|modelRef`. A conflict the author wrote once at workflow level is
@@ -248,6 +291,8 @@ export interface RunLayersContext extends RunInputs, RunDerived {
   stepNamePrefix: string;
   /** Complete runtime loop_group lineage for typed body artifacts; empty at top level. */
   loopGroupPath: NodeArtifactLoopFrame[];
+  /** The composed fan-out instances this walk runs in, outermost first; empty outside one. */
+  fanOutPath: readonly FanOutFrame[];
   /**
    * One {@link LoopBodyScope} per enclosing loop_group iteration, outermost first; empty
    * outside a loop_group body. Every body node template resolves its `$LOOP_PREV.*` and
@@ -287,7 +332,7 @@ export function beginExecution(
     checkoutStart?: CheckoutObservation;
   } = {}
 ): NodeExecutionRecord {
-  let invocation = ctx.nodeInvocation ?? newNodeInvocation(ctx.loopGroupPath);
+  let invocation = ctx.nodeInvocation ?? newWalkInvocation(ctx);
   if (options.checkoutStart !== undefined && invocation.checkoutStart === undefined) {
     invocation = { ...invocation, checkoutStart: options.checkoutStart };
   }
@@ -301,6 +346,19 @@ export function beginExecution(
   });
   ctx.currentExecution = execution;
   return execution;
+}
+
+/** A new invocation of a node in this walk, naming the loop frames and instances it runs in. */
+function newWalkInvocation(
+  ctx: Pick<RunLayersContext, 'loopGroupPath' | 'fanOutPath'>
+): NodeInvocation {
+  return { ...newNodeInvocation(ctx.loopGroupPath), fanOutPath: [...ctx.fanOutPath] };
+}
+
+/** The invocation a node of this walk runs under: one a prior pass left unfinished, or new. */
+export function walkInvocation(ctx: RunLayersContext, nodeId: string): NodeInvocation {
+  const key = nodeInvocationKey(ctx.stepNamePrefix + nodeId, ctx.loopGroupPath);
+  return ctx.unfinishedInvocations?.get(key)?.invocation ?? newWalkInvocation(ctx);
 }
 
 /**
@@ -320,20 +378,20 @@ export function aiNodeEnvironment(
 ): Record<string, string> {
   return buildAiNodeEnvironment(
     execution,
-    ctx.execContext.kind === 'host' ? process.env.ARCHON_CLI_COMMAND : undefined
+    hostCliEnvironment(ctx.execContext, ctx.config.envVars ?? {})
   );
 }
 
 /**
- * The checkpoint through which a node another node names in `context: { resume }` records
- * its provider session as soon as the provider reports it. Undefined for every other node.
+ * The checkpoint through which a node whose session a named resume may fork records its
+ * provider session as soon as the provider reports it. Undefined for every other node.
  */
 export function sessionCheckpoint(
   ctx: RunLayersContext,
   node: DagNode,
   provider: string
 ): SessionCheckpoint | undefined {
-  if (ctx.nodeSessionHandles === undefined || ctx.namedResumeSourceIds?.has(node.id) !== true) {
+  if (ctx.nodeSessionHandles === undefined || ctx.forkableSessionNodeIds?.has(node.id) !== true) {
     return undefined;
   }
   return async (sessionId: string): Promise<void> => {
@@ -347,13 +405,14 @@ export function sessionCheckpoint(
 }
 
 /**
- * A loop_group body node that resumes a source outside its own body owns a private
- * session cursor continued across iterations. A same-body source is forked afresh in
- * every iteration, so its consumer never owns a cursor.
+ * The session a named resume in this scope may fork under `key`: a completed node's, or a
+ * group's export. Inside a body an export lives with the owner cursors, which every pause
+ * persists; an owner's own cursor is never found this way, so a body walk sees only the
+ * turns of the current iteration.
  */
-export function ownsBodySessionCursor(
-  node: { context?: NodeContext },
-  bodyNodeIds: ReadonlySet<string>
-): boolean {
-  return isNodeContextResume(node.context) && !bodyNodeIds.has(node.context.resume);
+export function forkableHandle(ctx: RunLayersContext, key: string): SessionCursor | undefined {
+  return (
+    ctx.nodeSessionHandles?.get(key) ??
+    (isExportedSessionKey(key) ? ctx.bodySessionCursors?.get(key) : undefined)
+  );
 }

@@ -1,3 +1,4 @@
+import { makeContinuationRun } from '../test-support/workflow-continuation-fixture';
 import * as chatScope from '../workflow-scope';
 import {
   mockCreateWorkflowEvent,
@@ -66,8 +67,10 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       codebase_id: 'cb-1',
       status: 'completed',
       outcome: null,
+      completed_outcome: null,
       user_message: 'task',
       metadata: {},
+      active_phase_started_at: null,
       started_at: new Date(),
       completed_at: null,
       last_activity_at: null,
@@ -77,6 +80,8 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       adopted_from_run_id: null,
       output_root: null,
       checkout_baseline: null,
+      files_retired_at: null,
+      item_id: null,
     };
     try {
       const undashedId = FULL_ID.replaceAll('-', '');
@@ -114,7 +119,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
         find.mockClear();
         find.mockResolvedValueOnce([]).mockResolvedValueOnce(matches);
         await expect(resolveRunIdArg(host, undashedId, '/repo')).rejects.toThrow(
-          'selected project'
+          ' in this project'
         );
         expect(find.mock.calls).toEqual([
           [undashedId, 'cb-1'],
@@ -127,7 +132,16 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
           () => workflowGetCommand(host, FULL_ID, json, undefined, '/repo'),
           () => workflowWaitCommand(host, FULL_ID, json, '/repo'),
           () => workflowArtifactsCommand(host, [FULL_ID], { json, cwd: '/repo' }),
-          () => workflowAnswerCommand(host, FULL_ID, 'occurrence', [], 'answer', json, '/repo'),
+          () =>
+            workflowAnswerCommand(
+              host,
+              FULL_ID,
+              'occurrence',
+              { choose: [] },
+              'answer',
+              json,
+              '/repo'
+            ),
           () => workflowAbandonCommand(host, FULL_ID, json, '/repo'),
           () => workflowCancelCommand(host, FULL_ID, json, '/repo'),
           ...[false, true].flatMap(detach => [
@@ -146,7 +160,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
         const before = find.mock.calls.length;
         const result = await command().catch((error: unknown) => {
           if (!(error instanceof Error)) throw error;
-          expect(error.message).toContain('selected project');
+          expect(error.message).toContain(' in this project.');
           return 1;
         });
         expect(result).toBe(1);
@@ -155,9 +169,9 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       }
       await expect(
         workflowEventEmitCommand(host, FULL_ID, 'workflow_completed', {}, '/repo')
-      ).rejects.toThrow('selected project');
+      ).rejects.toThrow(' in this project.');
       await expect(resolveAttentionRunId(host, FULL_ID, '/repo')).rejects.toThrow(
-        'selected project'
+        ' in this project.'
       );
       for (const options of [{ adoptRunId: FULL_ID }, { supersedesRunId: FULL_ID }]) {
         await expect(
@@ -171,11 +185,13 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
             created_at: new Date(),
             updated_at: new Date(),
           })
-        ).rejects.toThrow('selected project');
+        ).rejects.toThrow(' in this project.');
       }
       expect(host.deps.store.getWorkflowRun).not.toHaveBeenCalled();
       find.mockResolvedValueOnce([run, { ...run, id: FULL_ID + '-other' }]);
-      await expect(resolveRunIdArg(host, '0b1ee8da', '/repo')).rejects.toThrow('selected project');
+      await expect(resolveRunIdArg(host, '0b1ee8da', '/repo')).rejects.toThrow(
+        `Run id '0b1ee8da' matches 2 runs in this project: ${FULL_ID}, ${FULL_ID}-other.`
+      );
       scopeSpy.mockReturnValue('');
       await expect(resolveRunIdArg(host, FULL_ID, '/repo')).rejects.toThrow(
         'must name a registered project'
@@ -202,6 +218,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       workflow_name: 'implement',
       status: 'completed',
       working_path: '/tmp/wt',
+      active_phase_started_at: null,
       started_at: new Date(),
       metadata: {},
     });
@@ -227,6 +244,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       workflow_name: 'implement',
       status: 'completed',
       working_path: '/tmp/wt',
+      active_phase_started_at: null,
       started_at: new Date(),
       metadata: {},
     });
@@ -254,6 +272,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
       workflow_name: 'implement',
       status: 'completed',
       working_path: '/tmp/wt',
+      active_phase_started_at: null,
       started_at: new Date(),
       metadata: {},
     });
@@ -286,7 +305,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
     await expect(
       workflowResumeCommand(createTestWorkflowHost(), '0b1ee8da', undefined, '/repo')
     ).rejects.toThrow(
-      '0b1ee8da-1111-2222-3333-444455556666\n  0b1ee8da-9999-8888-7777-666655554444'
+      "Run id '0b1ee8da' matches 2 runs in this project: 0b1ee8da-1111-2222-3333-444455556666, 0b1ee8da-9999-8888-7777-666655554444. Use more characters or the full id."
     );
   });
 
@@ -312,14 +331,13 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
     expect(parsed.ok).toBe(false);
     expect(parsed.runId).toBe('0b1ee8da');
     expect(parsed.action).toBe('abandon');
-    expect(parsed.error).toContain('matches more than one run');
+    expect(parsed.error).toContain('matches 2 runs in this project');
   });
 
-  it('passes the id through unchanged when cwd is not a registered project', async () => {
+  it('refuses a prefix from a cwd in no registered project, naming the full id', async () => {
     const workflowDb = await import('@archon/core/db/workflows');
     const codebaseDb = await import('@archon/core/db/codebases');
     (codebaseDb.findCodebaseByDefaultCwd as ReturnType<typeof mock>).mockResolvedValueOnce(null);
-    (workflowDb.getWorkflowRun as ReturnType<typeof mock>).mockResolvedValueOnce(null);
 
     const code = await workflowGetCommand(
       createTestWorkflowHost(),
@@ -330,7 +348,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
     );
 
     expect(workflowDb.findWorkflowRunsByIdPrefix).not.toHaveBeenCalled();
-    expect(workflowDb.getWorkflowRun).toHaveBeenCalledWith('deadbeef');
+    expect(workflowDb.getWorkflowRun).not.toHaveBeenCalled();
     expect(code).toBe(1);
   });
 
@@ -627,7 +645,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
         undefined,
         '/repo'
       )
-    ).rejects.toThrow("No workflow run matches prefix 'deadbeef' in this project.");
+    ).rejects.toThrow("No workflow run 'deadbeef' in this project.");
     expect(mockCreateWorkflowEvent).not.toHaveBeenCalled();
   });
 
@@ -666,7 +684,7 @@ describe('run-id prefix resolution (short ids from `workflow runs`)', () => {
         undefined,
         '/repo'
       )
-    ).rejects.toThrow('matches more than one run');
+    ).rejects.toThrow('matches 2 runs in this project');
     expect(mockCreateWorkflowEvent).not.toHaveBeenCalled();
   });
 
@@ -688,7 +706,6 @@ describe('workflowRunCommand — continuation conversation lookup', () => {
     const { hydrateResumableRun } = await import('@archon/workflows/run-resume');
     const conversationDb = await import('@archon/core/db/conversations');
     const codebaseDb = await import('@archon/core/db/codebases');
-    const workflowDb = await import('@archon/core/db/workflows');
     const workflowDiscovery = await import('@archon/workflows/workflow-discovery');
 
     (
@@ -696,12 +713,6 @@ describe('workflowRunCommand — continuation conversation lookup', () => {
     ).mockResolvedValueOnce({
       workflows: [makeTestWorkflowWithSource({ name: 'resume-thread' })],
       errors: [],
-    });
-    (workflowDb.findResumableRun as ReturnType<typeof mock>).mockResolvedValueOnce({
-      id: 'run-prior',
-      working_path: null,
-      workflow_name: 'resume-thread',
-      conversation_id: 'conv-prior',
     });
     (hydrateResumableRun as ReturnType<typeof mock>).mockResolvedValueOnce({
       preCreatedRun: { id: 'run-prior', workflow_name: 'resume-thread' },
@@ -720,6 +731,13 @@ describe('workflowRunCommand — continuation conversation lookup', () => {
     await expect(
       workflowRunCommand(createTestWorkflowHost(), '/repo/root', 'resume-thread', 'go', {
         resume: true,
+        continuationRun: makeContinuationRun({
+          id: 'run-prior',
+          working_path: null,
+          workflow_name: 'resume-thread',
+          conversation_id: 'conv-prior',
+          codebase_id: null,
+        }),
       })
     ).rejects.toThrow(
       "Failed to load conversation 'conv-prior' for workflow run 'run-prior': database busy"

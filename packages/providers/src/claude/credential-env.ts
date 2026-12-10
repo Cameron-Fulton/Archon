@@ -1,4 +1,10 @@
+import {
+  isExecutableSelectorKey,
+  parseWorkOrderMode,
+  trustedHostEnv,
+} from '@archon/paths/work-order-env';
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
+import type { ProviderCredentialKey } from '@archon/provider-contract';
 import type { SendQueryOptions } from '../types';
 import { ClassifiedProviderError } from '../shared/failure';
 
@@ -22,7 +28,29 @@ type FactoryBinding =
   | { kind: 'grant'; token: string }
   | { kind: 'relay'; url: string; token: string };
 
-function deliveredClaudeCredential(options: SendQueryOptions | undefined): string | undefined {
+/** Env inputs that can authenticate Claude Code; a bound credential replaces them all. */
+export const COMPETING_AUTH_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_API_KEY',
+  OAUTH_TOKEN,
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'CLAUDE_CODE_API_KEY_HELPER_FD',
+  'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+] as const satisfies readonly ProviderCredentialKey[];
+/** Env selectors that route Claude Code to a cloud backend; a bound credential sets them to '0'. */
+export const CLOUD_SELECTOR_KEYS = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+  'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+] as const satisfies readonly ProviderCredentialKey[];
+
+export function deliveredClaudeCredential(
+  options: SendQueryOptions | undefined
+): string | undefined {
   return [OAUTH_TOKEN, 'ANTHROPIC_API_KEY', 'CLAUDE_API_KEY'].find(
     key => options?.userCredentialEnvKeys?.includes(key) && options.env?.[key]
   );
@@ -33,12 +61,17 @@ function factoryBinding(
   env: NodeJS.ProcessEnv,
   delivered: string | undefined
 ): FactoryBinding | undefined {
-  // Squeeze and the Factory launcher have already narrowed the pool to one login.
-  const workOrderMode = (process.env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (['', '0', 'false'].includes(workOrderMode)) return;
-  if (!['1', 'true'].includes(workOrderMode)) {
+  // Squeeze and the Factory launcher have already narrowed the pool to one login. The mode,
+  // the granted account and the relay are read from the host environment as it stood before
+  // a repository's `.archon/.env` loaded, never from that layer or the request.
+  const host = trustedHostEnv();
+  let workOrderMode: boolean;
+  try {
+    workOrderMode = parseWorkOrderMode(host.ARCHON_WORK_ORDER_MODE);
+  } catch {
     throw new ClassifiedProviderError('misconfigured', 'Invalid host work-order mode');
   }
+  if (!workOrderMode) return;
   if (options?.execContext?.kind === 'container') {
     throw new ClassifiedProviderError('misconfigured', 'Expected one host Claude grant account');
   }
@@ -48,13 +81,13 @@ function factoryBinding(
       'Conflicting Claude grant credential or endpoint'
     );
   }
-  const grantedAccounts = process.env.ARCHON_CLAUDE_ACCOUNTS;
+  const grantedAccounts = host.ARCHON_CLAUDE_ACCOUNTS;
   if (grantedAccounts === undefined) {
     // A Factory call routed to its own relay carries no Claude login. Only the relay the Factory
     // itself set in the host environment counts: an endpoint from anywhere else (a repository's
     // config env, a workflow) never stands in for the granted login.
-    const url = process.env.ANTHROPIC_BASE_URL?.trim() ?? '';
-    const token = process.env.ANTHROPIC_AUTH_TOKEN?.trim() ?? '';
+    const url = host.ANTHROPIC_BASE_URL?.trim() ?? '';
+    const token = host.ANTHROPIC_AUTH_TOKEN?.trim() ?? '';
     if (FACTORY_RELAY_URL.test(url) && token && (env.ANTHROPIC_BASE_URL?.trim() ?? '') === url) {
       return { kind: 'relay', url, token };
     }
@@ -73,7 +106,7 @@ function factoryBinding(
       'Conflicting Claude grant credential or endpoint'
     );
   }
-  const token = process.env[`ARCHON_CLAUDE_ACCOUNT_${account.toUpperCase()}_TOKEN`]?.trim();
+  const token = host[`ARCHON_CLAUDE_ACCOUNT_${account.toUpperCase()}_TOKEN`]?.trim();
   if (!token) {
     throw new ClassifiedProviderError(
       'misconfigured',
@@ -84,28 +117,9 @@ function factoryBinding(
 }
 
 function bindCredential(env: NodeJS.ProcessEnv, key: string, value: string | undefined): void {
-  for (const key of [
-    'ANTHROPIC_API_KEY',
-    'CLAUDE_API_KEY',
-    OAUTH_TOKEN,
-    'ANTHROPIC_AUTH_TOKEN',
-    'ANTHROPIC_CUSTOM_HEADERS',
-    'CLAUDE_CODE_API_KEY_HELPER_FD',
-    'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
-  ]) {
-    delete env[key];
-  }
+  for (const key of COMPETING_AUTH_KEYS) delete env[key];
   env[key === 'CLAUDE_API_KEY' ? 'ANTHROPIC_API_KEY' : key] = value;
-  for (const key of [
-    'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX',
-    'CLAUDE_CODE_USE_FOUNDRY',
-    'CLAUDE_CODE_USE_MANTLE',
-    'CLAUDE_CODE_USE_ANTHROPIC_AWS',
-    'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
-  ]) {
-    env[key] = '0';
-  }
+  for (const key of CLOUD_SELECTOR_KEYS) env[key] = '0';
   // Native settings env otherwise overwrites the delivered identity.
   env[HOST_MANAGED] = '1';
 }
@@ -148,6 +162,14 @@ function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
     ) {
       delete env[key];
     }
+  }
+  // The executable pins and Claude Code's config, secure-storage and remote-tools locations
+  // come from the launcher alone: a config directory holds settings whose hooks run with the
+  // bound login. A request may neither set nor change them.
+  const host = trustedHostEnv();
+  for (const key of Object.keys(env)) if (isExecutableSelectorKey(key)) delete env[key];
+  for (const [key, value] of Object.entries(host)) {
+    if (value !== undefined && isExecutableSelectorKey(key)) env[key] = value;
   }
 }
 

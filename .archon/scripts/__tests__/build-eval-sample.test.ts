@@ -3,7 +3,7 @@
  * re-check: a sealed history-less sandbox, the approved work order plus the notebook, a confined
  * builder whose report is untrusted, code-only grading, and the gate's result shape.
  */
-import { describe, expect, it } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,26 @@ import { PAST_TASK_BENCH_ID } from '../../workflows/sdlc/build-eval/scripts/sche
 import { trackTempRoots } from './temp-roots';
 
 const track = trackTempRoots();
+
+// The repository's test runner gives every test process GIT_CONFIG_PARAMETERS
+// (scripts/bun-test-command.ts). The replay refuses any setting that redirects root's git, by
+// design, so these tests run it as the factory does: with none set. Put back afterwards, since
+// other test files share this process.
+const RUNNER_GIT_ENV = ['GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'] as const;
+const savedGitEnv = new Map<string, string | undefined>();
+beforeAll(() => {
+  for (const key of RUNNER_GIT_ENV) {
+    savedGitEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+afterAll(() => {
+  for (const [key, value] of savedGitEnv) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
 const BENCH_CHECK_RE = /^(?:project_tests|merged_change_tests|scenarios):[0-9]{1,3}$/;
 
 function git(cwd: string, ...args: string[]): string {

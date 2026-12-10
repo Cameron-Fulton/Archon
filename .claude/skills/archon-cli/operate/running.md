@@ -12,10 +12,8 @@ archon workflow list <name> --full   # exact description for one candidate
 archon plugin add owner/repo     # install a workflow pack published on GitHub
 ```
 
-The live list is authoritative. Bundled workflows ship under the `archon-` prefix
-(e.g. `archon-ship`, `archon-review`, `archon-deliver`, `archon-investigate`,
-`archon-triage`, `archon-upkeep`); user-authored workflows may
-claim any name and override a bundled one in that repo.
+The live list is authoritative. Bundled workflows ship under the `archon-` prefix;
+user-authored workflows may claim any name and override a bundled one in that repo.
 
 In JSON output, `descriptionTruncated: true` means `description` is a discovery preview,
 not the complete routing contract. Human output marks the same state with `[truncated]`.
@@ -94,7 +92,7 @@ project's identity, env, artifacts and logs, and never registers the clone you l
 from. Workflow source and config come from the launch directory. A worktree is cut from
 the registered checkout, so a branch that exists only in your clone is not there; add
 `--no-worktree` to execute in the launch directory instead. It cannot be combined with
-`--folder`, `--base-branch`, `--resume` or `--dry-run`.
+`--folder`, `--base-branch` or `--dry-run`.
 
 Rules:
 
@@ -104,7 +102,7 @@ Rules:
 2. **For git projects, pass `--branch`** unless the user chose otherwise. Derive the name
    from the domain of work — code: `fix/<topic-or-issue-N>`, `feat/<name>`,
    `review/pr-N`; ops/process runs: e.g. `ops/<queue>-<item>`,
-   `upkeep/<dependency>`, `triage/<source>`. To run on
+   `triage/<source>`. To run on
    different models for one run, see `managing-runs.md` ("Overriding models for one
    run").
    A worktree created for `--branch` stays when the run ends; `archon isolation
@@ -119,12 +117,11 @@ Rules:
    engineer: what outcome is wanted, where the context lives (issue number, plan
    path), and any constraint the user actually stated. See
    `../authoring/prompting-mistakes.md` before writing it.
-5. **Interactive workflows need a human at their gates.** Launch them in the
-   foreground. When they pause, read the rendered gate message and declared
-   decisions from `archon workflow get <run-id> --json` under
-   `metadata.approval`; assistant JSONL rows are AI transcripts, not the gate
-   contract. Resolve the gate per `managing-runs.md`. Continuation
-   actions on the paused run may use `--detach`.
+5. **A run that pauses is read, then answered.** Launch it detached like any other.
+   When it pauses, `archon workflow attention <run-id>` shows the item: its question,
+   options and recommendation. Transcript rows are AI output, not the question.
+   Answer per `managing-runs.md`: `respond`, `approve` and `reject` take `--detach`;
+   `answer` does not.
 
 ## Inputs
 
@@ -134,17 +131,16 @@ YAML lists each input with its default and meaning. An input without a default i
 required, and an undeclared name is refused.
 
 ```bash
-archon workflow run archon-intake \
-  --input repo_host=github.com --input repo_path=<owner>/<repo> --input number=42 --detach
+archon workflow run archon-intake --input number=42 --detach
 ```
 
-Inputs and a message can be combined. Queue workflows such as the SDLC pack's take
-inputs only; `queues.md` lists them.
+Inputs and a message can be combined. The SDLC pack's queues take inputs, and the
+build queue also reads a message that says what to build; `queues.md` lists them.
 
 ## Monitoring
 
 ```bash
-archon workflow attention --watch --json    # one stream: decisions and run ends, this project
+archon workflow attention --watch --json    # one stream: decisions and failed runs, this project
 archon workflow attention --watch --json --all   # the same across the install
 archon workflow wait <run-id> --json        # block on one run until it ends or needs attention
 archon workflow runs --json                 # recent runs for this project
@@ -158,16 +154,20 @@ Terminal statuses: `completed`, `failed`, `cancelled`.
 **Watch with one stream.** Right after your first launch, run `archon workflow
 attention --watch --json` as a background task of your harness. It follows every run
 in scope, including runs started later by triggers, schedules or other sessions, and
-prints one JSON line per change:
+prints a JSON line only when someone has to act:
 
-- `attention`: a run needs a decision. The line carries the whole item; answer it by
-  its `runId` and `occurrence` (see `managing-runs.md`).
-- `resolved`: the item no longer needs attention.
-- `terminal`: a run ended, with its `status` and `outcome`. Read its result.
+- `attention`: a run needs a decision. The line carries the whole item, with its
+  options and recommendation; answer it by its `run.id` and `run.occurrence` (see
+  `managing-runs.md`). The items already open come first.
+- `resolved`: an item you were sent no longer needs attention. Stop working on it.
+- `terminal`: a run failed, or completed with `outcome: "failed"`. On a failed run `cause` names the node; read the run.
 - `owner_lost`: a run says it is running but its process is gone.
+- `degraded`: the stream could not read a run and may have missed something.
 
-The lines before `ready` are the current open set. Keep the `cursor` of the last line
-you handled; after a restart, `--after <cursor>` replays what you missed.
+Narrow it to one class of question with `--label k=v`. The stream has no heartbeat, so
+silence means nothing needs you or the stream stopped; if it exits, start it again and
+it resends the open items. A run that completes writes no line: `archon workflow runs
+--json` lists what finished, and `workflow wait <run-id>` blocks on one run.
 
 `workflow wait <run-id>` blocks on one run and suits one or two runs. Do not arm one
 wait per run for a batch: dozens of waiting processes contend for the database, and a
@@ -184,7 +184,7 @@ files nothing; `archon-discoveries` decides and files them (see `queues.md`).
 ## Continuing finished work
 
 ```bash
-archon workflow runs --open                                 # find the prior run id
+archon workflow runs --item <key>                           # find prior runs, including on ended items
 archon workflow run docs --adopt <run-id> "Now also update the docs"  # new run on the adopted worktree/branch
 archon complete fix/issue-42                                # remove worktree + local branch; keeps the remote branch
 archon isolation cleanup                                    # prune stale environments (7d)

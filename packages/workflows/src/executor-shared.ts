@@ -2,10 +2,11 @@
  * Retry classification, subprocess failure formatting and completion-signal detection
  * shared by the executors.
  */
+import { existsSync } from 'node:fs';
 import { escapeRegExp } from '@archon/paths/regexp';
 import type { ExecNode, DagNode, NodeOutput, WorkflowExecutionResult } from './schemas';
 import type { ProviderFailure } from '@archon/provider-contract';
-import type { NodeFailureKind } from './schemas/node-execution';
+import type { ExecutionOutput, NodeFailureKind } from './schemas/node-execution';
 import { transitiveDepsLookup } from './depends-on';
 import type { hostSpawnFailure, RawSubprocessRejection } from './subprocess';
 
@@ -173,7 +174,7 @@ export function getRetryDelayMs(
 /** How retry treats a failure; also the failure kinds a provider error can have. */
 export type RetryClass = Extract<
   NodeFailureKind,
-  'fatal' | 'transient' | 'rate_limited' | 'overloaded' | 'unknown'
+  'fatal' | 'transient' | 'rate_limited' | 'overloaded' | 'schema_unmet' | 'unknown'
 >;
 
 /** The node failure kind a provider's typed failure class maps to. */
@@ -187,6 +188,7 @@ export function nodeFailureKindOf(failure: ProviderFailure): RetryClass {
     case 'overloaded':
     case 'rate_limited':
     case 'transient':
+    case 'schema_unmet':
     case 'unknown':
       return failure.class;
     default: {
@@ -212,12 +214,17 @@ const RETRY_CLASS = {
   timeout: 'transient',
   // A script's exit is no evidence a re-run helps; `on_error: all` opts in.
   exec_failed: 'unknown',
-  // A fresh AI attempt can produce valid output under `on_error: all`. An exec contract
-  // failure is never retried: it records `retryable: false`.
+  // A rejected artifact pointer, an unserialisable value or a broken checkout guard;
+  // `on_error: all` opts in. An exec contract failure records `retryable: false`.
   output_contract: 'unknown',
+  // A final output that did not meet its schema; a fresh attempt usually gets past it.
+  // Retried under `on_error: schema_unmet` or `all`.
+  schema_unmet: 'schema_unmet',
   // `fatal` is the class retry never re-runs, even under `on_error: all`.
   config: 'fatal',
   cancelled: 'fatal',
+  // A side effect may or may not have happened: nothing runs the node again by itself.
+  outcome_unknown: 'fatal',
   // Loop and child failures never reach a retry decision; listed for totality.
   max_iterations: 'unknown',
   child_failed: 'unknown',
@@ -262,12 +269,20 @@ export function retainStreamTail(text: string | undefined): string | undefined {
   )}`;
 }
 
+/**
+ * A host spawn's failure as the operator reads it, or undefined when it is not one of these.
+ * A spawn reports `ENOENT` both for a missing program and for a missing working directory
+ * `cwd`, so the directory is checked before the program is blamed.
+ */
 export function formatHostSpawnFailure(
   failure: ReturnType<typeof hostSpawnFailure>,
   runtime: ExecNode['runtime'],
   command: string,
-  label: string
+  label: string,
+  cwd: string
 ): string | undefined {
+  if ((failure === 'ENOENT' || failure === 'ENOTDIR') && !existsSync(cwd))
+    return `${label} failed: its working directory does not exist: ${cwd}`;
   if (runtime === 'sh' && (failure === 'ENOENT' || failure === 'ENOTDIR')) {
     return (
       `${label} failed: bash executable not found at '${command}'. ` +
@@ -284,12 +299,23 @@ const STDERR_LABEL = '[stderr]\n';
 const STDOUT_LABEL = '\n[stdout]\n';
 
 function subprocessDiagnostic(
+  err: Partial<Pick<RawSubprocessRejection, 'message' | 'commandFailed' | 'outputLimit'>>,
   stderrTail: string | undefined,
-  stdoutTail: string | undefined,
-  fallback: string
+  stdoutTail: string | undefined
 ): string {
+  const rawMessage = (err.message ?? '').trim();
+  // An output-limit failure's message names the limit and the size reached; its stream
+  // tails are a slice of the cut-short output and would explain nothing.
+  if (err.outputLimit) return rawMessage;
   if (stderrTail && stdoutTail) return `${STDERR_LABEL}${stderrTail}${STDOUT_LABEL}${stdoutTail}`;
-  return stderrTail || stdoutTail || fallback;
+  // Node embeds multiline argv in this message, so none of it is safe as a
+  // fallback diagnostic. Actual process output belongs to stdout and stderr.
+  const hasCommandFailedPrefix = err.commandFailed || rawMessage.startsWith('Command failed:');
+  return (
+    stderrTail ||
+    stdoutTail ||
+    (hasCommandFailedPrefix ? 'no diagnostic output' : rawMessage || 'unknown error')
+  );
 }
 
 /**
@@ -307,26 +333,16 @@ export function formatSubprocessFailure(
   err: Partial<
     Pick<
       RawSubprocessRejection,
-      'message' | 'stderr' | 'stdout' | 'code' | 'killed' | 'commandFailed'
+      'message' | 'stderr' | 'stdout' | 'code' | 'killed' | 'commandFailed' | 'outputLimit'
     >
   >,
   label: string
-): { userMessage: string; logFields: Record<string, unknown> } {
-  const stderr = (err.stderr ?? '').trim();
-  const stdout = (err.stdout ?? '').trim();
-  const rawMessage = (err.message ?? '').trim();
-
-  // Node embeds multiline argv in this message, so none of it is safe as a
-  // fallback diagnostic. Actual process output belongs to stdout and stderr.
-  const hasCommandFailedPrefix = err.commandFailed || rawMessage.startsWith('Command failed:');
-
-  const { stderrTail, stdoutTail } = subprocessStreamTails(stderr, stdout);
-
-  const diagnostic = subprocessDiagnostic(
-    stderrTail,
-    stdoutTail,
-    hasCommandFailedPrefix ? 'no diagnostic output' : rawMessage || 'unknown error'
+): SubprocessFailure {
+  const { stderrTail, stdoutTail } = subprocessStreamTails(
+    (err.stderr ?? '').trim(),
+    (err.stdout ?? '').trim()
   );
+  const diagnostic = subprocessDiagnostic(err, stderrTail, stdoutTail);
 
   const truncated =
     diagnostic.length > SUBPROCESS_ERROR_MAX_CHARS
@@ -341,15 +357,48 @@ export function formatSubprocessFailure(
         ? ` [error ${errorCode}]`
         : '';
 
+  const exitCode = typeof err.code === 'number' ? err.code : undefined;
   return {
     userMessage: `${label} failed${codeSuffix}: ${truncated}`,
     logFields: {
-      exitCode: typeof err.code === 'number' ? err.code : undefined,
+      exitCode,
       errorCode,
       killed: err.killed === true,
       stderrTail,
       stdoutTail,
+      ...(err.outputLimit ? { outputLimit: err.outputLimit } : {}),
     },
+    exitCode,
+    capturedOutput: capturedStdout(err.stdout ?? ''),
+  };
+}
+
+/**
+ * A subprocess failure, split by consumer: `userMessage` and `logFields` are diagnostics
+ * (trimmed, one budget shared by both streams); `exitCode` and `capturedOutput` are the
+ * structured values a failed exec node persists.
+ */
+interface SubprocessFailure {
+  userMessage: string;
+  logFields: Record<string, unknown>;
+  /** The process's numeric exit status. Absent when it never produced one (spawn error). */
+  exitCode: number | undefined;
+  /** Stdout as the node's output, or undefined when the process wrote none. */
+  capturedOutput: ExecutionOutput | undefined;
+}
+
+/**
+ * Stdout kept as the failed node's output: untrimmed, so what a consumer reads is what
+ * the process wrote, and cut to its last `SUBPROCESS_ERROR_MAX_CHARS` characters. A cut
+ * is reported through `persisted.truncated`, because the head is gone.
+ */
+function capturedStdout(stdout: string): ExecutionOutput | undefined {
+  if (stdout.length === 0) return undefined;
+  if (stdout.length <= SUBPROCESS_ERROR_MAX_CHARS) return { text: stdout };
+  const tail = stdout.slice(-SUBPROCESS_ERROR_MAX_CHARS);
+  return {
+    text: tail,
+    persisted: { text: tail, truncated: true, originalBytes: Buffer.byteLength(stdout, 'utf8') },
   };
 }
 
