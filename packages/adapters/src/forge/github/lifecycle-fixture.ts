@@ -56,6 +56,8 @@ export function fakeGitHub(
     store?: (body: string) => string;
     status?: (url: string, method: string) => number | undefined;
     network?: (url: string, method: string) => boolean;
+    /** What `/issues/7` reports item 7 to be; an issue unless set. */
+    kind?: 'issue' | 'pr';
   } = {}
 ) {
   const state = options.pull ?? pull();
@@ -156,6 +158,7 @@ export function fakeGitHub(
         title: 'Issue title',
         body: 'Issue body',
         state: 'open',
+        ...(options.kind === 'pr' ? { pull_request: {} } : {}),
       });
     }
     if (url.includes('/pulls?')) return json([state]);

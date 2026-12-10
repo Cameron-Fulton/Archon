@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { trackTempRoots } from '@archon/paths/test-utils';
 import { discoverPlugins } from './discovery';
-import { checkForgeAccess, dispatchForge } from './dispatch';
+import { checkForgeAccess, dispatchForge, WORK_ORDER_POLICY } from './dispatch';
 import { repoRefSchema, type RepoRef } from './identity';
-import type { ForgeRequest } from './operations';
+import { forgeRequestSchema, type ForgeRequest } from './operations';
 
 const fixture = join(import.meta.dir, 'fixtures', 'test-plugin.ts');
 
@@ -484,12 +484,114 @@ describe('ARCHON_WORK_ORDER_MODE dispatch guard', () => {
         error: { kind: 'authorization' },
       });
       if (!result.response.ok) {
-        expect(result.response.error.message).toContain(
-          'work-order mode forbids issue tracker operation'
-        );
+        expect(result.response.error.message).toContain('work-order mode ');
       }
     }
   );
+
+  test('decides every operation the request schema accepts, and no other', () => {
+    const schemaOps = forgeRequestSchema.options.map(option => option.shape.op.value).sort();
+    expect(Object.keys(WORK_ORDER_POLICY).sort()).toEqual(schemaOps);
+  });
+
+  const workOrderEnv = (extra: Record<string, string> = {}) => ({
+    ARCHON_WORK_ORDER_MODE: '1',
+    ...extra,
+  });
+  const guarded = async (request: ForgeRequest, env: Record<string, string>) =>
+    dispatchForge(request, { config: failingPluginConfig, env });
+  const refusedByGuard = (result: Awaited<ReturnType<typeof dispatchForge>>): boolean =>
+    !result.response.ok &&
+    result.response.error.kind === 'authorization' &&
+    result.response.error.message.startsWith('work-order mode ');
+
+  test.each<[string, ForgeRequest]>([
+    ['pr.close', { operationId: 'wo-close', op: 'pr.close', ref }],
+    [
+      'attachment.put',
+      {
+        operationId: 'wo-attach',
+        op: 'attachment.put',
+        repo,
+        contentType: 'image/png',
+        content: Buffer.from('png').toString('base64'),
+      },
+    ],
+  ])('refuses %s in work-order mode', async (_label, request) => {
+    expect(refusedByGuard(await guarded(request, workOrderEnv()))).toBe(true);
+  });
+
+  test.each<[string, ForgeRequest]>([
+    [
+      'comment.upsert',
+      {
+        operationId: 'wo-comment',
+        op: 'comment.upsert',
+        ref,
+        marker: '<!-- m -->',
+        body: '<!-- m -->\nverdict',
+      },
+    ],
+    [
+      'pr.merge',
+      {
+        operationId: 'wo-merge',
+        op: 'pr.merge',
+        ref,
+        method: 'squash',
+        conditions: { head: 'a'.repeat(40) },
+      },
+    ],
+    ['pr.files', { operationId: 'wo-files', op: 'pr.files', ref }],
+    ['actor.self', { operationId: 'wo-actor', op: 'actor.self', repo }],
+  ])('lets %s past the work-order guard', async (_label, request) => {
+    expect(refusedByGuard(await guarded(request, workOrderEnv()))).toBe(false);
+  });
+
+  const repoFile = (target: RepoRef): ForgeRequest => ({
+    operationId: 'wo-file',
+    op: 'repo.file',
+    repo: target,
+    path: 'README.md',
+    revision: 'a'.repeat(40),
+  });
+
+  test.each<[string, Record<string, string>]>([
+    ['no run repository', {}],
+    ['an empty run repository', { ARCHON_RUN_REPOSITORY: '' }],
+    ['a null run repository', { ARCHON_RUN_REPOSITORY: 'null' }],
+    ['an unreadable run repository', { ARCHON_RUN_REPOSITORY: '{not json' }],
+    [
+      'another named repository',
+      {
+        ARCHON_RUN_REPOSITORY: JSON.stringify({ repo: { host: 'github.com', path: 'other/repo' } }),
+      },
+    ],
+    [
+      'another remote',
+      { ARCHON_RUN_REPOSITORY: JSON.stringify({ remote: 'https://github.com/other/repo.git' }) },
+    ],
+  ])('refuses repo.file with %s', async (_label, extra) => {
+    expect(refusedByGuard(await guarded(repoFile(repo), workOrderEnv(extra)))).toBe(true);
+  });
+
+  test.each<[string, string]>([
+    ['a named repository', JSON.stringify({ repo: { host: 'GitHub.com', path: 'Owner/Repo' } })],
+    ['an https remote', JSON.stringify({ remote: 'https://github.com/owner/repo.git' })],
+    ['an scp-style remote', JSON.stringify({ remote: 'git@github.com:Owner/repo.git' })],
+  ])('lets repo.file of the run repository past the guard, given %s', async (_label, raw) => {
+    const result = await guarded(repoFile(repo), workOrderEnv({ ARCHON_RUN_REPOSITORY: raw }));
+    expect(refusedByGuard(result)).toBe(false);
+  });
+
+  test('outside work-order mode, pr.close and repo.file reach dispatch', async () => {
+    for (const request of [
+      { operationId: 'free-close', op: 'pr.close', ref } satisfies ForgeRequest,
+      repoFile({ host: 'github.com', path: 'anyone/else' }),
+    ]) {
+      expect(refusedByGuard(await guarded(request, {}))).toBe(false);
+    }
+  });
 
   test('still dispatches pull request operations when ARCHON_WORK_ORDER_MODE=1', async () => {
     const discovery = await discoverPlugins({

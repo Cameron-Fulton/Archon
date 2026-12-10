@@ -53,11 +53,16 @@ export async function upsertComment(
   }
   const ref = request.op === 'comment.upsert' ? request.ref : request.subject.ref;
   // GitHub serves issue and pull-request comments from one endpoint, so a subject's
-  // kind is proved against the item before anything is written to it.
-  const subject =
-    request.op === 'workitem.comment.upsert'
-      ? { workitem: subjectRecord(request.subject, await readIssue(fetchImpl, token, ref)) }
-      : {};
+  // kind is proved against the item before anything is written to it. The legacy form
+  // is the pull-request form: an issue number there is refused the same way, which
+  // work-order mode relies on to keep review verdicts off issues (forge `dispatch.ts`).
+  const item = await readIssue(fetchImpl, token, ref);
+  const workitem = subjectRecord(
+    request.op === 'workitem.comment.upsert' ? request.subject : { kind: 'pr', ref },
+    item
+  );
+  // The legacy form's result shape predates subjects and carries no work item.
+  const subject = request.op === 'workitem.comment.upsert' ? { workitem } : {};
   const { root, path } = location(ref.repo);
   const issue = `${root}/repos/${path}/issues/${String(ref.number)}`;
   const comments = await githubPages(fetchImpl, token, `${issue}/comments`, raw =>

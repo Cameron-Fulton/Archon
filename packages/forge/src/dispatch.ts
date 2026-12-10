@@ -30,6 +30,7 @@ import { runPluginProcess, type PluginProcessResult } from './plugin-process';
 export { FORGE_PLUGIN_TIMEOUT_MS } from './plugin-process';
 import { selectCredential } from './credentials';
 import { GH_DOTCOM_TOKEN_KEYS } from '@archon/paths/github-token-env';
+import { parseWorkOrderMode } from '@archon/paths/work-order-env';
 import { parseRemoteUrl } from './remote-url';
 import {
   httpsDefaultPortRemoteHost,
@@ -209,72 +210,170 @@ export async function dispatchForge(
   };
 }
 
-const WORK_ORDER_TRUTHY = new Set(['1', 'true']);
-const WORK_ORDER_FALSY = new Set(['', '0', 'false']);
-
 function workOrderModeFlag(env: NodeJS.ProcessEnv | undefined): boolean {
-  const raw = (env?.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (WORK_ORDER_FALSY.has(raw)) return false;
-  if (WORK_ORDER_TRUTHY.has(raw)) return true;
-  throw new Error(
-    `ARCHON_WORK_ORDER_MODE must be "true", "false", "1", or "0", not "${(env?.ARCHON_WORK_ORDER_MODE ?? '').trim()}"`
-  );
+  return parseWorkOrderMode(env?.ARCHON_WORK_ORDER_MODE);
 }
 
-/** Operations forbidden in work-order mode (PR-targeted `workitem.comments` stays allowed for review verdicts). */
-export function isIssueTrackerOperation(request: ForgeRequest): boolean {
-  switch (request.op) {
-    case 'workitem.view':
-    case 'workitem.list':
-    case 'workitem.create':
-    case 'workitem.close':
-    case 'workitem.edit-body':
-    case 'workitem.labels.set':
-    case 'workitem.comment.upsert':
-    case 'workitem.label.add':
-    case 'workitem.label.remove':
-    // Issue operations added upstream after the guard was written (2026-12 sync): assignee
-    // writes, label-event reads, the newly-opened list, free-text search, and the repository
-    // overview, which lists recent open issues.
-    case 'workitem.assignee.add':
-    case 'workitem.assignee.remove':
-    case 'workitem.label.added':
-    case 'workitem.opened':
-    case 'workitem.search':
-    case 'repo.overview':
-    case 'pr.threads':
-    case 'pr.thread.reply':
-    case 'pr.thread.resolve':
-    case 'pr.reviews':
-    // Added upstream: a review with inline comments, the same kind of write as pr.thread.reply.
-    case 'pr.review.submit':
-    case 'pr.edit-body':
-    case 'repo.labels.list':
-    case 'repo.label.ensure':
-      return true;
-    case 'workitem.comments':
-      return request.subject.kind !== 'pr';
-    default:
-      return false;
+/**
+ * What work-order mode lets each forge operation do. `allow` and `deny` are unconditional;
+ * the others allow the operation only on one kind of target:
+ * - `pr-subject`: the subject is a pull request, never an issue.
+ * - `own-repo`: the repository is the run's own (`ARCHON_RUN_REPOSITORY`); absent, empty or
+ *   unreadable denies.
+ * - `plugin-proves-pr`: the request names a pull-request ref but cannot carry its kind, so
+ *   the plugin must prove the number is a pull request before it writes.
+ */
+type WorkOrderPolicy = 'allow' | 'deny' | 'pr-subject' | 'own-repo' | 'plugin-proves-pr';
+
+/**
+ * Every forge operation's work-order policy, an allow-list: an operation upstream adds is a
+ * compile error here until someone decides it. Allowed are the operations the SDLC pack runs
+ * in work-order mode (`.archon/workflows/sdlc/.shared/forge-check.ts`
+ * `WORK_ORDER_FORGE_OPERATIONS`, `.shared/merge.ts` `MERGE_QUEUE_WORK_ORDER_FORGE_OPERATIONS`)
+ * and reads that touch no issue or review thread. Work-order agents build, open and merge
+ * their own pull requests; they never read or write issues, labels, review threads or
+ * reviews, and never edit a pull request's description.
+ */
+export const WORK_ORDER_POLICY = {
+  resolve: 'allow',
+  'actor.self': 'allow',
+  'checks.state': 'allow',
+  'checks.commit': 'allow',
+  'checks.logs': 'allow',
+  'checks.rerun': 'allow',
+  'pr.view': 'allow',
+  'pr.head': 'allow',
+  'pr.files': 'allow',
+  'pr.merge-state': 'allow',
+  'pr.create': 'allow',
+  'pr.ready': 'allow',
+  'pr.draft': 'allow',
+  'pr.merge': 'allow',
+  // The merge queue reads the review verdict comment on the pull request it gates.
+  'workitem.comments': 'pr-subject',
+  // The pack publishes its review verdict with the legacy pull-request form
+  // (`.shared/pr.ts` `upsertComment`). The form carries only a number, and GitHub serves
+  // issue and pull-request comments from one endpoint, so the host alone cannot tell an
+  // issue number from a pull request. The GitHub plugin reads the item and refuses an issue
+  // before writing (`adapters/src/forge/github/comments.ts`); a plugin that skipped that
+  // proof would let this write reach an issue.
+  'comment.upsert': 'plugin-proves-pr',
+  // A file's text at a commit: only from the repository the run works on.
+  'repo.file': 'own-repo',
+  // Nothing in the pack closes a pull request or uploads an image.
+  'pr.close': 'deny',
+  'attachment.put': 'deny',
+  'pr.edit-body': 'deny',
+  'pr.reviews': 'deny',
+  'pr.review.submit': 'deny',
+  'pr.threads': 'deny',
+  'pr.thread.reply': 'deny',
+  'pr.thread.resolve': 'deny',
+  'repo.overview': 'deny',
+  'repo.labels.list': 'deny',
+  'repo.label.ensure': 'deny',
+  'workitem.view': 'deny',
+  'workitem.list': 'deny',
+  'workitem.search': 'deny',
+  'workitem.opened': 'deny',
+  'workitem.label.added': 'deny',
+  'workitem.create': 'deny',
+  'workitem.close': 'deny',
+  'workitem.edit-body': 'deny',
+  'workitem.labels.set': 'deny',
+  'workitem.label.add': 'deny',
+  'workitem.label.remove': 'deny',
+  'workitem.assignee.add': 'deny',
+  'workitem.assignee.remove': 'deny',
+  'workitem.comment.upsert': 'deny',
+} as const satisfies Record<ForgeRequest['op'], WorkOrderPolicy>;
+
+/** Why work-order mode refuses `request`, or undefined when its policy allows it. */
+function workOrderDenial(request: ForgeRequest, env: NodeJS.ProcessEnv): string | undefined {
+  const policy: WorkOrderPolicy = WORK_ORDER_POLICY[request.op];
+  switch (policy) {
+    case 'allow':
+    case 'plugin-proves-pr':
+      return undefined;
+    case 'deny':
+      return `work-order mode forbids forge operation ${request.op}`;
+    case 'pr-subject':
+      return 'subject' in request && request.subject.kind === 'pr'
+        ? undefined
+        : `work-order mode allows ${request.op} only on a pull request`;
+    case 'own-repo':
+      return 'repo' in request && isRunRepository(request.repo, env.ARCHON_RUN_REPOSITORY)
+        ? undefined
+        : `work-order mode allows ${request.op} only on the run's own repository`;
   }
 }
 
+/** Host and path as a remote or a repo ref names them, compared case-insensitively. */
+function repositoryKey(host: string, path: string): string {
+  const trimmed = path
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '');
+  return `${normalizeHost(host)}/${trimmed.toLowerCase()}`;
+}
+
+function remoteRepositoryKey(remote: string): string | undefined {
+  const scp = /^(?:[^@\s]+@)?([^:/\s]+):(.+)$/.exec(remote);
+  if (scp && !remote.includes('://')) return repositoryKey(scp[1], scp[2]);
+  try {
+    const { url, host, pathname } = parseRemoteUrl(remote.trim());
+    if (!['http:', 'https:', 'ssh:', 'git:'].includes(url.protocol)) return undefined;
+    return repositoryKey(host, pathname);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `repo` is the repository `ARCHON_RUN_REPOSITORY` (JSON, see
+ * `@archon/workflows` `runRepositorySourceSchema`) names. Absent, empty, `null` or
+ * unreadable names none.
+ */
+function isRunRepository(repo: RepoRef, raw: string | undefined): boolean {
+  if (raw === undefined || raw.trim() === '') return false;
+  let source: unknown;
+  try {
+    source = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  if (typeof source !== 'object' || source === null) return false;
+  const want = repositoryKey(repo.host, repo.path);
+  if ('repo' in source) {
+    const named = source.repo as { host?: unknown; path?: unknown } | null;
+    return (
+      typeof named?.host === 'string' &&
+      typeof named.path === 'string' &&
+      repositoryKey(named.host, named.path) === want
+    );
+  }
+  if ('remote' in source && typeof source.remote === 'string') {
+    return remoteRepositoryKey(source.remote) === want;
+  }
+  return false;
+}
+
 function workOrderRefusal(request: ForgeRequest, options: DispatchOptions): ForgeError | undefined {
+  const env = options.env ?? process.env;
   let active: boolean;
   try {
-    active =
-      workOrderModeFlag(options.env ?? process.env) || workOrderModeFlag(options.credentialEnv);
+    active = workOrderModeFlag(env) || workOrderModeFlag(options.credentialEnv);
   } catch (error) {
     return {
       kind: 'invalid_request',
       message: error instanceof Error ? error.message : String(error),
     };
   }
-  if (!active || !isIssueTrackerOperation(request)) return undefined;
-  return {
-    kind: 'authorization',
-    message: `work-order mode forbids issue tracker operation ${request.op}`,
-  };
+  if (!active) return undefined;
+  // The run repository is read from the plugin environment, never `credentialEnv`: the
+  // CLI layers a repository's `.archon/.env` into that one.
+  const denial = workOrderDenial(request, env);
+  return denial === undefined ? undefined : { kind: 'authorization', message: denial };
 }
 
 async function dispatch(request: ForgeRequest, options: DispatchOptions): Promise<Dispatched> {
