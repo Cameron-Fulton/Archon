@@ -283,7 +283,6 @@ describe('GitHub mutations report which of the four outcomes happened', () => {
     const ambiguous = await run(
       { operationId: 'comment', op: 'comment.upsert', ref, marker, body: report },
       fakeGitHub({
-        kind: 'pr',
         comments: [
           { id: 1, body: report },
           { id: 2, body: `${marker}\nother` },
@@ -325,7 +324,7 @@ describe('GitHub mutations report which of the four outcomes happened', () => {
 
     const comment = await run(
       { operationId: 'comment', op: 'comment.upsert', ref, marker, body: report },
-      fakeGitHub({ kind: 'pr', lose: true })
+      fakeGitHub({ lose: true })
     );
     expect(comment).toMatchObject({
       ok: false,
@@ -358,7 +357,7 @@ describe('GitHub mutations report which of the four outcomes happened', () => {
   ] satisfies [string, ForgeMutationRequest, string][])(
     'verification failed: a %s read-back that fails keeps its error and leaveBehind',
     async (_op, request, leaveBehind) => {
-      const github = fakeGitHub({ kind: 'pr', pull: pull({ draft: false }) });
+      const github = fakeGitHub({ pull: pull({ draft: false }) });
       let wrote = false;
       const response = await run(request, {
         ...github,
@@ -407,10 +406,7 @@ describe('GitHub mutations report which of the four outcomes happened', () => {
 
 describe('the canonical comment is one comment across rounds', () => {
   test('creates it once and then edits the same one in place', async () => {
-    const github = fakeGitHub({
-      kind: 'pr',
-      comments: [{ id: 1, body: 'an unrelated comment' }],
-    });
+    const github = fakeGitHub({ comments: [{ id: 1, body: 'an unrelated comment' }] });
     const first = await run(
       { operationId: 'round-1', op: 'comment.upsert', ref, marker, body: report },
       github
@@ -444,7 +440,7 @@ describe('the canonical comment is one comment across rounds', () => {
   });
 
   test('a comment GitHub echoes in its registered repository case still verifies', async () => {
-    const github = fakeGitHub({ kind: 'pr' });
+    const github = fakeGitHub();
     const response = await run(
       {
         operationId: 'case',
@@ -462,7 +458,7 @@ describe('the canonical comment is one comment across rounds', () => {
   });
 
   test('an unchanged round writes nothing and still verifies', async () => {
-    const github = fakeGitHub({ kind: 'pr', comments: [{ id: 5, body: report }] });
+    const github = fakeGitHub({ comments: [{ id: 5, body: report }] });
     const response = await run(
       { operationId: 'again', op: 'comment.upsert', ref, marker, body: report },
       github
@@ -477,18 +473,21 @@ describe('the canonical comment is one comment across rounds', () => {
     expect(github.calls.every(call => call.method === 'GET')).toBe(true);
   });
 
-  test('the pull-request form refuses an issue number before writing anything', async () => {
-    const github = fakeGitHub();
+  test('the pull-request form refuses a number that is no pull request, before writing', async () => {
+    // GitHub answers the pulls endpoint with 404 for an issue number.
+    const github = fakeGitHub({
+      status: (url, method) => (method === 'GET' && url.includes('/pulls/7') ? 404 : undefined),
+    });
     const response = await run(
       { operationId: 'issue', op: 'comment.upsert', ref, marker, body: report },
       github
     );
     expect(response).toMatchObject({
       ok: false,
-      error: { kind: 'invalid_request' },
       mutation: { op: 'comment.upsert', outcome: 'refused' },
     });
     expect(github.calls.every(call => call.method === 'GET')).toBe(true);
+    expect(github.calls.some(call => call.url.includes('/issues/7'))).toBe(false);
     expect(github.comments).toEqual([]);
   });
 });

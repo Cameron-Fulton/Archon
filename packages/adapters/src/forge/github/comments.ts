@@ -18,6 +18,7 @@ import { applied, refused, unreadable, unverified, type Submit } from './mutatio
 import { namesRepository } from './api-url';
 import { firstLine, readIssue, subjectRecord } from './workitems';
 import { actor, userSchema } from './actor';
+import { readPull } from './pull-requests';
 
 const commentSchema = z.object({
   id: z.union([z.number().int(), z.string().min(1)]),
@@ -54,15 +55,16 @@ export async function upsertComment(
   const ref = request.op === 'comment.upsert' ? request.ref : request.subject.ref;
   // GitHub serves issue and pull-request comments from one endpoint, so a subject's
   // kind is proved against the item before anything is written to it. The legacy form
-  // is the pull-request form: an issue number there is refused the same way, which
-  // work-order mode relies on to keep review verdicts off issues (forge `dispatch.ts`).
-  const item = await readIssue(fetchImpl, token, ref);
-  const workitem = subjectRecord(
-    request.op === 'workitem.comment.upsert' ? request.subject : { kind: 'pr', ref },
-    item
-  );
-  // The legacy form's result shape predates subjects and carries no work item.
-  const subject = request.op === 'workitem.comment.upsert' ? { workitem } : {};
+  // is the pull-request form: it is proved by reading the pull request, which answers
+  // not found for an issue number and needs only the pull-request read the form already
+  // needs (a builder token may lack issues:read). Work-order mode relies on this to keep
+  // review verdicts off issues (forge `dispatch.ts`).
+  let subject: { workitem?: ReturnType<typeof subjectRecord> } = {};
+  if (request.op === 'workitem.comment.upsert') {
+    subject = { workitem: subjectRecord(request.subject, await readIssue(fetchImpl, token, ref)) };
+  } else {
+    await readPull(fetchImpl, token, ref);
+  }
   const { root, path } = location(ref.repo);
   const issue = `${root}/repos/${path}/issues/${String(ref.number)}`;
   const comments = await githubPages(fetchImpl, token, `${issue}/comments`, raw =>
