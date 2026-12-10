@@ -15,6 +15,7 @@ import { trackTempRoots } from '@archon/paths/test-utils';
 import {
   buildSubprocessDockerArgs,
   execOwnedProcessGroup,
+  hostSubprocessEnv,
   containerCommandName,
   isSubprocessTimeout,
   NODE_OUTPUT_MAX_BYTES,
@@ -821,5 +822,61 @@ describe('buildSubprocessDockerArgs — bash/script env isolation', () => {
     const shared = dockerExecPrefix(CTX, { interactive: false, env });
     expect(shared).toContain('KEEP=1');
     expect(args.slice(args.indexOf('-e'), args.indexOf('cid-9'))).toEqual(shared.slice(1, -1));
+  });
+});
+
+describe('work-order mode keeps the Claude login out of host shell and script children', () => {
+  // Synthetic values only.
+  const login = {
+    ARCHON_CLAUDE_ACCOUNTS: 'factory',
+    ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-grant-token-0001',
+    ANTHROPIC_AUTH_TOKEN: 'synthetic-relay-token-0002',
+    ANTHROPIC_API_KEY: 'synthetic-api-key-0003',
+    CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-oauth-token-0004',
+  };
+  const withHostEnv = async (mode: string | undefined, run: () => Promise<void>) => {
+    const saved = Object.fromEntries(
+      [...Object.keys(login), 'ARCHON_WORK_ORDER_MODE'].map(key => [key, process.env[key]])
+    );
+    Object.assign(process.env, login);
+    if (mode === undefined) delete process.env.ARCHON_WORK_ORDER_MODE;
+    else process.env.ARCHON_WORK_ORDER_MODE = mode;
+    try {
+      await run();
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  };
+  const printLogin = `for k in ${Object.keys(login).join(' ')}; do printf '%s=%s\n' "$k" "\${!k-unset}"; done`;
+
+  posixOnly('strips both the host and the managed layer in work-order mode', async () => {
+    await withHostEnv('1', async () => {
+      const invocation = bashInvocation(printLogin);
+      const { stdout } = await runSubprocess(
+        { kind: 'host' },
+        git.resolveBashPath(),
+        invocation.args,
+        {
+          input: invocation.input,
+          cwd: import.meta.dir,
+          env: { ANTHROPIC_API_KEY: 'synthetic-managed-key-0005' },
+          retention: { standalone: true },
+        }
+      );
+      for (const key of Object.keys(login)) expect(stdout).toContain(`${key}=unset`);
+    });
+  });
+
+  test('an invalid mode value strips too, and mode off passes the env through', async () => {
+    await withHostEnv('maybe', async () => {
+      const env = hostSubprocessEnv({ CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-managed-0006' });
+      for (const key of Object.keys(login)) expect(env[key]).toBeUndefined();
+    });
+    await withHostEnv(undefined, async () => {
+      expect(hostSubprocessEnv({})).toMatchObject(login);
+    });
   });
 });

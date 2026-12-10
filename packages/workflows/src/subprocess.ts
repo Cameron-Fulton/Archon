@@ -9,9 +9,39 @@ import {
   collectCredentialValues,
   redactCredentialValues,
 } from '@archon/paths/credential-redaction';
+import { trustedHostEnv, workOrderModeFailClosed } from '@archon/paths/work-order-env';
 import { logExecOutput } from './logger';
 
 export { retainStreamTail } from './executor-shared';
+
+/** Claude login variables a work-order host holds for its provider calls only. */
+const WORK_ORDER_LOGIN_KEYS = new Set([
+  'ARCHON_CLAUDE_ACCOUNTS',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+]);
+
+function isWorkOrderLoginKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return WORK_ORDER_LOGIN_KEYS.has(name) || name.startsWith('ARCHON_CLAUDE_ACCOUNT_');
+}
+
+/**
+ * The environment a host `bash:`/`script:` body or `until_bash` runs with: the host's own,
+ * overlaid with the Archon-managed `managed` env. In work-order mode the Factory's Claude
+ * login is removed from both layers: a script node runs whatever the repository's workflow
+ * says, and nothing it starts needs the login (the provider binds it from the host
+ * environment, never from a script's). An invalid mode value counts as on.
+ */
+export function hostSubprocessEnv(managed: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const env = { ...process.env, ...managed };
+  if (!workOrderModeFailClosed(trustedHostEnv())) return env;
+  for (const key of Object.keys(env)) {
+    if (isWorkOrderLoginKey(key)) delete env[key];
+  }
+  return env;
+}
 
 /**
  * Reduce a host-resolved command to the name the container image exposes on
@@ -311,10 +341,11 @@ export async function runSubprocess(
     throw new Error('Owned subprocess groups require host execution');
   }
   const subprocessEnv =
-    execContext.kind === 'container' ? options.env : { ...process.env, ...options.env };
+    execContext.kind === 'container' ? options.env : hostSubprocessEnv(options.env);
   // Both outcomes redact against the same values, so the credential set is resolved
   // once here rather than separately per path — a success path that redacted less than
-  // the failure path would be the security hole, not a style difference.
+  // the failure path would be the security hole, not a style difference. It is resolved
+  // from the unstripped env, so a login work-order mode withheld is still redacted.
   const credentialValues = subprocessCredentialValues(execContext, options);
   const retention = options.retention;
   const outputLimitBytes = options.outputLimitBytes ?? NODE_OUTPUT_MAX_BYTES;
