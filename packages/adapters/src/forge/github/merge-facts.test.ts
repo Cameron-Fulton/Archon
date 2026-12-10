@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { forgeResponseSchema, type ForgeRequest } from '@archon/forge/operations';
+import { pull } from './lifecycle-fixture';
 import { handleGithubOperation } from './operations';
 
 const repo = { host: 'github.com', path: 'archon/test' };
@@ -24,7 +25,8 @@ function fakeGitHub(answer: (call: Call) => unknown): { fetch: typeof fetch; cal
     const call: Call =
       url === GRAPHQL ? { url, query: body?.query, variables: body?.variables } : { url };
     calls.push(call);
-    return Response.json(answer(call));
+    const value = answer(call);
+    return value instanceof Response ? value : Response.json(value);
   }) as typeof fetch;
   return { fetch: fetchImpl, calls };
 }
@@ -54,6 +56,7 @@ const restComment = (id: number, user: { id: number; login: string; type?: strin
 describe('workitem.comments', () => {
   test('reads every page and projects each author: its REST type, unknown as null, deleted as none', async () => {
     const github = fakeGitHub(({ url }) => {
+      if (url === `${API}/pulls/7`) return pull();
       if (url === `${API}/issues/7`) return issue(true);
       if (url.endsWith('page=1'))
         return Array.from({ length: 100 }, (_, index) =>
@@ -92,10 +95,27 @@ describe('workitem.comments', () => {
     expect(forgeResponseSchema.safeParse(response).success).toBe(true);
   });
 
-  test('refuses an issue asked for as a pull request before reading its comments', async () => {
-    const github = fakeGitHub(() => issue(false));
+  // Work-order mode allows this read only on a pull request; an issue's own text, which
+  // /issues/{n} returns, must never reach that caller.
+  test('refuses an issue asked for as a pull request without reading the issue', async () => {
+    const github = fakeGitHub(({ url }) =>
+      url === `${API}/pulls/7`
+        ? Response.json({ message: 'Not Found' }, { status: 404 })
+        : issue(false)
+    );
     expect(
       await run({ operationId: 'c', op: 'workitem.comments', subject: { kind: 'pr', ref } }, github)
+    ).toMatchObject({ ok: false, error: { kind: 'not_found' } });
+    expect(github.calls.map(call => call.url)).toEqual([`${API}/pulls/7`]);
+  });
+
+  test('still proves an issue subject by reading the issue', async () => {
+    const github = fakeGitHub(({ url }) => (url === `${API}/issues/7` ? issue(true) : []));
+    expect(
+      await run(
+        { operationId: 'c', op: 'workitem.comments', subject: { kind: 'issue', ref } },
+        github
+      )
     ).toMatchObject({ ok: false, error: { kind: 'invalid_request' } });
     expect(github.calls.map(call => call.url)).toEqual([`${API}/issues/7`]);
   });

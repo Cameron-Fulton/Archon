@@ -148,7 +148,12 @@ export async function handleGithubWorkItemComments(
   token: string
 ): Promise<ForgeResponse> {
   const { ref } = request.subject;
-  // One endpoint serves issue and pull-request comments, so the kind is proved first.
+  // One endpoint serves issue and pull-request comments, so the kind is proved first. A
+  // pull-request subject is proved by reading the pull request, which answers not found
+  // for an issue number, before the item endpoint is read at all: work-order mode allows
+  // this read only on a pull request (forge `dispatch.ts`), and an issue's text must never
+  // reach that caller.
+  if (request.subject.kind === 'pr') await readPull(fetchImpl, token, ref);
   const workitem = subjectRecord(request.subject, await readIssue(fetchImpl, token, ref));
   const { root, path } = location(ref.repo);
   const comments = await githubPages(
