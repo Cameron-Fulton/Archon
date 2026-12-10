@@ -3899,3 +3899,118 @@ describe('buildRequestSubprocessEnv credential input log', () => {
     expect(credentialInputLogs()).toEqual([{ credentialInput: 'none', credentialKeys: [] }]);
   });
 });
+
+describe('per-call redaction covers setup, hooks and readiness', () => {
+  // Synthetic credential delivered in the request env under a secret-shaped name.
+  const SECRET = 'zq9-fixture-request-credential-77';
+  const request = (extra: Partial<RequestOptions> = {}): RequestOptions => ({
+    env: { FIXTURE_API_KEY: SECRET },
+    ...extra,
+  });
+  const hookOptions = { signal: new AbortController().signal };
+
+  test('a credential straddling the tool-output cut is redacted before the cut', async () => {
+    const head = TOOL_OUTPUT_MAX_CHARS - 10;
+    mockQuery.mockImplementation(async function* (args) {
+      yield {
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: 'cut-id', name: 'Bash', input: {} }] },
+      };
+      await args.options?.hooks?.PostToolUse?.[0]?.hooks?.[0]?.(
+        {
+          tool_name: 'Bash',
+          tool_use_id: 'cut-id',
+          tool_response: `${'x'.repeat(head)}${SECRET} tail`,
+        } as never,
+        'cut-id',
+        hookOptions
+      );
+    });
+    const chunks = await chunksOf('test', '/workspace', undefined, request());
+    const update = chunks.find(chunk => chunk.type === 'tool_call_update');
+    const output = JSON.stringify(update);
+    // Cut first, the kept 10 characters were a piece whole-value redaction cannot see.
+    expect(output).not.toContain(SECRET.slice(0, 10));
+    expect(output).toContain('[REDACTED]'.slice(0, 10));
+  });
+
+  test("a PostToolUse hook failure logs a redacted message and never the tool's input", async () => {
+    mockQuery.mockImplementation(async function* (args) {
+      await args.options?.hooks?.PostToolUse?.[0]?.hooks?.[0]?.(
+        {
+          tool_name: 'Bash',
+          tool_use_id: 'boom-id',
+          tool_response: {
+            toJSON: () => {
+              throw new Error(`cannot serialize ${SECRET}`);
+            },
+          },
+        } as never,
+        'boom-id',
+        hookOptions
+      );
+      yield { type: 'result', session_id: 'sid' };
+    });
+    await chunksOf('test', '/workspace', undefined, request());
+    const logged = JSON.stringify(
+      mockLogger.error.mock.calls.filter(call => call[1] === 'claude.post_tool_use_hook_error')
+    );
+    expect(logged).toContain('boom-id');
+    expect(logged).not.toContain(SECRET);
+    expect(logged).not.toContain('tool_response');
+  });
+
+  test('a setup failure quoting a request credential is redacted', async () => {
+    pluginInventorySpy.mockRejectedValue(
+      new ClassifiedProviderError('misconfigured', `Cannot list Claude plugins: ${SECRET}`)
+    );
+    const chunks = await chunksOf('test', tmpdir(), undefined, {
+      ...request(),
+      nodeConfig: { nodeId: 'closed-node' },
+    });
+    expect(mockQuery).not.toHaveBeenCalled();
+    expect(JSON.stringify(chunks)).not.toContain(SECRET);
+    expect(JSON.stringify(chunks)).toContain('Cannot list Claude plugins');
+  });
+
+  test('an API error the SDK writes as synthetic text is logged redacted', async () => {
+    sdkYields(
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        error: 'unknown',
+        message: {
+          model: '<synthetic>',
+          content: [{ type: 'text', text: `connection failed with ${SECRET}` }],
+        },
+      },
+      { type: 'result', subtype: 'success', is_error: false, session_id: 's' }
+    );
+    await chunksOf('test', '/workspace', undefined, request());
+    const logged = JSON.stringify(
+      mockLogger.warn.mock.calls.filter(call => call[1] === 'claude.synthetic_error_message')
+    );
+    expect(logged).toContain('connection failed');
+    expect(logged).not.toContain(SECRET);
+  });
+
+  test('an MCP readiness error quoting a credential is redacted', async () => {
+    const root = tempRoots(mkdtempSync(join(tmpdir(), 'claude-mcp-redact-')));
+    const mcp = join(root, 'mcp.json');
+    writeFileSync(mcp, JSON.stringify({ declared: { command: 'fixture' } }));
+    mockQuery.mockImplementation(() => {
+      const stream = (async function* () {})();
+      return Object.assign(stream, {
+        initializationResult: async () => undefined,
+        mcpServerStatus: async () => [
+          { name: 'declared', status: 'failed', error: `auth ${SECRET} rejected` },
+        ],
+        close: () => undefined,
+      });
+    });
+    const chunks = await chunksOf('test', root, undefined, request({ nodeConfig: { mcp } }));
+    const text = JSON.stringify(chunks);
+    expect(text).toContain('mcp_server_status');
+    expect(text).not.toContain(SECRET);
+  });
+});

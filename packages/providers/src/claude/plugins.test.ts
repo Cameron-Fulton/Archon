@@ -37,6 +37,19 @@ async function failureOf(promise: Promise<unknown>): Promise<ClassifiedProviderE
 }
 
 describe('readClaudePluginInventory', () => {
+  test.each([
+    ['invalid JSON on stdout', (secret: string) => fakeCli(`${'y'.repeat(190)}${secret}`)],
+    ['a failure on stderr', (secret: string) => fakeCli('', 1, `auth ${secret} refused`)],
+  ])('redacts a credential from the call env out of %s, before shortening', async (_label, cli) => {
+    // Synthetic; the 200-character cut lands inside it on stdout.
+    const secret = 'zq9-fixture-plugin-list-token-55';
+    const cmd = cli(secret);
+    cmd.env = { ...cmd.env, FIXTURE_TOKEN: secret };
+    const failure = await failureOf(readClaudePluginInventory(cmd));
+    expect(failure.message).not.toContain(secret.slice(0, 10));
+    expect(failure.message).toContain('Cannot list Claude plugins');
+  });
+
   test('returns each installed id once, ignoring fields Archon does not read', async () => {
     // Cut down from a real `claude plugin list --json` (2.1.282): one record per
     // install scope, so an id can repeat.

@@ -30,6 +30,10 @@ import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { SDKMessage, Settings } from '@anthropic-ai/claude-agent-sdk';
 import { createLogger } from '@archon/paths';
+import {
+  collectCredentialValues,
+  redactCredentialValues,
+} from '@archon/paths/credential-redaction';
 import { z } from 'zod';
 import { ClassifiedProviderError } from '../shared/failure';
 import type { ExecutionContext } from '../types';
@@ -146,6 +150,10 @@ export function buildPluginListCommand(input: {
 export async function readClaudePluginInventory(
   cmd: PluginListCommand
 ): Promise<ClaudePluginInventory> {
+  // The listing runs with the call's env, so its output can echo a credential. Evidence is
+  // redacted whole before it is shortened.
+  const secrets = collectCredentialValues(cmd.env);
+  const evidence = (text: string): string => redactCredentialValues(text, secrets);
   const stdout = await new Promise<string>((resolve, reject) => {
     execFile(
       cmd.command,
@@ -163,7 +171,7 @@ export async function readClaudePluginInventory(
           // Not error.message: it repeats the full argv, which for a container run
           // carries the session env (credentials included) as `-e KEY=VALUE`.
           const detail =
-            err.trim() ||
+            evidence(err.trim()) ||
             (signal
               ? `killed by ${signal}${error.killed ? ' (timed out)' : ''}`
               : typeof error.code === 'number'
@@ -189,7 +197,7 @@ export async function readClaudePluginInventory(
   } catch {
     throw new ClassifiedProviderError(
       'misconfigured',
-      `Cannot list Claude plugins: \`claude plugin list --json\` printed invalid JSON: ${stdout.slice(0, 200)}`
+      `Cannot list Claude plugins: \`claude plugin list --json\` printed invalid JSON: ${evidence(stdout).slice(0, 200)}`
     );
   }
   const parsed = pluginListSchema.safeParse(json);

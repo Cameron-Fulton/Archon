@@ -64,8 +64,10 @@ import { markStaleResume } from './stale-resume';
 import { createLogger } from '@archon/paths';
 import {
   collectCredentialValues,
+  MIN_SECRET_LENGTH,
   redactCredentialValues,
 } from '@archon/paths/credential-redaction';
+import { trustedHostEnv } from '@archon/paths/work-order-env';
 import { withResumedOutcome, resumedOutcome } from '../shared/resumed';
 import { closeOpenToolCalls } from '../shared/tool-calls';
 import { diagnoseBinary } from '../shared/binary-diagnostics';
@@ -287,16 +289,16 @@ function buildBaseClaudeOptions(
   openSubtasks: OpenSubtasks,
   env: NodeJS.ProcessEnv,
   cliPath: string | undefined,
-  settingSources: (typeof SETTING_SOURCES)[number][]
+  settingSources: (typeof SETTING_SOURCES)[number][],
+  redact: (text: string) => string
 ): Options {
   const isJsExecutable = shouldPassNoEnvFile(cliPath);
   getLog().debug({ cliPath: cliPath ?? null, isJsExecutable }, 'claude.subprocess_env_file_flag');
   // The CLI's stderr can carry the credential it was given (a verbose fetch log prints its
   // Authorization header), so every line is redacted before it is kept, logged or becomes
-  // failure evidence.
-  // A short value such as "1" under a secret-sounding name is no credential; masking it would only
-  // blank every "1" in the output.
-  const stderrSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
+  // failure evidence. A short value such as "1" under a secret-sounding name is no
+  // credential; `collectCredentialValues` leaves it out.
+  const stderrSecrets = collectCredentialValues(env);
 
   // The SDK resolves a native host binary before calling the spawn hook unless
   // an executable path is supplied. This placeholder is never executed: the
@@ -349,7 +351,7 @@ function buildBaseClaudeOptions(
     // async hooks, which Archon does not register today.
     includeHookEvents: true,
     hooks: {
-      ...buildToolCaptureHooks(toolResultQueue),
+      ...buildToolCaptureHooks(toolResultQueue, redact),
       ...(requestOptions?.outputFormat !== undefined
         ? { Stop: [holdTurnEndWhileSubtasksRun(openSubtasks)] }
         : {}),
@@ -475,6 +477,48 @@ function maskCredentialFragments(text: string, secrets: readonly string[]): stri
   return result;
 }
 
+/**
+ * The redaction one Claude call applies to everything it captures. It starts, before any setup
+ * step runs, from the host environment and the request's env, so a setup failure is already
+ * redacted, and grows with the call's own subprocess env once that is built.
+ */
+export class CallRedaction {
+  secrets: string[] = [];
+  logins: string[] = [];
+
+  constructor(...envs: Readonly<Record<string, string | undefined>>[]) {
+    for (const env of envs) this.add(env);
+  }
+
+  add(env: Readonly<Record<string, string | undefined>>): void {
+    this.secrets = [...new Set([...this.secrets, ...collectCredentialValues(env)])].sort(
+      (a, b) => b.length - a.length
+    );
+    this.logins = [...new Set([...this.logins, ...claudeLoginValues(env)])];
+  }
+
+  /** `text` with every value, and every cut piece of a login, removed. */
+  readonly text = (text: string): string => {
+    const whole = redactCredentialValues(text, this.secrets);
+    return this.logins.length === 0 ? whole : maskCredentialFragments(whole, this.logins);
+  };
+
+  readonly chunk = (chunk: MessageChunk): MessageChunk =>
+    redactChunk(chunk, this.secrets, this.logins);
+}
+
+/** Every chunk `source` yields, redacted; its return value is passed through. */
+async function* redactedYields<R>(
+  source: AsyncGenerator<MessageChunk, R>,
+  redaction: CallRedaction
+): AsyncGenerator<MessageChunk, R> {
+  for (;;) {
+    const step = await source.next();
+    if (step.done) return step.value;
+    yield redaction.chunk(step.value);
+  }
+}
+
 /** `chunk` with every credential value, and every cut piece of a `fragments` value, removed from
  * its text; unchanged when there is none. */
 export function redactChunk(
@@ -495,7 +539,7 @@ export function redactThrownError(
 ): void {
   if (!(error instanceof Error)) return;
   const values = [...new Set(secrets)]
-    .filter(value => value.length >= 8)
+    .filter(value => value.length >= MIN_SECRET_LENGTH)
     .sort((a, b) => b.length - a.length);
   const clean = (text: string): string => {
     const whole = redactCredentialValues(text, values);
@@ -531,11 +575,27 @@ function reportStderrLine(stderrLines: string[], output: string): void {
 
 // ─── Tool Capture Hooks ──────────────────────────────────────────────────
 
+/** A hook failure's log fields: its redacted message and the tool call, never the tool's input or output. */
+function hookErrorFields(
+  error: unknown,
+  toolUseId: string,
+  redact: (text: string) => string
+): Record<string, string> {
+  return {
+    error: redact(error instanceof Error ? error.message : String(error)),
+    toolUseId,
+  };
+}
+
 /**
  * Build SDK hooks that capture tool use results into a shared queue.
- * The queue is drained during stream normalization.
+ * The queue is drained during stream normalization. Output is redacted before it is
+ * shortened: a cut through a credential would leave pieces whole-value redaction misses.
  */
-function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hooks'] {
+function buildToolCaptureHooks(
+  toolResultQueue: ToolResultEntry[],
+  redact: (text: string) => string
+): Options['hooks'] {
   return {
     PostToolUse: [
       {
@@ -548,11 +608,14 @@ function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hoo
                 type: 'tool_call_update',
                 toolCallId: input.tool_use_id,
                 status: 'completed',
-                ...truncateToolOutput(text),
+                ...truncateToolOutput(redact(text)),
               };
               toolResultQueue.push(update);
             } catch (e) {
-              getLog().error({ err: e, input }, 'claude.post_tool_use_hook_error');
+              getLog().error(
+                hookErrorFields(e, input.tool_use_id, redact),
+                'claude.post_tool_use_hook_error'
+              );
             }
             return { continue: true };
           }) as HookCallback,
@@ -568,11 +631,14 @@ function buildToolCaptureHooks(toolResultQueue: ToolResultEntry[]): Options['hoo
                 type: 'tool_call_update',
                 toolCallId: input.tool_use_id,
                 status: input.is_interrupt === true ? 'cancelled' : 'failed',
-                ...truncateToolOutput(input.error),
+                ...truncateToolOutput(redact(input.error)),
               };
               toolResultQueue.push(update);
             } catch (e) {
-              getLog().error({ err: e, input }, 'claude.post_tool_use_failure_hook_error');
+              getLog().error(
+                hookErrorFields(e, input.tool_use_id, redact),
+                'claude.post_tool_use_failure_hook_error'
+              );
             }
             return { continue: true };
           }) as HookCallback,
@@ -588,6 +654,7 @@ interface QueryRun {
   stderrLines: string[];
   toolResultQueue: ToolResultEntry[];
   openSubtasks: OpenSubtasks;
+  redaction: CallRedaction;
 }
 
 /**
@@ -622,6 +689,7 @@ async function* buildQueryOptions(
   // process.env never crosses the boundary (the isolation invariant); the host
   // path inherits the (already-cleaned) process env.
   const env = buildRequestSubprocessEnv(requestOptions);
+  run.redaction.add(env);
   // Ask the CLI for its session-state events: `idle` is what tells a finished turn
   // from a result that arrived while background agents still run.
   env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = '1';
@@ -640,7 +708,8 @@ async function* buildQueryOptions(
     run.openSubtasks,
     env,
     resolvedCliPath,
-    [...settingSources]
+    [...settingSources],
+    run.redaction.text
   );
 
   let pluginScope: PluginScope | undefined;
@@ -824,27 +893,29 @@ export class ClaudeProvider implements IAgentProvider {
     let closeInput: (() => void) | undefined;
     let preparedQuery: ReturnType<typeof query> | undefined;
     const openSubtasks = new OpenSubtasks();
-    let callEnvSecrets: string[] = [];
-    let callLoginValues: string[] = [];
+    // Before any setup step: a node-config, plugin-inventory or binding failure is redacted
+    // against the host's login and the request's credentials too.
+    const redaction = new CallRedaction(trustedHostEnv(), {
+      ...process.env,
+      ...requestOptions?.env,
+    });
 
     try {
       if (requestOptions?.abortSignal?.aborted) {
         throw new Error('Query aborted');
       }
       const toolResultQueue: ToolResultEntry[] = [];
-      const { options, env, mcpNames, pluginScope } = yield* buildQueryOptions(
-        cwd,
-        resumeSessionId,
-        requestOptions,
-        {
+      // Setup warnings can quote a config value or a command's output.
+      const { options, env, mcpNames, pluginScope } = yield* redactedYields(
+        buildQueryOptions(cwd, resumeSessionId, requestOptions, {
           controller,
           stderrLines,
           toolResultQueue,
           openSubtasks,
-        }
+          redaction,
+        }),
+        redaction
       );
-      callEnvSecrets = collectCredentialValues(env).filter(value => value.length >= 8);
-      callLoginValues = claudeLoginValues(env);
 
       const input = createQueryInput(
         prompt,
@@ -869,7 +940,11 @@ export class ClaudeProvider implements IAgentProvider {
       const firstEventTimeoutMs = getFirstEventTimeoutMs();
       if (mcpNames.length > 0) {
         preparedQuery = rawEvents;
-        yield* awaitMcpReadiness(rawEvents, mcpNames, controller, firstEventTimeoutMs, diagnostics);
+        // A server's readiness error can quote its command line or env.
+        yield* redactedYields(
+          awaitMcpReadiness(rawEvents, mcpNames, controller, firstEventTimeoutMs, diagnostics),
+          redaction
+        );
       }
       input.admit();
       const events = withFirstMessageTimeout(
@@ -886,7 +961,7 @@ export class ClaudeProvider implements IAgentProvider {
       // whenever a resume was requested.
       for await (const streamed of withResumedOutcome(
         closeOpenToolCalls(
-          streamClaudeMessages(events, toolResultQueue, spendBaseline, closeInput),
+          streamClaudeMessages(events, toolResultQueue, spendBaseline, closeInput, redaction.text),
           // A result can arrive while background agents still run their tools.
           { resultEndsTurn: false }
         ),
@@ -903,15 +978,15 @@ export class ClaudeProvider implements IAgentProvider {
         // What the agent and its commands print (tool output, text, results) can carry the bound
         // login, which an agent's command can read from its parent's environment: every chunk is
         // redacted against the call's credential values before Archon stores or shows it.
-        yield redactChunk(chunk, callEnvSecrets, callLoginValues);
+        yield redaction.chunk(chunk);
       }
     } catch (error) {
       // The SDK appends its own copy of the CLI's last stderr to the errors it raises; that copy
       // is redacted here, before the error is logged or becomes failure evidence.
       redactThrownError(
         error,
-        [...callEnvSecrets, ...collectCredentialValues(process.env)],
-        callLoginValues
+        [...redaction.secrets, ...collectCredentialValues(process.env)],
+        redaction.logins
       );
       yield* thrownErrorChunks(error, {
         callerAborted: requestOptions?.abortSignal?.aborted === true,

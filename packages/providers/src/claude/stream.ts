@@ -108,6 +108,8 @@ type StreamStep = 'next' | 'stop';
 interface StreamState extends ResultSpendState {
   readonly toolResultQueue: ToolResultEntry[];
   readonly closeInput: () => void;
+  /** The call's redaction, applied before any text is shortened or logged. */
+  readonly redact: (text: string) => string;
   // Synthetic error message recorded while waiting for the terminal result to
   // confirm it (#1797). Detection is two-signal: the typed wrapper `error`
   // field on a '<synthetic>' assistant message, then `is_error: true` on the
@@ -148,11 +150,13 @@ export async function* streamClaudeMessages(
   events: AsyncGenerator,
   toolResultQueue: ToolResultEntry[],
   spendBaseline: SpendBaseline,
-  closeInput: () => void
+  closeInput: () => void,
+  redact: (text: string) => string = text => text
 ): AsyncGenerator<MessageChunk> {
   const state: StreamState = {
     toolResultQueue,
     closeInput,
+    redact,
     spendBaseline,
     pendingSdkError: undefined,
     answeringModel: undefined,
@@ -235,7 +239,10 @@ function* streamAssistant(state: StreamState, message: AssistantMessage): Genera
       .map(b => b.text)
       .join('\n');
     state.pendingSdkError = { code: message.error, text };
-    getLog().warn({ errorCode: message.error, text }, 'claude.synthetic_error_message');
+    getLog().warn(
+      { errorCode: message.error, text: state.redact(text) },
+      'claude.synthetic_error_message'
+    );
     // Withhold the error prose from the output stream — yielding it is
     // what poisons downstream $node.output. If the terminal result
     // contradicts (no is_error), the text is yielded late as a fail-safe.
@@ -281,7 +288,7 @@ function* streamToolResults(state: StreamState, content: unknown): Generator<Mes
       type: 'tool_call_update',
       toolCallId: block.tool_use_id,
       status: block.is_error === true ? 'failed' : 'completed',
-      ...truncateToolOutput(toolResultText(block.content)),
+      ...truncateToolOutput(state.redact(toolResultText(block.content))),
     };
   }
 }
@@ -636,7 +643,7 @@ function* settleStream(state: StreamState): Generator<MessageChunk> {
   // SDK ends every turn with a result, so this is an abnormal end (#1797).
   if (state.pendingSdkError !== undefined) {
     getLog().error(
-      { errorCode: state.pendingSdkError.code, text: state.pendingSdkError.text },
+      { errorCode: state.pendingSdkError.code, text: state.redact(state.pendingSdkError.text) },
       'claude.synthetic_error_stream_ended'
     );
     yield failureResultChunk(
