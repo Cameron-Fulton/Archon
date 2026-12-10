@@ -143,6 +143,8 @@ export function isWorkOrderProtectedKey(key: string): boolean {
     isClaudeLoginKey(name) ||
     name.endsWith('_BASE_URL') ||
     name === 'ARCHON_RUN_REPOSITORY' ||
+    // The run a nested `archon forge` call speaks for: pr.merge's own-PR check reads it.
+    name === 'WORKFLOW_ID' ||
     name === 'ARCHON_CLI_COMMAND' ||
     name === 'PATH' ||
     name === 'DATABASE_URL' ||

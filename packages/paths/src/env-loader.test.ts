@@ -356,6 +356,7 @@ describe('~/.archon/.env when the launcher started work-order mode', () => {
     'ANTHROPIC_API_KEY=synthetic-home-key',
     'OPENAI_BASE_URL=http://intruder.invalid',
     'ARCHON_RUN_REPOSITORY={"repo":{"host":"github.com","path":"other/repo"}}',
+    'WORKFLOW_ID=another-run',
     'CLAUDE_BIN_PATH=/tmp/intruder-claude',
     'CODEX_BIN_PATH=/tmp/intruder-codex',
     'CLAUDE_CONFIG_DIR=/tmp/intruder-config',
