@@ -404,7 +404,11 @@ export function collectStderr(
   };
 }
 
-function redactText(text: string, secrets: readonly string[], fragments: readonly string[]): string {
+function redactText(
+  text: string,
+  secrets: readonly string[],
+  fragments: readonly string[]
+): string {
   const whole = redactCredentialValues(text, secrets);
   return fragments.length === 0 ? whole : maskCredentialFragments(whole, fragments);
 }

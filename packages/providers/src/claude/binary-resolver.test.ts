@@ -226,7 +226,9 @@ describe('resolveClaudeBinaryWithSource in work-order mode (binary mode)', () =>
   test('refuses a JavaScript entry point, which would run under whatever runtime PATH finds', async () => {
     pathKindSpy = spyOn(resolver, 'pathKind').mockReturnValue('file');
     launch({ CLAUDE_BIN_PATH: '/opt/factory/lib/cli.js' });
-    await expect(resolver.resolveClaudeBinaryWithSource()).rejects.toThrow('native Claude Code binary');
+    await expect(resolver.resolveClaudeBinaryWithSource()).rejects.toThrow(
+      'native Claude Code binary'
+    );
   });
 });
 
