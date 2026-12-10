@@ -7,6 +7,7 @@
  * boot strip deletes. So what the mode and the login are read from is the environment as
  * it stood before the repository scope loaded: {@link trustedHostEnv}.
  */
+import { ARCHON_HOME_INPUT_KEYS } from './home-input-keys';
 
 const TRUTHY = new Set(['1', 'true']);
 const FALSY = new Set(['', '0', 'false']);
@@ -63,12 +64,98 @@ export function isClaudeLoginKey(key: string): boolean {
   );
 }
 
+/** Interpreter and shell switches that load code, and settings that replace trusted certificates. */
+const LOADER_INJECTION_KEYS = new Set([
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'CURL_CA_BUNDLE',
+  'REQUESTS_CA_BUNDLE',
+  'GCONV_PATH',
+  'BASH_ENV',
+  'ENV',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'PS4',
+  'PROMPT_COMMAND',
+  'ZDOTDIR',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PERL5OPT',
+  'PERL5LIB',
+  'PERLLIB',
+  'RUBYOPT',
+  'RUBYLIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+]);
+
+/**
+ * Keys that change how a runtime loads code, whom it trusts or where its traffic goes: the
+ * dynamic loader's, Bun's, Node's (except NODE_ENV), any proxy (except NO_PROXY) and the
+ * interpreter and shell switches above. PATH and GIT_* are not on it: the engine delivers
+ * the `archon` shim's search path and the run's git credential helper through them.
+ */
+export function isLoaderInjectionKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return (
+    name.startsWith('LD_') ||
+    name.startsWith('DYLD_') ||
+    name.startsWith('BUN_') ||
+    (name.startsWith('NODE_') && name !== 'NODE_ENV') ||
+    (name.endsWith('_PROXY') && name !== 'NO_PROXY') ||
+    LOADER_INJECTION_KEYS.has(name)
+  );
+}
+
+/**
+ * Keys that pick the executable a credentialed call runs, or the directory a CLI loads its
+ * settings, hooks and stored login from: any `*_BIN_PATH` or `*_BINARY_PATH` pin, the
+ * `archon` command scripts re-enter, and Claude Code's config, secure-storage and remote
+ * tools locations. In work-order mode only the launcher's values count.
+ */
+export function isExecutableSelectorKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return (
+    name.endsWith('_BIN_PATH') ||
+    name.endsWith('_BINARY_PATH') ||
+    name === 'ARCHON_CLI_COMMAND' ||
+    name === 'CLAUDE_CONFIG_DIR' ||
+    name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR' ||
+    name === 'CLAUDE_REMOTE_TOOLS_BRIDGE_URL'
+  );
+}
+
+/**
+ * Keys `~/.archon/.env` may not set or change once the launcher has started Archon in
+ * work-order mode: the launcher's own keys and every Claude login key, any provider
+ * endpoint (`*_BASE_URL`), the run's repository, the keys that move the Archon home,
+ * executable lookup (PATH) or gh's stored login, loader and proxy settings, and executable
+ * pins. The Factory points ARCHON_HOME into the agent's own home, so the agent can write
+ * that file.
+ */
+export function isWorkOrderProtectedKey(key: string): boolean {
+  const name = key.toUpperCase();
+  return (
+    isLauncherOwnedKey(name) ||
+    isClaudeLoginKey(name) ||
+    name.endsWith('_BASE_URL') ||
+    name === 'ARCHON_RUN_REPOSITORY' ||
+    name === 'PATH' ||
+    name === 'GH_CONFIG_DIR' ||
+    (ARCHON_HOME_INPUT_KEYS as readonly string[]).includes(name) ||
+    isLoaderInjectionKey(name) ||
+    isExecutableSelectorKey(name)
+  );
+}
+
 let trusted: NodeJS.ProcessEnv | undefined;
 
 /**
  * Record `process.env` as it stands before a repository's `.archon/.env` loads. Called by
- * `loadArchonEnv` once the user scope is in; the first record wins, so a later load in the
- * same process (a test, a second entry point) cannot replace it.
+ * `loadArchonEnv` once the user scope is in (in work-order mode, without any
+ * {@link isWorkOrderProtectedKey} change it asked for); the first record wins, so a later
+ * load in the same process (a test, a second entry point) cannot replace it.
  */
 export function recordTrustedHostEnv(env: NodeJS.ProcessEnv): void {
   trusted ??= Object.freeze({ ...env });

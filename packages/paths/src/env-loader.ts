@@ -41,6 +41,7 @@ import {
 import { applyEnvLogLevel, createLogger } from './logger';
 import { readCwdEnvKeys } from './strip-cwd-env';
 import {
+  isWorkOrderProtectedKey,
   recordTrustedHostEnv,
   WORK_ORDER_MODE_KEY,
   workOrderModeFailClosed,
@@ -134,19 +135,10 @@ export function loadArchonEnv(
 ): void {
   const env = options.env ?? process.env;
   const logLevelBefore = process.env.LOG_LEVEL;
+  // Read before any file loads: the launcher's mode, never one a file set.
+  const launchedInWorkOrderMode = workOrderModeFailClosed(env);
   const homePath = getArchonEnvPath(env);
-  if (existsSync(homePath)) {
-    const result = config({ path: homePath, processEnv: env, override: true, quiet: true });
-    if (result.error) {
-      console.error(`Error loading .env from ${homePath}: ${result.error.message}`);
-      console.error('Hint: Check for syntax errors in your .env file.');
-      process.exit(1);
-    }
-    const count = Object.keys(result.parsed ?? {}).length;
-    if (count > 0 && isVerboseBoot()) {
-      process.stderr.write(`[archon] loaded ${count} keys from ${displayPath(homePath)}\n`);
-    }
-  }
+  if (existsSync(homePath)) loadUserEnv(homePath, env, launchedInWorkOrderMode);
 
   options.afterUserLoad?.();
   if (env === process.env) recordTrustedHostEnv(env);
@@ -172,6 +164,36 @@ export function loadArchonEnv(
   // because the strip runs before the logger may load (LOG_LEVEL can be a stripped key).
   const { files, keys } = readCwdEnvKeys(cwd);
   if (keys.length > 0) createLogger('env').debug({ cwd, files, keys }, 'env.cwd_keys_stripped');
+}
+
+/**
+ * Apply `~/.archon/.env` over `env`. When the launcher started Archon in work-order mode,
+ * the file may not set or change any {@link isWorkOrderProtectedKey} key: the Factory points
+ * ARCHON_HOME into the agent's own home, so the agent can write this file, and the launcher's
+ * values (the mode, the granted login, the endpoints, the binary pins) must hold for the
+ * whole run. The refused names, never their values, go to stderr.
+ */
+function loadUserEnv(homePath: string, env: NodeJS.ProcessEnv, workOrder: boolean): void {
+  // Parse without applying, so a refused key changes nothing.
+  const result = config({ path: homePath, processEnv: {}, quiet: true });
+  if (result.error) {
+    console.error(`Error loading .env from ${homePath}: ${result.error.message}`);
+    console.error('Hint: Check for syntax errors in your .env file.');
+    process.exit(1);
+  }
+  const parsed = result.parsed ?? {};
+  const refused = workOrder ? Object.keys(parsed).filter(isWorkOrderProtectedKey) : [];
+  for (const key of refused) delete parsed[key];
+  if (refused.length > 0) {
+    process.stderr.write(
+      `[archon] work-order mode: ${displayPath(homePath)} may not set ${refused.join(', ')}; ignored\n`
+    );
+  }
+  Object.assign(env, parsed);
+  const count = Object.keys(parsed).length;
+  if (count > 0 && isVerboseBoot()) {
+    process.stderr.write(`[archon] loaded ${count} keys from ${displayPath(homePath)}\n`);
+  }
 }
 
 function loadRepoEnv(cwd: string, homePath: string, env: NodeJS.ProcessEnv): void {

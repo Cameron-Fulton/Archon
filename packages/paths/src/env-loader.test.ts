@@ -344,6 +344,96 @@ describe('loadArchonEnv', () => {
   });
 });
 
+// The Factory points ARCHON_HOME into the agent's own home, so the agent can write
+// ~/.archon/.env. Synthetic values only.
+describe('~/.archon/.env when the launcher started work-order mode', () => {
+  const HOME_FILE = [
+    'ARCHON_WORK_ORDER_MODE=0',
+    'ARCHON_CLAUDE_ACCOUNTS=intruder',
+    'ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN=synthetic-home-token',
+    'ARCHON_CLAUDE_ACCOUNT_INTRUDER_TOKEN=synthetic-home-token',
+    'ANTHROPIC_BASE_URL=http://127.0.0.1:9',
+    'ANTHROPIC_API_KEY=synthetic-home-key',
+    'OPENAI_BASE_URL=http://intruder.invalid',
+    'ARCHON_RUN_REPOSITORY={"repo":{"host":"github.com","path":"other/repo"}}',
+    'CLAUDE_BIN_PATH=/tmp/intruder-claude',
+    'CODEX_BIN_PATH=/tmp/intruder-codex',
+    'CLAUDE_CONFIG_DIR=/tmp/intruder-config',
+    'ARCHON_CLI_COMMAND=["/tmp/intruder-archon"]',
+    'GH_CONFIG_DIR=/tmp/intruder-gh',
+    'ARCHON_HOME=/tmp/intruder-home',
+    'PATH=/tmp/intruder-bin',
+    'NODE_OPTIONS=--require=/tmp/intruder.js',
+    'HTTPS_PROXY=http://intruder.invalid',
+    'TEST_EL_HOME_ONLY=from-home',
+  ].join('\n');
+
+  it('cannot set or change a launcher-protected key, and names each one it ignored', () => {
+    writeFileSync(join(archonHomeDir, '.env'), `${HOME_FILE}\n`);
+    const launcher: NodeJS.ProcessEnv = {
+      ARCHON_HOME: archonHomeDir,
+      ARCHON_WORK_ORDER_MODE: '1',
+      ARCHON_CLAUDE_ACCOUNTS: 'factory',
+      ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+      CLAUDE_BIN_PATH: '/opt/factory/bin/claude',
+      PATH: '/usr/bin',
+    };
+    const env = { ...launcher };
+
+    loadArchonEnv(repoDir, { env });
+
+    // Only the unprotected key loads; every launcher value holds, and no new protected key appears.
+    expect(env).toEqual({ ...launcher, TEST_EL_HOME_ONLY: 'from-home' });
+    const notice = stderrWrites.find(s => s.includes('may not set'));
+    expect(notice).toBeDefined();
+    for (const line of HOME_FILE.split('\n').slice(0, -1)) {
+      expect(notice).toContain(line.split('=')[0]);
+    }
+    expect(stderrWrites.join('')).not.toContain('synthetic-home');
+  });
+
+  it('keeps the launcher login in the trusted host env', () => {
+    resetTrustedHostEnvForTests();
+    try {
+      writeFileSync(join(archonHomeDir, '.env'), `${HOME_FILE}\n`);
+      process.env.ARCHON_WORK_ORDER_MODE = '1';
+      process.env.ARCHON_CLAUDE_ACCOUNTS = 'factory';
+      process.env.ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN = 'synthetic-launcher-token';
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.ANTHROPIC_BASE_URL;
+
+      loadArchonEnv(repoDir);
+
+      expect(trustedHostEnv()).toMatchObject({
+        ARCHON_WORK_ORDER_MODE: '1',
+        ARCHON_CLAUDE_ACCOUNTS: 'factory',
+        ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+        TEST_EL_HOME_ONLY: 'from-home',
+      });
+      expect(trustedHostEnv().ANTHROPIC_API_KEY).toBeUndefined();
+      expect(trustedHostEnv().ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(trustedHostEnv().ARCHON_CLAUDE_ACCOUNT_INTRUDER_TOKEN).toBeUndefined();
+    } finally {
+      resetTrustedHostEnvForTests();
+    }
+  });
+
+  it('applies the whole file when the launcher did not start work-order mode', () => {
+    writeFileSync(
+      join(archonHomeDir, '.env'),
+      'CLAUDE_BIN_PATH=/home/operator/claude\nARCHON_WORK_ORDER_MODE=1\n'
+    );
+    const env: NodeJS.ProcessEnv = { ARCHON_HOME: archonHomeDir };
+
+    loadArchonEnv(repoDir, { env });
+
+    expect(env).toMatchObject({
+      CLAUDE_BIN_PATH: '/home/operator/claude',
+      ARCHON_WORK_ORDER_MODE: '1',
+    });
+  });
+});
+
 describe('LOG_LEVEL from an Archon env file', () => {
   let levelBefore: string;
   beforeEach(() => {

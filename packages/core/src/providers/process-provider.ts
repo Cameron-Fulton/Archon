@@ -10,6 +10,7 @@ import {
 import { createLogger } from '@archon/paths';
 import {
   isLauncherOwnedKey,
+  isLoaderInjectionKey,
   trustedHostEnv,
   workOrderModeFailClosed,
 } from '@archon/paths/work-order-env';
@@ -76,57 +77,12 @@ function protocolFailure(
   );
 }
 
-/** Interpreter and shell switches that load code, and settings that replace trusted certificates. */
-const LOADER_INJECTION_KEYS = new Set([
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'CURL_CA_BUNDLE',
-  'REQUESTS_CA_BUNDLE',
-  'GCONV_PATH',
-  'BASH_ENV',
-  'ENV',
-  'SHELLOPTS',
-  'BASHOPTS',
-  'PS4',
-  'PROMPT_COMMAND',
-  'ZDOTDIR',
-  'PYTHONSTARTUP',
-  'PYTHONPATH',
-  'PYTHONHOME',
-  'PERL5OPT',
-  'PERL5LIB',
-  'PERLLIB',
-  'RUBYOPT',
-  'RUBYLIB',
-  'JAVA_TOOL_OPTIONS',
-  '_JAVA_OPTIONS',
-]);
-
-/**
- * Request-env keys that change how a runtime loads code, whom it trusts or where its traffic
- * goes: the dynamic loader's, Bun's, Node's (except NODE_ENV), any proxy (except NO_PROXY)
- * and the switches above. This is a deny-list, not an allow-list: a request env also carries
- * project config values a provider legitimately reads. PATH and GIT_* are not on it: the
- * engine itself delivers the `archon` shim's search path and the run's git credential
- * helper settings through the request env.
- */
-function isLoaderInjectionKey(key: string): boolean {
-  const name = key.toUpperCase();
-  return (
-    name.startsWith('LD_') ||
-    name.startsWith('DYLD_') ||
-    name.startsWith('BUN_') ||
-    (name.startsWith('NODE_') && name !== 'NODE_ENV') ||
-    (name.endsWith('_PROXY') && name !== 'NO_PROXY') ||
-    LOADER_INJECTION_KEYS.has(name)
-  );
-}
-
 /**
  * The request env a provider process is spawned with. In work-order mode a request (a
  * workflow's or a repository's config env) may neither inject code into the provider's
- * runtime nor shadow a launcher-owned value (the mode, the granted login, the relay): the
- * host keeps those. An invalid mode value counts as on.
+ * runtime (`isLoaderInjectionKey`, a deny-list: a request env also carries project config
+ * values a provider legitimately reads) nor shadow a launcher-owned value (the mode, the
+ * granted login, the relay): the host keeps those. An invalid mode value counts as on.
  */
 function requestEnv(env: SendQueryOptions['env']): SendQueryOptions['env'] {
   if (env === undefined || !workOrderModeFailClosed(trustedHostEnv())) return env;
