@@ -9,6 +9,7 @@ import {
 } from '@archon/paths/credential-redaction';
 import { createLogger } from '@archon/paths';
 import {
+  isExecutableSelectorKey,
   isLauncherOwnedKey,
   isLoaderInjectionKey,
   trustedHostEnv,
@@ -81,13 +82,19 @@ function protocolFailure(
  * The request env a provider process is spawned with. In work-order mode a request (a
  * workflow's or a repository's config env) may neither inject code into the provider's
  * runtime (`isLoaderInjectionKey`, a deny-list: a request env also carries project config
- * values a provider legitimately reads) nor shadow a launcher-owned value (the mode, the
- * granted login, the relay): the host keeps those. An invalid mode value counts as on.
+ * values a provider legitimately reads), shadow a launcher-owned value (the mode, the
+ * granted login, the relay), nor pick the executable or settings directory a provider runs
+ * with the login (`isExecutableSelectorKey`: the provider process reads `CLAUDE_BIN_PATH`
+ * from its own environment, which is this one): the host keeps those. An invalid mode value
+ * counts as on.
  */
 function requestEnv(env: SendQueryOptions['env']): SendQueryOptions['env'] {
   if (env === undefined || !workOrderModeFailClosed(trustedHostEnv())) return env;
   return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !isLoaderInjectionKey(key) && !isLauncherOwnedKey(key))
+    Object.entries(env).filter(
+      ([key]) =>
+        !isLoaderInjectionKey(key) && !isLauncherOwnedKey(key) && !isExecutableSelectorKey(key)
+    )
   );
 }
 

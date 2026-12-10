@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync, mkdtempSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { trackTempRoots } from '@archon/paths/test-utils';
+import { recordTrustedHostEnv, resetTrustedHostEnvForTests } from '@archon/paths/work-order-env';
 import { createMockLogger } from '../test/mocks/logger';
 import { ClassifiedProviderError } from '../shared/failure';
 import { classifyBinaryPath } from '../shared/binary-resolution';
@@ -172,6 +173,60 @@ describe('resolveClaudeBinaryPath (binary mode)', () => {
     expect(await rejectionMessage(resolver.resolveClaudeBinaryPath(dir))).toContain(
       `A Claude Code binary was found at ${nativePath}.`
     );
+  });
+});
+
+// The Factory hands the bound Claude login to whatever executable this resolves, so in
+// work-order mode only the launcher's CLAUDE_BIN_PATH counts. Synthetic paths only.
+describe('resolveClaudeBinaryWithSource in work-order mode (binary mode)', () => {
+  const nativePath = join(homedir(), '.local', 'bin', CLAUDE_BINARY_NAME);
+  const originalEnv = process.env.CLAUDE_BIN_PATH;
+  let pathKindSpy: ReturnType<typeof spyOn> | undefined;
+  const launch = (host: NodeJS.ProcessEnv): void => {
+    resetTrustedHostEnvForTests();
+    recordTrustedHostEnv({ ARCHON_WORK_ORDER_MODE: '1', ...host });
+  };
+
+  afterEach(() => {
+    resetTrustedHostEnvForTests();
+    pathKindSpy?.mockRestore();
+    pathKindSpy = undefined;
+    if (originalEnv === undefined) delete process.env.CLAUDE_BIN_PATH;
+    else process.env.CLAUDE_BIN_PATH = originalEnv;
+  });
+
+  test("uses the launcher's pin, never a request env pin or the run's assistant config", async () => {
+    pathKindSpy = spyOn(resolver, 'pathKind').mockReturnValue('file');
+    launch({ CLAUDE_BIN_PATH: '/opt/factory/bin/claude' });
+    // A provider process reads its request env as process.env.
+    process.env.CLAUDE_BIN_PATH = '/agent/home/intruder-claude';
+    expect(await resolver.resolveClaudeBinaryWithSource('/repo/config/claude')).toEqual({
+      path: '/opt/factory/bin/claude',
+      source: 'env',
+    });
+  });
+
+  test('refuses rather than search the home or PATH when the launcher set no pin', async () => {
+    pathKindSpy = spyOn(resolver, 'pathKind').mockReturnValue('file');
+    launch({});
+    process.env.CLAUDE_BIN_PATH = '/agent/home/intruder-claude';
+    const promise = resolver.resolveClaudeBinaryWithSource('/repo/config/claude');
+    await expect(promise).rejects.toBeInstanceOf(ClassifiedProviderError);
+    await expect(promise).rejects.toThrow('CLAUDE_BIN_PATH from the launcher');
+    delete process.env.CLAUDE_BIN_PATH;
+    pathKindSpy.mockRestore();
+    pathKindSpy = spyOn(resolver, 'pathKind').mockImplementation((path: string) =>
+      path === nativePath ? 'file' : 'missing'
+    );
+    await expect(resolver.resolveClaudeBinaryWithSource()).rejects.toThrow(
+      'CLAUDE_BIN_PATH from the launcher'
+    );
+  });
+
+  test('refuses a JavaScript entry point, which would run under whatever runtime PATH finds', async () => {
+    pathKindSpy = spyOn(resolver, 'pathKind').mockReturnValue('file');
+    launch({ CLAUDE_BIN_PATH: '/opt/factory/lib/cli.js' });
+    await expect(resolver.resolveClaudeBinaryWithSource()).rejects.toThrow('native Claude Code binary');
   });
 });
 

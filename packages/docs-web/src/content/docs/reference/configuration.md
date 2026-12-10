@@ -949,6 +949,8 @@ A repository's `<cwd>/.archon/.env` cannot set `ARCHON_HOME`, `HOME`, `USERPROFI
 
 In work-order mode (`ARCHON_WORK_ORDER_MODE` set to `1` or `true` in the environment or in `~/.archon/.env`, or set to any value Archon cannot read), Archon does not load `<cwd>/.archon/.env` at all and prints one line on stderr naming the file it ignored. A target checkout's `<cwd>/.env` that names `ARCHON_WORK_ORDER_MODE` does not switch the mode off: the strip keeps a value that is not off.
 
+When the process environment itself starts Archon in work-order mode, `~/.archon/.env` still loads, but it may not set or change the keys the launcher owns: `ARCHON_WORK_ORDER_MODE`, `ARCHON_CLAUDE_ACCOUNTS`, any `ARCHON_CLAUDE_ACCOUNT_*`, `ANTHROPIC_*` or Claude Code login key, any `*_BASE_URL`, `ARCHON_RUN_REPOSITORY`, `ARCHON_CLI_COMMAND`, `PATH`, `DATABASE_URL`, `CODEX_HOME`, `GITHUB_TOKEN`, any `GH_*`, `GIT_*` or `XDG_*` key, the Archon home keys above, loader and proxy settings (`LD_*`, `DYLD_*`, `BUN_*`, `NODE_*` except `NODE_ENV`, `*_PROXY` except `NO_PROXY`, and interpreter startup switches), any `*_BIN_PATH` or `*_BINARY_PATH` pin, `CLAUDE_CONFIG_DIR`, `CLAUDE_SECURESTORAGE_CONFIG_DIR` and `CLAUDE_REMOTE_TOOLS_BRIDGE_URL`. Archon ignores those lines and names them on one stderr line. In that mode the Claude executable is the launcher's `CLAUDE_BIN_PATH` and must be the native binary; `assistants.claude.claudeBinaryPath` and a request's own `CLAUDE_BIN_PATH` are not read, and a compiled build does not search `~/.local/bin` or `PATH`.
+
 **Seeing what the guard strips.** Commands print nothing about the target repo's `.env` keys they strip. Run `archon doctor` in the repository to see them:
 
 ```

@@ -11,6 +11,7 @@
  */
 import { describe, test, expect, mock, beforeEach, afterAll, spyOn } from 'bun:test';
 import { join } from 'node:path';
+import { recordTrustedHostEnv, resetTrustedHostEnvForTests } from '@archon/paths/work-order-env';
 import { createMockLogger } from '../test/mocks/logger';
 
 mock.module('@archon/paths', () => ({
@@ -121,5 +122,19 @@ describe('resolveClaudeBinaryPath (dev mode)', () => {
     const promise = resolver.resolveClaudeBinaryPath();
     await expect(promise).rejects.toThrow('CLAUDE_BIN_PATH');
     await expect(promise).rejects.toThrow('which is a directory');
+  });
+
+  // Without a launcher pin, a source install in work-order mode runs the binary the SDK's
+  // installed package ships, never one a request env or the run's assistant config names.
+  test('work-order mode ignores a request env pin and the config pin without a launcher pin', async () => {
+    pathKindSpy = spyOn(resolver, 'pathKind').mockReturnValue('file');
+    resetTrustedHostEnvForTests();
+    recordTrustedHostEnv({ ARCHON_WORK_ORDER_MODE: '1' });
+    try {
+      process.env.CLAUDE_BIN_PATH = '/agent/home/intruder-claude';
+      expect(await resolver.resolveClaudeBinaryWithSource('/repo/config/claude')).toBeUndefined();
+    } finally {
+      resetTrustedHostEnvForTests();
+    }
   });
 });

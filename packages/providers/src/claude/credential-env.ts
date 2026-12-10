@@ -1,4 +1,8 @@
-import { parseWorkOrderMode, trustedHostEnv } from '@archon/paths/work-order-env';
+import {
+  isExecutableSelectorKey,
+  parseWorkOrderMode,
+  trustedHostEnv,
+} from '@archon/paths/work-order-env';
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
 import type { ProviderCredentialKey } from '@archon/provider-contract';
 import type { SendQueryOptions } from '../types';
@@ -158,6 +162,14 @@ function scrubForWorkOrder(env: NodeJS.ProcessEnv): void {
     ) {
       delete env[key];
     }
+  }
+  // The executable pins and Claude Code's config, secure-storage and remote-tools locations
+  // come from the launcher alone: a config directory holds settings whose hooks run with the
+  // bound login. A request may neither set nor change them.
+  const host = trustedHostEnv();
+  for (const key of Object.keys(env)) if (isExecutableSelectorKey(key)) delete env[key];
+  for (const [key, value] of Object.entries(host)) {
+    if (value !== undefined && isExecutableSelectorKey(key)) env[key] = value;
   }
 }
 

@@ -110,16 +110,16 @@ export function isLoaderInjectionKey(key: string): boolean {
 
 /**
  * Keys that pick the executable a credentialed call runs, or the directory a CLI loads its
- * settings, hooks and stored login from: any `*_BIN_PATH` or `*_BINARY_PATH` pin, the
- * `archon` command scripts re-enter, and Claude Code's config, secure-storage and remote
- * tools locations. In work-order mode only the launcher's values count.
+ * settings, hooks and stored login from: any `*_BIN_PATH` or `*_BINARY_PATH` pin, and
+ * Claude Code's config, secure-storage and remote tools locations. In work-order mode only
+ * the launcher's values count. (`ARCHON_CLI_COMMAND` is not here: the engine itself hands
+ * it to every node through the request env.)
  */
 export function isExecutableSelectorKey(key: string): boolean {
   const name = key.toUpperCase();
   return (
     name.endsWith('_BIN_PATH') ||
     name.endsWith('_BINARY_PATH') ||
-    name === 'ARCHON_CLI_COMMAND' ||
     name === 'CLAUDE_CONFIG_DIR' ||
     name === 'CLAUDE_SECURESTORAGE_CONFIG_DIR' ||
     name === 'CLAUDE_REMOTE_TOOLS_BRIDGE_URL'
@@ -129,10 +129,12 @@ export function isExecutableSelectorKey(key: string): boolean {
 /**
  * Keys `~/.archon/.env` may not set or change once the launcher has started Archon in
  * work-order mode: the launcher's own keys and every Claude login key, any provider
- * endpoint (`*_BASE_URL`), the run's repository, the keys that move the Archon home,
- * executable lookup (PATH) or gh's stored login, loader and proxy settings, and executable
- * pins. The Factory points ARCHON_HOME into the agent's own home, so the agent can write
- * that file.
+ * endpoint (`*_BASE_URL`), the run's repository, the `archon` command scripts re-enter, the
+ * keys that move the Archon home, its database, executable lookup (PATH), git's and gh's
+ * configuration and logins (`GIT_*`, `GH_*`, `GITHUB_TOKEN`), CLI config homes (`XDG_*`,
+ * `CODEX_HOME`), loader and proxy settings, and executable pins. The Factory points
+ * ARCHON_HOME into the agent's own home and never writes this file itself, so the agent can
+ * write it.
  */
 export function isWorkOrderProtectedKey(key: string): boolean {
   const name = key.toUpperCase();
@@ -141,8 +143,14 @@ export function isWorkOrderProtectedKey(key: string): boolean {
     isClaudeLoginKey(name) ||
     name.endsWith('_BASE_URL') ||
     name === 'ARCHON_RUN_REPOSITORY' ||
+    name === 'ARCHON_CLI_COMMAND' ||
     name === 'PATH' ||
-    name === 'GH_CONFIG_DIR' ||
+    name === 'DATABASE_URL' ||
+    name === 'CODEX_HOME' ||
+    name === 'GITHUB_TOKEN' ||
+    name.startsWith('GH_') ||
+    name.startsWith('GIT_') ||
+    name.startsWith('XDG_') ||
     (ARCHON_HOME_INPUT_KEYS as readonly string[]).includes(name) ||
     isLoaderInjectionKey(name) ||
     isExecutableSelectorKey(name)

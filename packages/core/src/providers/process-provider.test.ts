@@ -156,6 +156,10 @@ test('in work-order mode, request env injects no loader setting and shadows no l
     NODE_PATH: '/tmp/synthetic-modules',
     BASH_ENV: '/tmp/synthetic.sh',
     HTTPS_PROXY: 'http://127.0.0.1:9',
+    // The provider process resolves its Claude executable from its own env, which is this.
+    CLAUDE_BIN_PATH: '/tmp/synthetic-claude',
+    CODEX_BIN_PATH: '/tmp/synthetic-codex',
+    CLAUDE_CONFIG_DIR: '/tmp/synthetic-claude-config',
   };
   try {
     const result = await collect(

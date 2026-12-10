@@ -62,16 +62,17 @@ export interface PinnedBinarySpec {
 }
 
 /**
- * Resolve an explicit env or config pin. The env var wins over config. Returns
- * undefined when neither is set; throws a misconfigured error when the pin is
+ * Resolve an explicit env or config pin. The env var (read from `env`) wins over config.
+ * Returns undefined when neither is set; throws a misconfigured error when the pin is
  * unusable. A directory pin expands to the executable it contains, because
  * operators often point at an npm platform-package directory.
  */
 export function resolvePinnedBinary(
   spec: PinnedBinarySpec,
-  configPath: string | undefined
+  configPath: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
 ): { path: string; source: BinaryPinSource } | undefined {
-  const envPath = process.env[spec.envVar];
+  const envPath = env[spec.envVar];
   if (envPath) {
     return {
       path: validateAndExpand(spec, envPath, spec.envVar, spec.envVar),

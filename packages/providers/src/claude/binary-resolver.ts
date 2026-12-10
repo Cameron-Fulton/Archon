@@ -18,10 +18,14 @@
  * In dev mode (BUNDLED_IS_BINARY=false), if neither pin is set, returns
  * undefined so the caller omits `pathToClaudeCodeExecutable` entirely and
  * the SDK resolves via its normal node_modules lookup.
+ *
+ * Work-order mode reads only step 1, from the launcher's environment
+ * (`resolveWorkOrderBinary`).
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { BUNDLED_IS_BINARY, createLogger } from '@archon/paths';
+import { trustedHostEnv, workOrderModeFailClosed } from '@archon/paths/work-order-env';
 import {
   classifyBinaryPath,
   resolvePinnedBinary,
@@ -111,6 +115,33 @@ const CLAUDE_PIN: PinnedBinarySpec = {
   findUnpinnedCandidate: () => findUnpinnedBinary()?.path,
 };
 
+/**
+ * The Claude executable for a work-order run: the launcher's `CLAUDE_BIN_PATH`, read from
+ * the trusted host env, and nothing a request, a repository's or run's assistant settings, the
+ * agent-writable home (`~/.local/bin`) or PATH can supply, because that executable receives
+ * the granted login. The pin must be a native binary: a JS entry point would run under
+ * whichever `node` or `bun` PATH finds. Without a pin a source install lets the SDK run the
+ * binary its own installed package ships; a compiled build refuses.
+ */
+function resolveWorkOrderBinary(): ClaudeBinaryResolution | undefined {
+  const resolved = resolvePinnedBinary(CLAUDE_PIN, undefined, trustedHostEnv());
+  if (resolved === undefined) {
+    if (!BUNDLED_IS_BINARY) return undefined;
+    throw new ClassifiedProviderError(
+      'misconfigured',
+      'Work-order mode needs CLAUDE_BIN_PATH from the launcher; Archon does not search for Claude Code in work-order mode.'
+    );
+  }
+  if (['.js', '.mjs', '.cjs'].some(ext => resolved.path.toLowerCase().endsWith(ext))) {
+    throw new ClassifiedProviderError(
+      'misconfigured',
+      'Work-order mode needs CLAUDE_BIN_PATH to name the native Claude Code binary, not a JavaScript entry point.'
+    );
+  }
+  getLog().info({ binaryPath: resolved.path, source: resolved.source }, 'claude.binary_resolved');
+  return resolved;
+}
+
 /** A resolved Claude binary path plus the tier that produced it. */
 export interface ClaudeBinaryResolution {
   path: string;
@@ -154,6 +185,7 @@ export async function resolveClaudeBinaryWithSource(
   // `irm https://claude.ai/install.ps1 | iex` on Windows) writes the
   // executable to a fixed location relative to $HOME; any other install
   // (Homebrew, npm global) is found on PATH.
+  if (workOrderModeFailClosed(trustedHostEnv())) return resolveWorkOrderBinary();
   const resolved =
     resolvePinnedBinary(CLAUDE_PIN, configClaudeBinaryPath) ??
     (BUNDLED_IS_BINARY ? findUnpinnedBinary() : undefined);
