@@ -23,6 +23,7 @@
     "./strip-cwd-env": "./src/strip-cwd-env.ts",
     "./strip-cwd-env-boot": "./src/strip-cwd-env-boot.ts",
     "./env-loader": "./src/env-loader.ts",
+    "./work-order-env": "./src/work-order-env.ts",
     "./test-utils": "./src/test-utils.ts",
     "./telemetry-events": "./src/telemetry-events.ts",
     "./plugin-process": "./src/plugin-process.ts",

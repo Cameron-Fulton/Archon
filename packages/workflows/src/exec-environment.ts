@@ -1,5 +1,6 @@
 import type { ExecutionContext } from '@archon/provider-contract';
 import { archonCliShimPath } from '@archon/paths/cli-command';
+import { parseWorkOrderMode, trustedHostEnv } from '@archon/paths/work-order-env';
 import type { NodeExecutionMetadata } from './schemas/node-execution';
 import { USER_CONTROLLED_VARIABLES } from './user-controlled-variables';
 import { currentNodeScratchDir, currentPackDir, currentRunRepository } from './workflow-variables';
@@ -42,25 +43,18 @@ export interface ExecNodeEnvironmentContext {
   inputEnvKeys: readonly string[];
 }
 
-const WORK_ORDER_TRUTHY = new Set(['1', 'true']);
-const WORK_ORDER_FALSY = new Set(['', '0', 'false']);
-
 /**
- * Whether the host process enabled work-order mode via `ARCHON_WORK_ORDER_MODE`.
+ * Whether the host process enabled work-order mode via `ARCHON_WORK_ORDER_MODE`, read from
+ * the host environment as it stood before a repository's `.archon/.env` loaded.
  * Fails closed on invalid values so a typo cannot silently disable isolation.
  */
-export function hostWorkOrderMode(env: NodeJS.ProcessEnv = process.env): boolean {
-  const raw = (env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (WORK_ORDER_FALSY.has(raw)) return false;
-  if (WORK_ORDER_TRUTHY.has(raw)) return true;
-  throw new Error(
-    `ARCHON_WORK_ORDER_MODE must be "true", "false", "1", or "0", not "${(env.ARCHON_WORK_ORDER_MODE ?? '').trim()}"`
-  );
+export function hostWorkOrderMode(env: NodeJS.ProcessEnv = trustedHostEnv()): boolean {
+  return parseWorkOrderMode(env.ARCHON_WORK_ORDER_MODE);
 }
 
 export function buildExecNodeEnvironment(
   context: ExecNodeEnvironmentContext,
-  hostEnv: NodeJS.ProcessEnv = process.env
+  hostEnv: NodeJS.ProcessEnv = trustedHostEnv()
 ): NodeJS.ProcessEnv {
   const workOrder = hostWorkOrderMode(hostEnv);
   const userVariables: Record<string, string> = {};
@@ -120,7 +114,7 @@ function nodeExecutionEnvValue(execution: NodeExecutionIdentity): string {
 export function buildAiNodeEnvironment(
   execution: NodeExecutionIdentity,
   cliEnv: Record<string, string>,
-  hostEnv: NodeJS.ProcessEnv = process.env
+  hostEnv: NodeJS.ProcessEnv = trustedHostEnv()
 ): Record<string, string> {
   const workOrder = hostWorkOrderMode(hostEnv);
   return {

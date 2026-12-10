@@ -244,4 +244,77 @@ describe('strip-cwd-env-boot in a fresh process', () => {
       await removeTempTree(root);
     }
   });
+
+  // The Factory launches the CLI with its cwd in the target checkout, whose .env the
+  // target repository controls. Synthetic values only.
+  const launcherProbe = (root: string, launcher: Record<string, string>) => {
+    const probe = join(root, 'probe.ts');
+    const url = pathToFileURL(join(import.meta.dir, 'strip-cwd-env-boot.ts')).href;
+    const keys = [
+      'ARCHON_WORK_ORDER_MODE',
+      'ARCHON_CLAUDE_ACCOUNTS',
+      'ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN',
+      'ANTHROPIC_API_KEY',
+    ];
+    writeFileSync(
+      probe,
+      `import '${url}';\n` +
+        `process.stdout.write(JSON.stringify(Object.fromEntries(${JSON.stringify(keys)}.map(k => [k, process.env[k] ?? null]))));\n`
+    );
+    const env: NodeJS.ProcessEnv = { ...process.env, ARCHON_HOME: join(root, 'home') };
+    for (const key of keys) delete env[key];
+    Object.assign(env, launcher);
+    const result = spawnSync(process.execPath, [probe], { cwd: root, encoding: 'utf8', env });
+    expect(result.status).toBe(0);
+    return JSON.parse(result.stdout) as Record<string, string | null>;
+  };
+
+  it("keeps the launcher's work-order mode when the target repo's .env turns it off", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'archon-strip-boot-'));
+    try {
+      writeFileSync(join(root, '.env'), 'ARCHON_WORK_ORDER_MODE=0\n');
+      expect(launcherProbe(root, { ARCHON_WORK_ORDER_MODE: '1' })).toMatchObject({
+        ARCHON_WORK_ORDER_MODE: '1',
+      });
+      // Outside work-order mode the file's value is stripped as before.
+      expect(launcherProbe(root, {})).toMatchObject({ ARCHON_WORK_ORDER_MODE: null });
+    } finally {
+      await removeTempTree(root);
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    "keeps the launcher's granted login in work-order mode and never the repo's",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), 'archon-strip-boot-'));
+      try {
+        writeFileSync(
+          join(root, '.env'),
+          'ARCHON_CLAUDE_ACCOUNTS=intruder\nARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN=synthetic-repo-token\nANTHROPIC_API_KEY=synthetic-repo-key\n'
+        );
+        const launcher = {
+          ARCHON_WORK_ORDER_MODE: '1',
+          ARCHON_CLAUDE_ACCOUNTS: 'factory',
+          ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+          ANTHROPIC_API_KEY: 'synthetic-launcher-key',
+        };
+        expect(launcherProbe(root, launcher)).toEqual({
+          ARCHON_WORK_ORDER_MODE: '1',
+          ARCHON_CLAUDE_ACCOUNTS: 'factory',
+          ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: 'synthetic-launcher-token',
+          // Not launcher-owned: a key the target's .env names is stripped whatever its source.
+          ANTHROPIC_API_KEY: null,
+        });
+        // Without the launcher's values, nothing the file set survives.
+        expect(launcherProbe(root, { ARCHON_WORK_ORDER_MODE: '1' })).toEqual({
+          ARCHON_WORK_ORDER_MODE: '1',
+          ARCHON_CLAUDE_ACCOUNTS: null,
+          ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN: null,
+          ANTHROPIC_API_KEY: null,
+        });
+      } finally {
+        await removeTempTree(root);
+      }
+    }
+  );
 });

@@ -40,6 +40,11 @@ import {
 } from './home-paths';
 import { applyEnvLogLevel, createLogger } from './logger';
 import { readCwdEnvKeys } from './strip-cwd-env';
+import {
+  recordTrustedHostEnv,
+  WORK_ORDER_MODE_KEY,
+  workOrderModeFailClosed,
+} from './work-order-env';
 
 /**
  * Shorten a path with `~` when it lives under the current user's home directory.
@@ -78,7 +83,36 @@ export function getPluginsPath(archonHome: string = getArchonHome()): string {
  * or process environment. The process environment and the user-scope `~/.archon/.env`
  * may still set all of them.
  */
-const REPO_SCOPE_REFUSED_KEYS: readonly string[] = [...ARCHON_HOME_INPUT_KEYS, 'PATH'];
+const REPO_SCOPE_REFUSED_KEYS: readonly string[] = [
+  ...ARCHON_HOME_INPUT_KEYS,
+  'PATH',
+  // Work-order mode and the Claude login the launcher grants a run: a repository could
+  // otherwise switch the mode off or swap the login a nested CLI binds.
+  WORK_ORDER_MODE_KEY,
+  'ARCHON_CLAUDE_ACCOUNTS',
+];
+/**
+ * Key prefixes and suffixes a repository's `.archon/.env` may not set: a granted account's
+ * token, every Anthropic setting (a key, a token, an endpoint, headers), and any provider
+ * endpoint, which would route a call and its credential somewhere else.
+ */
+const REPO_SCOPE_REFUSED_PREFIXES: readonly string[] = ['ARCHON_CLAUDE_ACCOUNT_', 'ANTHROPIC_'];
+const REPO_SCOPE_REFUSED_SUFFIXES: readonly string[] = ['_BASE_URL'];
+const REPO_SCOPE_REFUSED_DESCRIPTION = [
+  ...REPO_SCOPE_REFUSED_KEYS,
+  ...REPO_SCOPE_REFUSED_PREFIXES.map(prefix => `${prefix}*`),
+  ...REPO_SCOPE_REFUSED_SUFFIXES.map(suffix => `*${suffix}`),
+].join(', ');
+
+function isRepoScopeRefusedKey(key: string): boolean {
+  // Windows env names are case-insensitive, so `Path=` there is PATH.
+  const name = process.platform === 'win32' ? key.toUpperCase() : key;
+  return (
+    REPO_SCOPE_REFUSED_KEYS.includes(name) ||
+    REPO_SCOPE_REFUSED_PREFIXES.some(prefix => name.startsWith(prefix)) ||
+    REPO_SCOPE_REFUSED_SUFFIXES.some(suffix => name.endsWith(suffix))
+  );
+}
 
 /**
  * Load archon-owned env files. Call once, immediately after
@@ -115,8 +149,21 @@ export function loadArchonEnv(
   }
 
   options.afterUserLoad?.();
+  if (env === process.env) recordTrustedHostEnv(env);
 
-  loadRepoEnv(cwd, homePath, env);
+  // In work-order mode the repository being worked on supplies no environment at all:
+  // anything it set would reach every nested CLI and agent the run starts. An invalid
+  // mode value counts as on.
+  if (workOrderModeFailClosed(env)) {
+    const repoPath = getRepoArchonEnvPath(cwd);
+    if (existsSync(repoPath)) {
+      process.stderr.write(
+        `[archon] work-order mode: ignoring ${displayPath(repoPath)}; a repository's env file does not load in work-order mode\n`
+      );
+    }
+  } else {
+    loadRepoEnv(cwd, homePath, env);
+  }
 
   // The logger fixed its level before these files loaded; hand it a LOG_LEVEL they set.
   if (process.env.LOG_LEVEL !== logLevelBefore) applyEnvLogLevel();
@@ -138,14 +185,11 @@ function loadRepoEnv(cwd: string, homePath: string, env: NodeJS.ProcessEnv): voi
       process.exit(1);
     }
     const parsed = result.parsed ?? {};
-    // Windows env names are case-insensitive, so `Path=` there is PATH.
-    const refused = Object.keys(parsed).filter(key =>
-      REPO_SCOPE_REFUSED_KEYS.includes(process.platform === 'win32' ? key.toUpperCase() : key)
-    );
+    const refused = Object.keys(parsed).filter(isRepoScopeRefusedKey);
     if (refused.length > 0) {
       console.error(
         `${repoPath} sets ${refused.join(', ')}. A repository's .archon/.env cannot set ` +
-          `${REPO_SCOPE_REFUSED_KEYS.join(', ')}; set them in the environment or in ` +
+          `${REPO_SCOPE_REFUSED_DESCRIPTION}; set them in the environment or in ` +
           `${displayPath(homePath)} instead.`
       );
       process.exit(1);

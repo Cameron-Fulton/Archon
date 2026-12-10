@@ -1,3 +1,4 @@
+import { parseWorkOrderMode, trustedHostEnv } from '@archon/paths/work-order-env';
 import { buildProviderSubprocessEnv } from '@archon/provider-contract';
 import type { ProviderCredentialKey } from '@archon/provider-contract';
 import type { SendQueryOptions } from '../types';
@@ -56,12 +57,17 @@ function factoryBinding(
   env: NodeJS.ProcessEnv,
   delivered: string | undefined
 ): FactoryBinding | undefined {
-  // Squeeze and the Factory launcher have already narrowed the pool to one login.
-  const workOrderMode = (process.env.ARCHON_WORK_ORDER_MODE ?? '').trim().toLowerCase();
-  if (['', '0', 'false'].includes(workOrderMode)) return;
-  if (!['1', 'true'].includes(workOrderMode)) {
+  // Squeeze and the Factory launcher have already narrowed the pool to one login. The mode,
+  // the granted account and the relay are read from the host environment as it stood before
+  // a repository's `.archon/.env` loaded, never from that layer or the request.
+  const host = trustedHostEnv();
+  let workOrderMode: boolean;
+  try {
+    workOrderMode = parseWorkOrderMode(host.ARCHON_WORK_ORDER_MODE);
+  } catch {
     throw new ClassifiedProviderError('misconfigured', 'Invalid host work-order mode');
   }
+  if (!workOrderMode) return;
   if (options?.execContext?.kind === 'container') {
     throw new ClassifiedProviderError('misconfigured', 'Expected one host Claude grant account');
   }
@@ -71,13 +77,13 @@ function factoryBinding(
       'Conflicting Claude grant credential or endpoint'
     );
   }
-  const grantedAccounts = process.env.ARCHON_CLAUDE_ACCOUNTS;
+  const grantedAccounts = host.ARCHON_CLAUDE_ACCOUNTS;
   if (grantedAccounts === undefined) {
     // A Factory call routed to its own relay carries no Claude login. Only the relay the Factory
     // itself set in the host environment counts: an endpoint from anywhere else (a repository's
     // config env, a workflow) never stands in for the granted login.
-    const url = process.env.ANTHROPIC_BASE_URL?.trim() ?? '';
-    const token = process.env.ANTHROPIC_AUTH_TOKEN?.trim() ?? '';
+    const url = host.ANTHROPIC_BASE_URL?.trim() ?? '';
+    const token = host.ANTHROPIC_AUTH_TOKEN?.trim() ?? '';
     if (FACTORY_RELAY_URL.test(url) && token && (env.ANTHROPIC_BASE_URL?.trim() ?? '') === url) {
       return { kind: 'relay', url, token };
     }
@@ -96,7 +102,7 @@ function factoryBinding(
       'Conflicting Claude grant credential or endpoint'
     );
   }
-  const token = process.env[`ARCHON_CLAUDE_ACCOUNT_${account.toUpperCase()}_TOKEN`]?.trim();
+  const token = host[`ARCHON_CLAUDE_ACCOUNT_${account.toUpperCase()}_TOKEN`]?.trim();
   if (!token) {
     throw new ClassifiedProviderError(
       'misconfigured',

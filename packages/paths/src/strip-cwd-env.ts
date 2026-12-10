@@ -24,7 +24,9 @@
  *    CLAUDE_CODE_USE_VERTEX) are kept.
  */
 import { config } from 'dotenv';
+import { readFileSync } from 'fs';
 import { resolve } from 'path';
+import { isLauncherOwnedKey, parseWorkOrderMode, WORK_ORDER_MODE_KEY } from './work-order-env';
 import {
   captureDetachedInstallContext,
   restoreDetachedInstallContext,
@@ -65,9 +67,15 @@ export function stripCwdEnv(cwd: string = process.cwd()): CwdEnvStrip {
     : undefined;
 
   const { files, keys } = readCwdEnvKeys(cwd);
+  // A work-order launcher's mode survives a target repository's .env naming it. Bun keeps
+  // an inherited value over the file's, so a value that is not off came from the launcher
+  // or turns the mode on, which only narrows what the run may do.
+  const keepWorkOrderMode = !isWorkOrderModeOff(process.env[WORK_ORDER_MODE_KEY]);
   for (const key of keys) {
+    if (key === WORK_ORDER_MODE_KEY && keepWorkOrderMode) continue;
     Reflect.deleteProperty(process.env, key);
   }
+  if (keepWorkOrderMode) restoreLauncherOwnedKeys(keys);
 
   // A detached parent already sealed the run config with this install context.
   // Bun's target-repo .env stripping must not delete it before CLI boot can
@@ -79,6 +87,48 @@ export function stripCwdEnv(cwd: string = process.cwd()): CwdEnvStrip {
   stripNestedSessionMarkers();
   stripDebuggerEnv();
   return { cwd, files, keys };
+}
+
+function isWorkOrderModeOff(raw: string | undefined): boolean {
+  try {
+    return !parseWorkOrderMode(raw);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * In work-order mode, put back the launcher-owned keys (the granted Claude login, the
+ * Factory relay) the strip removed because the target repository's .env names them. Only
+ * the value the process was started with counts, never one Bun loaded from that file: on
+ * Linux `/proc/self/environ` holds the environment as exec'd. Elsewhere there is no such
+ * record, so the keys stay stripped and a call needing the login fails closed.
+ */
+function restoreLauncherOwnedKeys(stripped: readonly string[]): void {
+  const owned = stripped.filter(isLauncherOwnedKey);
+  if (owned.length === 0) return;
+  const launched = execEnvironment();
+  for (const key of owned) {
+    const value = launched?.get(key);
+    if (value !== undefined) process.env[key] = value;
+  }
+}
+
+/** The environment this process was exec'd with, where the platform records it. */
+function execEnvironment(): ReadonlyMap<string, string> | undefined {
+  if (process.platform !== 'linux') return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync('/proc/self/environ', 'utf8');
+  } catch {
+    return undefined;
+  }
+  const entries = new Map<string, string>();
+  for (const line of raw.split('\0')) {
+    const at = line.indexOf('=');
+    if (at > 0) entries.set(line.slice(0, at), line.slice(at + 1));
+  }
+  return entries;
 }
 
 function stripNestedSessionMarkers(): void {

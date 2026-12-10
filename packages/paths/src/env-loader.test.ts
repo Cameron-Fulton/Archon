@@ -5,6 +5,7 @@ import { join } from 'path';
 import { getArchonEnvNames, getPluginsPath, loadArchonEnv } from './env-loader';
 import { ARCHON_HOME_INPUT_KEYS } from './home-paths';
 import { getLogLevel, resetLogLevelOverride, rootLogger, setLogLevel } from './logger';
+import { resetTrustedHostEnvForTests, trustedHostEnv } from './work-order-env';
 
 /**
  * loadArchonEnv covers the read side of the three-path env model (#1302):
@@ -25,7 +26,18 @@ const TEST_KEYS = ['TEST_EL_HOME_ONLY', 'TEST_EL_REPO_ONLY', 'TEST_EL_OVERLAP', 
 
 // The keys a repo `.archon/.env` may not set. The refusal tests write each one, and a
 // loader that applied it would leak it into later tests, so all are saved and restored.
-const REFUSED_KEYS = [...ARCHON_HOME_INPUT_KEYS, 'PATH'] as const;
+const REFUSED_KEYS = [
+  ...ARCHON_HOME_INPUT_KEYS,
+  'PATH',
+  'ARCHON_WORK_ORDER_MODE',
+  'ARCHON_CLAUDE_ACCOUNTS',
+  'ARCHON_CLAUDE_ACCOUNT_FACTORY_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_MODEL',
+  'OPENAI_BASE_URL',
+] as const;
 let originalRefused: Partial<Record<(typeof REFUSED_KEYS)[number], string>>;
 let originalArchonVerboseBoot: string | undefined;
 let originalLogLevel: string | undefined;
@@ -257,6 +269,38 @@ describe('loadArchonEnv', () => {
       errorSpy.mockRestore();
       exitSpy.mockRestore();
       delete process.env.path;
+    }
+  });
+
+  it.each(['1', 'true', 'yes-please'])(
+    'loads no repo .archon/.env when ARCHON_WORK_ORDER_MODE=%s, and says so',
+    mode => {
+      process.env.ARCHON_WORK_ORDER_MODE = mode;
+      writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+      loadArchonEnv(repoDir);
+      expect(process.env.TEST_EL_REPO_ONLY).toBeUndefined();
+      expect(stderrWrites.join('')).toContain('work-order mode: ignoring');
+    }
+  );
+
+  it('loads no repo .archon/.env when the user scope turns work-order mode on', () => {
+    writeFileSync(join(archonHomeDir, '.env'), 'ARCHON_WORK_ORDER_MODE=1\n');
+    writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+    loadArchonEnv(repoDir);
+    expect(process.env.TEST_EL_REPO_ONLY).toBeUndefined();
+  });
+
+  it('records the environment from before the repo scope as the trusted host env', () => {
+    resetTrustedHostEnvForTests();
+    try {
+      writeFileSync(join(archonHomeDir, '.env'), 'TEST_EL_HOME_ONLY=from-home\n');
+      writeFileSync(join(repoDir, '.archon', '.env'), 'TEST_EL_REPO_ONLY=from-repo\n');
+      loadArchonEnv(repoDir);
+      expect(process.env.TEST_EL_REPO_ONLY).toBe('from-repo');
+      expect(trustedHostEnv().TEST_EL_HOME_ONLY).toBe('from-home');
+      expect(trustedHostEnv().TEST_EL_REPO_ONLY).toBeUndefined();
+    } finally {
+      resetTrustedHostEnvForTests();
     }
   });
 
