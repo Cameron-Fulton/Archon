@@ -17,7 +17,8 @@ import {
   type ForgeResponse,
   type PluginMetadata,
 } from './operations';
-import type { RepoRef } from './identity';
+import type { PrRef, RepoRef } from './identity';
+import type { ForgePrRecord } from './lifecycle';
 import {
   discoverPlugins,
   PluginDiscoveryError,
@@ -180,6 +181,13 @@ interface DispatchOptions {
   signal?: AbortSignal;
   /** How the host waits between repeats of a read; tests replace it so they do not sleep. */
   sleep?: (ms: number) => Promise<unknown>;
+  /**
+   * In work-order mode, why the calling run may not merge `pr` (the pull request as the
+   * forge reports it), or undefined when it is the run's own. The host answers from what
+   * it recorded for the run, never from the request or the caller's environment. Absent,
+   * work-order mode merges nothing.
+   */
+  ownPullRequest?: (pr: ForgePrRecord) => Promise<string | undefined>;
 }
 
 interface Dispatched {
@@ -222,8 +230,10 @@ function workOrderModeFlag(env: NodeJS.ProcessEnv | undefined): boolean {
  *   unreadable denies.
  * - `plugin-proves-pr`: the request names a pull-request ref but cannot carry its kind, so
  *   the plugin must prove the number is a pull request before it writes.
+ * - `own-pr`: the pull request is the calling run's own. The host reads it through the same
+ *   plugin first, and `ownPullRequest` decides from the run's record.
  */
-type WorkOrderPolicy = 'allow' | 'deny' | 'pr-subject' | 'own-repo' | 'plugin-proves-pr';
+type WorkOrderPolicy = 'allow' | 'deny' | 'pr-subject' | 'own-repo' | 'plugin-proves-pr' | 'own-pr';
 
 /**
  * Every forge operation's work-order policy, an allow-list: an operation upstream adds is a
@@ -248,7 +258,8 @@ export const WORK_ORDER_POLICY = {
   'pr.create': 'allow',
   'pr.ready': 'allow',
   'pr.draft': 'allow',
-  'pr.merge': 'allow',
+  // A work-order agent merges only the pull request its own run opened.
+  'pr.merge': 'own-pr',
   // The merge queue reads the review verdict comment on the pull request it gates.
   'workitem.comments': 'pr-subject',
   // The pack publishes its review verdict with the legacy pull-request form
@@ -294,6 +305,8 @@ function workOrderDenial(request: ForgeRequest, env: NodeJS.ProcessEnv): string 
   switch (policy) {
     case 'allow':
     case 'plugin-proves-pr':
+    // Decided once the plugin is chosen, by reading the pull request (`ownPullRequestDenial`).
+    case 'own-pr':
       return undefined;
     case 'deny':
       return `work-order mode forbids forge operation ${request.op}`;
@@ -327,6 +340,66 @@ function remoteRepositoryKey(remote: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Whether the git remote `remote` names the repository `repo`, compared as dispatch compares. */
+export function remoteNamesRepository(remote: string, repo: RepoRef): boolean {
+  return remoteRepositoryKey(remote) === repositoryKey(repo.host, repo.path);
+}
+
+function workOrderActive(options: DispatchOptions): boolean {
+  try {
+    return (
+      workOrderModeFlag(options.env ?? process.env) || workOrderModeFlag(options.credentialEnv)
+    );
+  } catch {
+    // `workOrderRefusal` has already refused an unreadable mode; count it as on regardless.
+    return true;
+  }
+}
+
+/**
+ * Why work-order mode refuses an `own-pr` operation on `ref`, or undefined when the pull
+ * request is the calling run's own. The pull request is read through the same plugin and
+ * credential the operation would use, so the facts are the forge's, not the request's: its
+ * head must be a branch of the repository it merges into (never a fork), and
+ * `ownPullRequest` must accept it from the run's record.
+ */
+async function ownPullRequestDenial(
+  operationId: string,
+  ref: PrRef,
+  plugin: DiscoveredPlugin,
+  run: (operation: ForgeRequest) => Promise<ForgeResponse>,
+  options: DispatchOptions
+): Promise<string | undefined> {
+  const number = String(ref.number);
+  const refuse = (why: string): string =>
+    `work-order mode allows this only on the run's own pull request; ${why}`;
+  if (options.ownPullRequest === undefined) {
+    return refuse('this host cannot tell which pull request that is');
+  }
+  const view: ForgeRequest = {
+    operationId: `${operationId}.own-pr`,
+    op: 'pr.view',
+    selector: { kind: 'number', ref },
+  };
+  if (refuseBeforeRun(view, plugin.metadata)) {
+    return refuse(`the forge plugin cannot read pull request ${number}`);
+  }
+  const response = await run(view);
+  if (!response.ok || response.result.op !== 'pr.view' || response.result.value === null) {
+    return refuse(`pull request ${number} could not be read`);
+  }
+  const { pr } = response.result.value;
+  const want = repositoryKey(ref.repo.host, ref.repo.path);
+  if (pr.number !== ref.number || repositoryKey(pr.repo.host, pr.repo.path) !== want) {
+    return refuse(`the forge answered for another pull request than ${number}`);
+  }
+  if (pr.head_repo === null || repositoryKey(pr.head_repo.host, pr.head_repo.path) !== want) {
+    return refuse(`pull request ${number}'s head branch is in another repository`);
+  }
+  const denial = await options.ownPullRequest(pr);
+  return denial === undefined ? undefined : refuse(denial);
 }
 
 /**
@@ -409,6 +482,19 @@ async function dispatch(request: ForgeRequest, options: DispatchOptions): Promis
   const selected = credential.kind === 'selected' ? credential : undefined;
   const run = (operation: ForgeRequest): Promise<ForgeResponse> =>
     runOperation(operation, plugin, selected?.token, hosts, options);
+  if (WORK_ORDER_POLICY[request.op] === 'own-pr' && workOrderActive(options)) {
+    const denial =
+      'ref' in request
+        ? await ownPullRequestDenial(request.operationId, request.ref, plugin, run, options)
+        : `work-order mode allows ${request.op} only on the run's own pull request`;
+    if (denial !== undefined) {
+      return {
+        response: errorResponse(request, { kind: 'authorization', message: denial }),
+        plugin: identity,
+        credentialSource: selected?.source,
+      };
+    }
+  }
   // A mutation runs once: a temporary failure can arrive after the forge applied it.
   const outcome = isMutationRequest(request)
     ? { response: await run(request) }

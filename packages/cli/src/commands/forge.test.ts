@@ -13,6 +13,7 @@ import {
   contentDigest,
   forgeAuditResponse,
   type ForgeMutationFailure,
+  type ForgePrRecord,
   type ForgeRequest,
   type ForgeResponse,
 } from '@archon/forge/operations';
@@ -1032,6 +1033,44 @@ async function runMerge(options: {
     stderr.mockRestore();
   }
 }
+
+test("dispatch asks the calling run's record whether a pull request is its own; outside a run nothing can say", async () => {
+  const asked: string[] = [];
+  const answers: (string | undefined)[] = [];
+  const merge = async (env: NodeJS.ProcessEnv) => {
+    let own: ((pr: ForgePrRecord) => Promise<string | undefined>) | undefined;
+    const stderr = spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await forgeCommand(
+        'pr.merge',
+        { data: JSON.stringify(mergeRequest) },
+        {
+          readConfig: async () => ({}),
+          env,
+          dispatch: async (request, options) => {
+            own = options?.ownPullRequest;
+            return dispatched(request, mergeResponse(request, 'applied'), mergeRef);
+          },
+          audit: async () => undefined,
+          recordMerge: async () => 'no_item',
+          ownPullRequestDenial: async (runId, pr) => {
+            asked.push(`${runId}:${String(pr.number)}`);
+            return 'not this run';
+          },
+          write: async () => undefined,
+        }
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+    return own;
+  };
+  const inRun = await merge({ WORKFLOW_ID: 'run-9' });
+  answers.push(await inRun?.(mergedPr));
+  expect(asked).toEqual([`run-9:${String(mergedPr.number)}`]);
+  expect(answers).toEqual(['not this run']);
+  expect(await merge({})).toBeUndefined();
+});
 
 test("an applied merge from a run records the merge result's facts on the run's item", async () => {
   const result = await runMerge({});

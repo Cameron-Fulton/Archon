@@ -593,6 +593,96 @@ describe('ARCHON_WORK_ORDER_MODE dispatch guard', () => {
     }
   });
 
+  // A work-order agent merges only the pull request its own run opened; the host reads the
+  // pull request through the plugin and asks the run's record (`ownPullRequest`).
+  describe('pr.merge in work-order mode', () => {
+    const mergeRepo = { host: 'forge.example', path: 'team/repo' };
+    const merge: ForgeRequest = {
+      operationId: 'wo-own-merge',
+      op: 'pr.merge',
+      ref: { repo: mergeRepo, number: 4 },
+      method: 'squash',
+      conditions: { head: 'a'.repeat(40) },
+    };
+    const mergeDiscovery = (extra: string[] = []) =>
+      discoverPlugins({
+        config: {
+          plugins: [
+            {
+              plugin: 'mutator',
+              command: process.execPath,
+              args: [
+                join(import.meta.dir, 'fixtures', 'mutation-plugin.ts'),
+                '--mode',
+                'merge-view',
+                ...extra,
+              ],
+            },
+          ],
+          hosts: { 'forge.example': { plugin: 'mutator', token_env: 'BARE_TOKEN' } },
+          scanPath: false,
+        },
+        env: {},
+      });
+    const env = { ARCHON_WORK_ORDER_MODE: '1', BARE_TOKEN: 'fixture' };
+
+    test('refuses when the host cannot say which pull request is the run’s own', async () => {
+      const result = await dispatchForge(merge, { discovery: await mergeDiscovery(), env });
+      expect(result.response).toMatchObject({ ok: false, error: { kind: 'authorization' } });
+      if (!result.response.ok) {
+        expect(result.response.error.message).toContain('cannot tell which pull request');
+      }
+    });
+
+    test('merges the run’s own pull request, judged from the forge’s answer', async () => {
+      const seen: { head: string; number: number }[] = [];
+      const result = await dispatchForge(merge, {
+        discovery: await mergeDiscovery(),
+        env,
+        ownPullRequest: async pr => {
+          seen.push({ head: pr.head, number: pr.number });
+          return undefined;
+        },
+      });
+      expect(seen).toEqual([{ head: 'feature', number: 4 }]);
+      expect(result.response.ok).toBe(true);
+    });
+
+    test('refuses another pull request, naming the run’s reason', async () => {
+      const result = await dispatchForge(merge, {
+        discovery: await mergeDiscovery(),
+        env,
+        ownPullRequest: async () => "head feature is not the run's branch",
+      });
+      expect(result.response).toMatchObject({ ok: false, error: { kind: 'authorization' } });
+      if (!result.response.ok) {
+        expect(result.response.error.message).toContain("not the run's branch");
+      }
+    });
+
+    test('refuses a pull request whose head is in a fork, before asking the run', async () => {
+      let asked = false;
+      const result = await dispatchForge(merge, {
+        discovery: await mergeDiscovery(['--head-repo', 'intruder/repo']),
+        env,
+        ownPullRequest: async () => {
+          asked = true;
+          return undefined;
+        },
+      });
+      expect(asked).toBe(false);
+      expect(result.response).toMatchObject({ ok: false, error: { kind: 'authorization' } });
+    });
+
+    test('outside work-order mode merges without asking', async () => {
+      const result = await dispatchForge(merge, {
+        discovery: await mergeDiscovery(),
+        env: { BARE_TOKEN: 'fixture' },
+      });
+      expect(result.response.ok).toBe(true);
+    });
+  });
+
   test('still dispatches pull request operations when ARCHON_WORK_ORDER_MODE=1', async () => {
     const discovery = await discoverPlugins({
       config: {

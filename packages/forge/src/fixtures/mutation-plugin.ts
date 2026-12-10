@@ -451,6 +451,19 @@ else {
         },
       })
     );
+  } else if (mode === 'merge-view' && input.op === 'pr.view') {
+    // `merge-view`: pr.view answers with the pull request (its head in `--head-repo` when
+    // given, as a fork's would be), and every other op as `ok` does.
+    const headRepoAt = args.indexOf('--head-repo');
+    const viewed =
+      headRepoAt >= 0 ? { ...pr, head_repo: { host: repo.host, path: args[headRepoAt + 1] } } : pr;
+    process.stdout.write(
+      JSON.stringify({
+        operationId: input.operationId,
+        ok: true,
+        result: { op: 'pr.view', value: { pr: viewed, title: 'A title', body: 'A body' } },
+      })
+    );
   } else if (mode === 'wrong-kind') {
     process.stdout.write(
       JSON.stringify(

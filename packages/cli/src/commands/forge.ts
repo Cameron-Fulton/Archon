@@ -17,6 +17,7 @@ import {
   isMutationRequest,
   mutationTarget,
   mutationAttempt,
+  type ForgePrRecord,
   type ForgeRequest,
   type ForgeResponse,
 } from '@archon/forge/operations';
@@ -59,6 +60,7 @@ interface ForgeCommandDependencies {
   audit?: typeof persistAudit;
   recordMerge?: typeof recordRunMerge;
   recordChange?: typeof recordRunChange;
+  ownPullRequestDenial?: (runId: string, pr: ForgePrRecord) => Promise<string | undefined>;
   write?: typeof writeJsonLine;
   env?: NodeJS.ProcessEnv;
 }
@@ -243,11 +245,23 @@ async function dispatchRequest(
   const { attempt, operationId } = context;
   attempt.request = forgeRequestSchema.parse({ ...supplied, operationId, op });
   attempt.dispatched = true;
+  const runId = context.env.WORKFLOW_ID;
   const result = await (context.dependencies.dispatch ?? dispatchForge)(attempt.request, {
     ...input.discovery,
     // Repo scope may supply the credential named by trusted user config. It
     // cannot replace executable discovery or the plugin's runtime identity.
     credentialEnv: context.env,
+    // Work-order mode merges only the calling run's own pull request, as its record says.
+    // Outside a run there is none.
+    ...(runId
+      ? {
+          ownPullRequest: async (pr: ForgePrRecord) =>
+            (
+              context.dependencies.ownPullRequestDenial ??
+              (await import('./forge-own-pr')).runOwnPullRequestDenial
+            )(runId, pr),
+        }
+      : {}),
   });
   attempt.credentialSource = result.credentialSource;
   return result;
